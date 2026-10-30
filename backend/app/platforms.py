@@ -1,0 +1,28 @@
+"""发布平台元数据：追踪链接识别、导入已发布下拉、卡片平台标签共用一份。"""
+
+# (URL 关键词小写, code, 中文名) —— 按域名识别发布平台
+LINK_PLATFORMS = [
+    ("mp.weixin.qq.com", "weixin", "微信公众号"),
+    ("zhihu.com", "zhihu", "知乎"),
+    ("toutiao.com", "toutiao", "今日头条"),
+    ("baijiahao.baidu.com", "baijiahao", "百家号"),
+    ("sohu.com", "sohu", "搜狐号"),
+    ("csdn.net", "csdn", "CSDN"),
+    ("juejin.cn", "juejin", "掘金"),
+    ("jianshu.com", "jianshu", "简书"),
+    ("163.com", "wangyi", "网易号"),
+    ("sina.com.cn", "sina", "新浪看点"),
+    ("qq.com", "tencent", "腾讯新闻"),
+    ("51cto.com", "51cto", "51CTO"),
+    ("eefocus.com", "eefocus", "电子发烧友"),
+]
+
+# code → 中文名（含官网；导入已发布下拉、卡片平台标签展示用）
+PLATFORM_LABEL: dict = {code: name for _, code, name in LINK_PLATFORMS}
+PLATFORM_LABEL["guanwang"] = "官网"
+
+
+def platform_label(code_or_name: str) -> str:
+    """code 或自由文本 → 展示名。已知 code 翻译成中文，其余原样返回（自定义平台名）。"""
+    v = (code_or_name or "").strip()
+    return PLATFORM_LABEL.get(v, v)

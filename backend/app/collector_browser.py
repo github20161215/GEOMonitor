@@ -1,0 +1,705 @@
+"""浏览器模拟适配器：用 Playwright 打开 C 端对话页，模拟真实用户提问。
+
+适用范围
+--------
+官方 API 拿不到 C 端完整体验（产品卡、联网默认态、模型灰度、引用展示形态）。
+本适配器通过真实浏览器操作获取"用户看到的答案"，作为 API 口径的补充/校准。
+
+配置（写在 brand_platform_configs.execution_config）
+----------------------------------------------------
+    chat_url      https://chat.qwen.ai/            对话页地址（必填）
+    profile_dir   D:/data/profiles/qwen             持久化登录态目录（推荐，9.28 已接入）：
+                                                    launch_persistent_context，登录态/IndexedDB/
+                                                    设备缓存跨重启保留；与 storage_state 二选一，
+                                                    填了 profile_dir 时忽略 storage_state
+    storage_state D:/data/states/qwen.json          旧版登录态文件（兼容保留）
+    headless      false                             是否无头运行（默认 false：有头更不易被风控）
+    channel       chrome                            浏览器通道：chrome=系统真实 Chrome（推荐，
+                                                    真 TLS 指纹），启动失败自动退回内置 chromium
+    browser_args  ["--proxy-server=..."]            附加启动参数（代理等；不要加 --no-sandbox）
+    selectors     {"new_chat": "...", "input": "...", "send": "...",
+                   "answer": "...", "cite": "a[href]", "stop": "..."}   DOM 选择器
+    timeout       90                                单条问答超时秒数
+    interval      [3, 8]                            相邻两条之间的随机间隔秒数（调用方负责执行）
+
+运行前置
+--------
+    pip install patchright && patchright install chromium   # 推荐：patchright 为 Playwright 反检测
+    # 分支，API 完全兼容；未安装时自动退回 playwright
+    # channel=chrome 需系统已安装 Google Chrome
+    # 注意：浏览器 context 在一次采集任务内跨回答复用（每账号每平台串行），任务结束 close() 释放
+
+合规提示
+--------
+仅用于内部评估与已授权范围内的监测，需遵守各平台用户协议；建议串行低频，
+单账号每日提问量控制在平台正常使用范围内。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import re
+import time
+from datetime import datetime
+
+from . import models as m
+from .collector import (
+    MAX_CITATIONS,
+    PARSER_VERSION,
+    Citation,
+    PlatformAdapter,
+    RawAnswer,
+    parse_mentions,
+    register_adapter,
+)
+
+log = logging.getLogger("collector.browser")
+
+SHOT_DIR = os.environ.get("GEO_SHOT_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "shots"
+)
+
+DEFAULT_SELECTORS = {
+    "new_chat": "",
+    "input": "textarea",
+    "send": "button[type=submit]",
+    "answer": "main",
+    "cite": "a[href]",
+    "stop": "",
+}
+
+# 各平台实测过的选择器预设（用户配置的 selectors 优先级更高）
+PLATFORM_SELECTORS = {
+    # 通义千问已跳转 www.qianwen.com：输入框是 contenteditable div，回答区无 <main>；
+    # 引用来源折叠在「共参考 N 篇资料」面板里，需展开 + hover 来源卡才渲染出 <a>
+    "qwen": {
+        "new_chat": "text=新对话",
+        "input": '[contenteditable="true"]',
+        "send": "",
+        "answer": ".answer-common-card",
+        "cite": ".answer-common-card a[href]",
+        "cite_expand": True,
+    },
+    # 豆包未登录时输入框也存在（这是之前采到侧边栏垃圾的原因），靠未登录标记拦截
+    "doubao": {
+        "new_chat": '[data-testid="create_conversation_button"]',
+        "input": '[contenteditable="true"]',
+        "send": "",
+        "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
+    },
+}
+
+# 回答正文提取兜底链：配置选择器失败后依次尝试（不放 body——页面框架文本会当垃圾入库）
+# 顺序＝精确到宽泛：消息节点 → 回答卡 → markdown 正文 → 最容易误伤的 main
+ANSWER_FALLBACKS = [
+    ".answer-common-card",
+    '[data-testid*="receive_message"]',
+    '[data-testid*="assistant"]',
+    '[data-testid*="message"]',
+    '[class*="receive-message"]',
+    '[class*="receive_message"]',
+    '[class*="message-content"]',
+    '[class*="wrapper-answer"]',
+    '[class*="markdown"]',
+    "main",
+]
+
+# 页面框架文案（侧边栏、工具入口、时间戳、操作按钮）：抓正文时必须剔除，
+# 否则「main」这类宽泛容器会把整站导航当回答入库（豆包曾出现「对话/图像生成/PPT 生成…」）。
+UI_CHROME_LABELS = {
+    "对话", "新对话", "新建对话", "图像生成", "图片生成", "PPT 生成", "帮我写作", "写作",
+    "视频生成", "录音转写", "音乐生成", "更多", "专家", "智能体", "AI 搜索", "深度思考",
+    "联网搜索", "发送", "停止生成", "复制", "重新生成", "分享", "点赞", "点踩", "编辑",
+    "展开", "收起", "登录", "注册", "首页", "发现", "我的", "文档", "翻译", "学习", "工作",
+    "回到顶部", "上传", "附件", "语音", "清空对话",
+}
+UI_CHROME_RES = (
+    re.compile(r"^(今天|昨天|前天|刚刚|上午|下午|晚上)\s*\d{0,2}:?\d{0,2}$"),
+    re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$"),
+    re.compile(r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?$"),
+)
+# 这些选择器太宽泛，只能作为最后兜底（必须配合清洗与打分）
+GENERIC_CONTAINERS = ("main", "body", "#app", "#root", "div")
+
+
+class BrowserAdapter(PlatformAdapter):
+    code = "browser"
+    name = "浏览器模拟（Patchright/Playwright）"
+    surface = "browser"
+
+    def __init__(self, platform_code: str = "browser"):
+        self.platform_code = platform_code
+        self.cfg: dict = {}
+        self.selectors: dict = dict(DEFAULT_SELECTORS)
+        # 浏览器生命周期（9.28）：一次采集任务内跨回答复用，结束后 close() 统一释放。
+        # 旧实现每条回答 sync_playwright() 启停一次，成本高且丢 cookie。
+        self._pw = None          # Playwright/Patchright 实例
+        self._browser = None     # 经典路径的 Browser（无 profile_dir 时）
+        self._ctx = None         # 当前上下文（持久或经典）
+        self._ctx_key = None     # 当前上下文对应的 (平台, profile, storage_state) 键
+        self._pw_flavor = ""     # patchright / playwright
+        self._last_shot = ""     # 最近一次截图路径（写入 answer_records.screenshot_path）
+
+    # ---- 配置注入 ----
+    def prepare(self, db, brand: m.Brand, platform_code: str, profile_dir: str | None = None,
+                headless: bool | None = None) -> None:
+        """profile_dir：外部覆盖的浏览器档案目录（分配采集按访客指纹隔离登录态）。
+        传入后强制走持久化档案路径并清掉 storage_state，验证也按覆盖后的值做。
+        headless：外部覆盖是否无头运行（分配采集工作台勾选框），None = 用平台配置值。"""
+        self.platform_code = platform_code
+        c = (
+            db.query(m.BrandPlatformConfig)
+            .filter(
+                m.BrandPlatformConfig.brand_id == brand.id,
+                m.BrandPlatformConfig.platform_code == platform_code,
+            )
+            .first()
+        )
+        ec = (c.execution_config if c and c.execution_config else {}) or {}
+        if not ec.get("chat_url"):
+            raise RuntimeError(f"平台 {platform_code} 未配置对话页地址 chat_url")
+        if profile_dir:
+            ec = {**ec, "profile_dir": profile_dir, "storage_state": ""}
+        if headless is not None:
+            ec = {**ec, "headless": bool(headless)}
+        # 提前校验登录态，避免 Playwright 内部抛难懂的 JSONDecodeError
+        state = (ec.get("storage_state") or "").strip()
+        profile = (ec.get("profile_dir") or "").strip()
+        if state:
+            if not os.path.exists(state):
+                raise RuntimeError(f"登录态文件不存在：{state}（请先按说明文档生成 storage_state.json）")
+            try:
+                with open(state, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict) or "cookies" not in data:
+                    raise ValueError("缺少 cookies 字段")
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"登录态文件不是有效的 Playwright storage_state JSON（{state}）：{exc}。"
+                    "请按「采集使用说明」重新生成 storage_state，或清空该字段"
+                ) from exc
+        elif profile:
+            if not os.path.isdir(profile):
+                raise RuntimeError(f"profile 目录不存在：{profile}")
+        self.cfg = ec
+        self.selectors = {
+            **DEFAULT_SELECTORS,
+            **PLATFORM_SELECTORS.get(platform_code, {}),
+            **(ec.get("selectors") or {}),
+        }
+
+    # ---- 驱动与上下文生命周期（9.28）----
+    def _load_pw(self):
+        """优先 patchright（Playwright 反检测分支，补 Runtime.enable 等 CDP 泄漏），
+        未安装退回原版 playwright。实例跨回答复用。"""
+        if self._pw is None:
+            try:
+                from patchright.sync_api import sync_playwright  # type: ignore
+
+                self._pw = sync_playwright().start()
+                self._pw_flavor = "patchright"
+            except ImportError:
+                try:
+                    from playwright.sync_api import sync_playwright
+
+                    self._pw = sync_playwright().start()
+                    self._pw_flavor = "playwright"
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "未安装 patchright/playwright："
+                        "pip install patchright && patchright install chromium"
+                    ) from exc
+            log.info("浏览器驱动：%s", self._pw_flavor)
+        return self._pw
+
+    def _ensure_ctx(self):
+        """取当前平台上下文；平台/登录态配置变化时重建，同一配置跨回答复用。
+
+        - profile_dir → launch_persistent_context（真实 Chrome + 持久登录态，推荐）
+        - 否则退回旧路径：storage_state + 经典 launch（兼容）
+        - headless 默认 false；不自定义 viewport（持久路径 no_viewport，避免不一致暴露）
+        """
+        key = (
+            self.platform_code,
+            (self.cfg.get("profile_dir") or "").strip(),
+            (self.cfg.get("storage_state") or "").strip(),
+            bool(self.cfg.get("headless", False)),
+        )
+        if self._ctx is not None and self._ctx_key == key:
+            return self._ctx
+        self._close_ctx()
+        p = self._load_pw()
+        headless = bool(self.cfg.get("headless", False))
+        args = [a for a in (self.cfg.get("browser_args") or []) if a]
+        profile = (self.cfg.get("profile_dir") or "").strip()
+        if profile:
+            channel = (self.cfg.get("channel") or "chrome").strip()
+            try:
+                self._ctx = p.chromium.launch_persistent_context(
+                    user_data_dir=profile, channel=channel, headless=headless,
+                    no_viewport=True, locale="zh-CN", args=args,
+                )
+            except Exception:  # noqa: BLE001
+                if channel == "chromium":
+                    raise
+                # 未装系统 Chrome 时退回内置 chromium（补丁仍然生效）
+                log.warning("channel=%s 启动失败（未安装系统 Chrome？），退回内置 chromium", channel)
+                self._ctx = p.chromium.launch_persistent_context(
+                    user_data_dir=profile, headless=headless,
+                    no_viewport=True, locale="zh-CN", args=args,
+                )
+            self._ctx_key = key
+            return self._ctx
+        # 兼容旧路径：storage_state + 经典 launch
+        try:
+            self._browser = p.chromium.launch(headless=headless)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Chromium 启动失败：{str(exc)[:200]}") from exc
+        try:
+            self._ctx = self._browser.new_context(
+                locale="zh-CN",
+                viewport={"width": 1440, "height": 900},
+                storage_state=self.cfg.get("storage_state") or None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"浏览器上下文创建失败（通常是登录态文件问题）：{str(exc)[:200]}"
+            ) from exc
+        self._ctx_key = key
+        return self._ctx
+
+    def meta(self) -> dict:
+        profile = (self.cfg.get("profile_dir") or "").strip()
+        state = (self.cfg.get("storage_state") or "").strip()
+        return {
+            "login_state": "logged_in" if (profile or state) else "fresh",
+            "profile_id": os.path.basename(profile.replace("\\", "/").rstrip("/")) if profile else "",
+            "screenshot_path": self._last_shot or "",
+            "parser_version": PARSER_VERSION,
+        }
+
+    def close(self) -> None:
+        """释放浏览器与 Playwright 实例。幂等；采集结束统一调用。"""
+        self._close_ctx()
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._pw = None
+
+    def _close_ctx(self) -> None:
+        for attr in ("_ctx", "_browser"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
+        self._ctx_key = None
+
+    # ---- 主流程 ----
+    def fetch_answer(self, prompt: m.Prompt, brand: m.Brand, competitors: list[m.Competitor]) -> RawAnswer:
+        timeout = int(self.cfg.get("timeout") or 90) * 1000
+        text, links, shot_path = "", [], None
+
+        ctx = self._ensure_ctx()
+        page = ctx.new_page()
+        try:
+            page.set_default_timeout(timeout)
+            page.goto(self.cfg["chat_url"], wait_until="domcontentloaded")
+            self._check_captcha(page, "打开对话页时")
+            self._check_login(page)
+
+            try:
+                # 1) 新建会话，保证独立样本
+                if self.selectors.get("new_chat"):
+                    try:
+                        page.click(self.selectors["new_chat"], timeout=8000)
+                    except Exception:  # noqa: BLE001
+                        log.info("未找到新会话按钮，沿用当前页")
+
+                # 2) 输入并发送（选择器未命中自动兜底，避免 90s 空等）
+                self._fill_input(page, prompt.query_str)
+                self._send(page)
+
+                # 3) 等回答完成：停止按钮消失 + 正文长度稳定，二者取先满足
+                self._wait_answer(page, timeout)
+
+                # 4) 抓正文、引用、截图
+                text = self._extract_answer(page, prompt.query_str)
+                links = self._harvest_links(page)
+                shot_path = self._screenshot(page, brand, prompt)
+            except Exception:
+                # 失败现场截图留档，便于排查选择器/登录态问题
+                try:
+                    self._screenshot(page, brand, prompt)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+        finally:
+            # 只关页面，不关 context——同一平台的下一条回答继续复用（保留登录态与缓存）
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        self._last_shot = shot_path or ""
+        citations = self._citations(links)
+        mentions = parse_mentions(text, brand, competitors)
+        raw = RawAnswer(answer_text=text, mentions=mentions, citations=citations)
+        return raw
+
+    # ---- 内部 ----
+    _CAPTCHA_KEYWORDS = (
+        "请拖动下方滑块", "拖动滑块", "完成验证", "安全验证", "请完成以下操作",
+        "通过验证以确保正常访问",
+        # 字节系「语义推理」类验证：选图拖拽，之前没覆盖到，导致干等 90s 后把侧边栏当回答入库
+        "请选择所有符合", "拖拽到下方", "请按住滑块", "请完成下列验证", "点击此处完成验证",
+        "验证码", "请拖拽", "语义推理",
+    )
+    # 风控/验证 iframe：只认这几家验证服务，且必须是「可见」的 iframe——
+    # 页面常常预加载隐藏的验证 iframe，只看 URL 会误判，把正常采集拦下来。
+    _CAPTCHA_URL_HINTS = (
+        "verifycenter/captcha",
+        "verify.zijieapi.com",
+        "captcha/v2",
+        "captcha-delivery",
+        "geetest",
+        "nocaptcha",
+    )
+    _VISIBLE_IFRAMES_JS = """
+    () => Array.from(document.querySelectorAll('iframe')).filter(el => {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return r.width > 60 && r.height > 60
+        && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || 1) > 0.1;
+    }).map(el => el.src || '')
+    """
+
+    def _answer_scopes(self, page) -> list:
+        """回答正文可能在同站 iframe 里（豆包聊天区就是 /chat/<id> 子页，外层只有侧栏）。"""
+        scopes = [page]
+        for frame in page.frames:
+            try:
+                if frame == page.main_frame:
+                    continue
+                url = frame.url or ""
+            except Exception:  # noqa: BLE001
+                continue
+            if "/chat/" in url or "/chat" in url.rstrip("/"):
+                scopes.append(frame)
+        return scopes
+
+    def _check_captcha(self, page, where: str) -> None:
+        """风控检测：滑块/选图验证一旦出现立即失败，避免干等超时后抓到侧边栏垃圾。
+
+        1) 页面上**可见**的 iframe 指向验证服务（豆包/头条系用 rmc.bytedance.com）；
+           跨域 iframe 读不到文本，只能看 src，所以要求可见，避免被预加载的隐藏 iframe 误判。
+        2) 任何 frame 的正文命中验证关键词。
+        """
+        try:
+            visible_srcs = page.evaluate(self._VISIBLE_IFRAMES_JS) or []
+        except Exception:  # noqa: BLE001
+            visible_srcs = []
+        for src in visible_srcs:
+            low = (src or "").lower()
+            if any(h in low for h in self._CAPTCHA_URL_HINTS):
+                raise RuntimeError(
+                    f"{where}触发了平台风控（检测到可见的验证弹窗），本次未采集。"
+                    "建议：① 勾选「无头运行」关闭改用有头模式；② 降低采集频率；③ 稍后重试"
+                )
+        seen = set()
+        for frame in page.frames:
+            if frame.url in seen:
+                continue
+            seen.add(frame.url)
+            try:
+                body = frame.inner_text("body", timeout=2000)
+            except Exception:  # noqa: BLE001
+                continue
+            hit = next((kw for kw in self._CAPTCHA_KEYWORDS if kw in body), None)
+            if hit:
+                raise RuntimeError(
+                    f"{where}触发了平台风控（检测到「{hit}」验证弹窗），本次未采集。"
+                    "建议：① 去掉「无头运行」勾选改用有头模式；② 降低采集频率；③ 稍后重试"
+                )
+
+    def _check_login(self, page) -> None:
+        """登录态有效性检测：页面存在「未登录」标记节点立即失败，防止把页面框架当回答入库。
+
+        等待最多 5 秒让页面完成水合（SPA 渲染慢，goto 后立刻查会漏）；节点存在即判定，
+        不用可见性——侧栏收起等布局会让按钮不可见。
+        """
+        ind = self.selectors.get("login_indicator")
+        if not ind:
+            return
+        try:
+            page.locator(ind).first.wait_for(state="attached", timeout=5000)
+            raise RuntimeError(
+                "登录态已失效（页面处于未登录状态），本次未采集。"
+                "请回到「浏览器模拟」页执行「生成登录态」重新登录；若账号已被封禁请先更换账号"
+            )
+        except RuntimeError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass  # 5 秒内未出现未登录标记 → 视为已登录，放行
+
+    def _clean_answer(self, text: str, query: str = "") -> tuple[str, int]:
+        """剔除页面框架文案与回显的提问，返回 (清洗后正文, 被剔除的行数)。
+
+        豆包/千问这类 SPA 把侧边栏（对话/图像生成/PPT 生成…）也放在 main 里，
+        直接 inner_text("main") 会把导航当回答入库，所以统一清洗后再打分。
+        """
+        q = (query or "").strip()
+        kept, dropped = [], 0
+        for raw in (text or "").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line in UI_CHROME_LABELS:
+                dropped += 1
+                continue
+            if any(r.match(line) for r in UI_CHROME_RES):
+                dropped += 1
+                continue
+            if q and line == q:  # 回显的第一句提问
+                dropped += 1
+                continue
+            kept.append(line)
+        return "\n".join(kept).strip(), dropped
+
+    def _extract_answer(self, page, query: str = "") -> str:
+        """抓回答正文：多选择器 × 末几个节点候选，清洗后按「信息量−噪声」打分取最高。
+
+        泛容器（main/div 等）排在最后，且必须通过清洗打分才可能胜出，
+        避免再把整站导航当回答。
+        """
+        configured = (self.selectors.get("answer") or "").strip()
+        specific = [s for s in dict.fromkeys([configured, *ANSWER_FALLBACKS]) if s and s not in GENERIC_CONTAINERS]
+        generic = [s for s in dict.fromkeys([configured, *ANSWER_FALLBACKS]) if s in GENERIC_CONTAINERS]
+        candidates = specific + generic
+
+        best, best_score, tried = "", -1.0, []
+        for scope in self._answer_scopes(page):
+            for sel in candidates:
+                if sel not in tried:
+                    tried.append(sel)
+                try:
+                    loc = scope.locator(sel)
+                    total = loc.count()
+                except Exception:  # noqa: BLE001
+                    continue
+                if not total:
+                    continue
+                # 回答基本是页面最后一段消息：取末尾 3 个节点，越靠后给小加权
+                for idx in range(max(0, total - 3), total):
+                    try:
+                        raw = loc.nth(idx).inner_text(timeout=6000) or ""
+                    except Exception:  # noqa: BLE001
+                        continue
+                    cleaned, dropped = self._clean_answer(raw, query)
+                    if len(cleaned) < 20:  # 太短的多半是按钮/空壳，跳过
+                        continue
+                    # 噪声惩罚：被剔除的行越多，说明这个容器越像整页
+                    score = len(cleaned) / (1 + dropped * 0.8) + idx * 0.5
+                    if score > best_score:
+                        best, best_score = cleaned, score
+        if best:
+            if best_score < 120:  # 明显是噪声堆（清洗后几乎没内容）
+                log.warning("回答正文提取疑似噪声（score=%.0f），正文：%s", best_score, best[:80])
+            return best
+        # 全部失败：先查风控弹窗，给出更准确的失败原因
+        self._check_captcha(page, "抓取回答时")
+        raise RuntimeError(
+            f"未抓到回答正文（试过 {', '.join(tried[:4])}）。"
+            "请在 selectors.answer 里配置该平台实际的回答区选择器"
+        )
+
+    def _fill_input(self, page, text: str) -> None:
+        """往输入框填问题：配置选择器 → textarea → contenteditable，逐级兜底。"""
+        tried = []
+        for sel in dict.fromkeys([self.selectors.get("input") or "", "textarea", '[contenteditable="true"]']):
+            if not sel:
+                continue
+            tried.append(sel)
+            try:
+                loc = page.locator(sel).first
+                loc.wait_for(state="visible", timeout=5000)
+                if "contenteditable" in sel:
+                    loc.click()
+                    page.keyboard.insert_text(text)
+                else:
+                    loc.fill(text)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+        raise RuntimeError(
+            f"未找到输入框（试过 {', '.join(tried)}）。"
+            "请在「AI 采集设置」的 selectors.input 里配置该平台实际的输入框选择器"
+        )
+
+    def _send(self, page) -> str:
+        """发送：优先配置的按钮（短超时），未命中自动回车兜底。"""
+        send = self.selectors.get("send")
+        if send:
+            try:
+                page.click(send, timeout=6000)
+                return "click"
+            except Exception:  # noqa: BLE001
+                log.info("发送按钮 %s 未命中，改用回车发送", send)
+        page.keyboard.press("Enter")
+        return "enter"
+
+    def _answer_len(self, page) -> int:
+        """跨 frame 取回答区文本长度（豆包聊天区在 /chat/ iframe 里，外层只有侧边栏）。"""
+        best = 0
+        sels = [self.selectors.get("answer") or "", *ANSWER_FALLBACKS]
+        for scope in self._answer_scopes(page):
+            for sel in dict.fromkeys([s for s in sels if s]):
+                try:
+                    n = len(scope.inner_text(sel, timeout=2500))
+                except Exception:  # noqa: BLE001
+                    continue
+                if n > best:
+                    best = n
+        return best
+
+    def _wait_answer(self, page, timeout_ms: int) -> None:
+        """判定流式输出结束。整个等待期周期性检测风控弹窗，命中立即抛错。"""
+        stop = self.selectors.get("stop")
+        deadline = time.time() + timeout_ms / 1000
+        last_len, stable_since = -1, time.time()
+        tick = 0
+        while time.time() < deadline:
+            time.sleep(1.2)
+            tick += 1
+            # 每 3 次循环（约 4 秒）查一次风控：滑块验证可能在发送后延迟弹出
+            if tick % 3 == 0:
+                self._check_captcha(page, "发送提问后")
+            if stop:
+                try:
+                    if page.locator(stop).count() == 0:
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+            cur = self._answer_len(page)
+            if cur == last_len and cur > 0:
+                if time.time() - stable_since >= 2.5:
+                    return
+            else:
+                last_len, stable_since = cur, time.time()
+        log.warning("等待回答超时，按当前内容落库")
+
+    def _screenshot(self, page, brand: m.Brand, prompt: m.Prompt) -> str | None:
+        try:
+            day = datetime.now().strftime("%Y-%m-%d")
+            folder = os.path.join(SHOT_DIR, brand.id, day)
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"{self.platform_code}-{prompt.id[-8:]}-{int(time.time())}.png")
+            page.screenshot(path=path, full_page=False)
+            return path
+        except Exception as exc:  # noqa: BLE001
+            log.warning("截图失败: %s", exc)
+            return None
+
+    def _harvest_links(self, page) -> list[str]:
+        """收集引用外链：常规 cite 选择器 + 引用面板展开增强（qwen 实测链路）。"""
+        links: list[str] = []
+        if self.selectors.get("cite"):
+            try:
+                links += page.eval_on_selector_all(
+                    self.selectors["cite"], "els => els.map(e => e.href).filter(Boolean)"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        if self.selectors.get("cite_expand"):
+            links += self._expand_citations(page)
+        return links
+
+    def _expand_citations(self, page) -> list[str]:
+        """展开「共参考 N 篇资料」面板，hover 来源卡触发渲染后抓全页外链。"""
+        try:
+            trig = page.locator('span.cursor-pointer:has-text("篇资料")')
+            if trig.count():
+                trig.last.click(timeout=3000)
+                page.wait_for_timeout(1500)
+        except Exception:  # noqa: BLE001
+            log.info("未找到引用展开入口，跳过面板展开")
+        try:
+            cards = page.locator('[class*="link-title"]')
+            for i in range(min(cards.count(), 6)):
+                try:
+                    cards.nth(i).hover(timeout=1500)
+                    page.wait_for_timeout(300)
+                except Exception:  # noqa: BLE001
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            return page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]')).map(a => a.href)
+                    .filter(h => h.startsWith('http')
+                        && !/qianwen\\.com|tongyi\\.com|mmstat\\.com|aliapp\\.org|\\.aliyun\\.com/.test(h))"""
+            )
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _citations(self, links: list[str]) -> list[Citation]:
+        # 平台自身域名（chat_url 的 host）不算引用信源
+        own = set()
+        m = re.match(r"https?://([^/]+)", self.cfg.get("chat_url") or "")
+        if m:
+            h = m.group(1).lower()
+            own.add(h[4:] if h.startswith("www.") else h)
+        seen: set[str] = set()
+        out: list[Citation] = []
+        for url in links or []:
+            if not url.startswith("http"):
+                continue
+            host = url.split("/")[2].lower()
+            host = host[4:] if host.startswith("www.") else host
+            if host in seen or host in own:
+                continue
+            seen.add(host)
+            out.append(Citation(domain=host, url=url, title=host))
+            if len(out) >= MAX_CITATIONS:
+                break
+        return out
+
+
+register_adapter(BrowserAdapter)
+
+
+# --------------------------------------------------------------------------
+# CLI：python -m app.collector_browser run --platform qwen --brand <id> --limit 3
+# --------------------------------------------------------------------------
+def main() -> int:
+    from .collector import run_collection
+
+    import argparse
+
+    ap = argparse.ArgumentParser(description="浏览器模拟采集")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    run_p = sub.add_parser("run")
+    run_p.add_argument("--platform", required=True, help="平台 code，如 qwen / doubao")
+    run_p.add_argument("--brand")
+    run_p.add_argument("--limit", type=int)
+    run_p.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    # browser 适配器按平台 code 调用：临时注册别名
+    from . import collector as c
+
+    c.ADAPTERS[args.platform] = BrowserAdapter
+    stats = run_collection(args.platform, args.brand, args.limit, args.dry_run)
+    print(stats)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

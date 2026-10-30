@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>分配采集工作台</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; background: #f1f5f9; color: #1e293b; min-height: 100vh; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 28px 16px 60px; }
+  .head { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+  .logo { width: 34px; height: 34px; border-radius: 9px; background: linear-gradient(135deg, #2563eb, #7c3aed); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px; }
+  .head h1 { font-size: 18px; }
+  .head span { font-size: 12px; color: #94a3b8; }
+  .card { background: #fff; border-radius: 14px; padding: 18px 20px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(15,23,42,.06); }
+  .card h2 { font-size: 14px; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
+  .tag { display: inline-block; padding: 2px 9px; border-radius: 20px; font-size: 11px; background: #eff6ff; color: #2563eb; }
+  .tag.gray { background: #f1f5f9; color: #64748b; }
+  .tag.green { background: #ecfdf5; color: #059669; }
+  .tag.amber { background: #fffbeb; color: #b45309; }
+  .tag.red { background: #fef2f2; color: #dc2626; }
+  .qitem { display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 8px; font-size: 13.5px; line-height: 1.55; }
+  .qitem .no { flex-shrink: 0; width: 22px; height: 22px; border-radius: 6px; background: #eff6ff; color: #2563eb; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: 1px; }
+  .qitem .st { margin-left: auto; flex-shrink: 0; }
+  .fp { font-family: Consolas, monospace; font-size: 12px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 8px 10px; word-break: break-all; color: #475569; }
+  .fp b { color: #1e293b; }
+  .hint { font-size: 12px; color: #94a3b8; line-height: 1.7; margin-top: 6px; }
+  .btn { border: none; border-radius: 10px; padding: 10px 18px; font-size: 13.5px; cursor: pointer; background: #e2e8f0; color: #334155; }
+  .btn.primary { background: #2563eb; color: #fff; font-weight: 600; }
+  .btn.primary:disabled { background: #94a3b8; cursor: not-allowed; }
+  .btn.blk { width: 100%; padding: 13px; font-size: 15px; }
+  .modes { display: flex; gap: 8px; margin-bottom: 14px; }
+  .mode { flex: 1; border: 1.5px solid #e2e8f0; border-radius: 10px; padding: 10px; text-align: center; cursor: pointer; font-size: 13px; }
+  .mode.on { border-color: #2563eb; background: #eff6ff; color: #2563eb; font-weight: 600; }
+  .mode small { display: block; color: #94a3b8; font-size: 11px; margin-top: 3px; font-weight: 400; }
+  .plat { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 8px; font-size: 13.5px; }
+  .plat .nm { font-weight: 600; }
+  .plat .code { font-size: 11px; color: #94a3b8; }
+  .plat .act { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  .btn.sm { padding: 6px 14px; font-size: 12.5px; border-radius: 8px; }
+  .btn.sm.primary { background: #2563eb; color: #fff; }
+  .btn.sm.danger { background: #fee2e2; color: #b91c1c; }
+  .log { background: #0f172a; color: #a5f3fc; font-family: Consolas, monospace; font-size: 11.5px; border-radius: 10px; padding: 12px; max-height: 200px; overflow-y: auto; line-height: 1.7; white-space: pre-wrap; }
+  .log.hidden { display: none; }
+  .bar { height: 8px; background: #e2e8f0; border-radius: 6px; overflow: hidden; margin: 10px 0 6px; }
+  .bar i { display: block; height: 100%; background: linear-gradient(90deg, #2563eb, #7c3aed); border-radius: 6px; transition: width .4s; }
+  .done-hero { text-align: center; padding: 26px 0 10px; }
+  .done-hero .ic { font-size: 42px; }
+  .done-hero p { margin-top: 10px; font-size: 14px; color: #475569; line-height: 1.7; }
+  .err { text-align: center; padding: 40px 0; color: #64748b; font-size: 14px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .mask { position: fixed; inset: 0; background: rgba(15,23,42,.45); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 20px; }
+  .modal { background: #fff; border-radius: 14px; padding: 20px; max-width: 420px; width: 100%; box-shadow: 0 10px 40px rgba(15,23,42,.25); }
+  .modal.wide { max-width: 580px; }
+  .modal h3 { font-size: 15px; margin-bottom: 10px; }
+  .modal p { font-size: 13px; color: #475569; line-height: 1.9; }
+  .modal .ops { display: flex; gap: 10px; margin-top: 16px; justify-content: flex-end; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div class="logo">AB</div>
+    <div><h1>分配采集工作台</h1><span>领取属于你的采集任务，本页数据采集完成后自动释放</span></div>
+  </div>
+  <div id="main"><div class="card"><div class="err">加载中…</div></div></div>
+</div>
+
+<script>
+/* ---------- 浏览器指纹：唯一标识本机浏览器，服务端据此保留登录档案 ---------- */
+function getFingerprint() {
+  let fp = localStorage.getItem("ab_collect_fp");
+  if (!fp) {
+    const buf = new Uint8Array(16);
+    crypto.getRandomValues(buf);
+    fp = [...buf].map(b => b.toString(16).padStart(2, "0")).join("");
+    localStorage.setItem("ab_collect_fp", fp);
+  }
+  return fp;
+}
+const TOKEN = new URLSearchParams(location.search).get("token");
+const FP = getFingerprint();
+let PLATFORMS = [];
+let LOGIN_POLL = null;
+let POLL = null;
+let COOLDOWN = { until: 0, allOk: false, timer: null };   // 风控冷却：按钮倒计时锁定
+let LAST_STATUS = null;  // 最近一次采集状态（弹窗收起后重新打开时回放）
+
+function esc(v) { return String(v ?? "").replace(/[&<>"]/g, s => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[s])); }
+
+async function jget(url) {
+  const r = await fetch(url);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || r.statusText);
+  return d;
+}
+async function jpost(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || r.statusText);
+  return d;
+}
+
+function renderError(msg) {
+  document.getElementById("main").innerHTML = `<div class="card"><div class="err">😢 ${esc(msg)}</div></div>`;
+}
+
+/* ---------- 领取页 ---------- */
+async function load() {
+  if (!TOKEN) { renderError("链接缺少 token，请让分享者重新复制完整链接"); return; }
+  let d;
+  try {
+    d = await jget(`/api/collect-share/${encodeURIComponent(TOKEN)}?fp=${encodeURIComponent(FP)}`);
+  } catch (e) { renderError(e.message); return; }
+
+  if (d.exhausted) {
+    document.getElementById("main").innerHTML = `
+      <div class="card"><div class="done-hero">
+        <div class="ic">🎉</div>
+        <p><b>本批任务已全部分配完毕</b><br>感谢参与！没有剩余待采集的提问了。</p>
+      </div></div>`;
+    return;
+  }
+  renderWorkbench(d);
+}
+
+function renderWorkbench(d) {
+  const b = d.batch;
+  LAST_STATUS = b;
+  const results = b.prompt_results || {};
+  const items = (b.prompt_ids || []).map((pid, i) => {
+    const q = (b.prompts || {})[pid] || "（提问已删除）";
+    const result = results[pid];
+    const st = result === "success" || b.status === "done" ? '<span class="tag green">✔ 已完成</span>'
+      : result === "failed" ? '<span class="tag red">✕ 未完成</span>'
+      : result === "skipped" ? '<span class="tag amber">⊘ 已跳过</span>'
+      : b.status === "running" ? `<span class="tag gray" id="qst-${i}">采集中…</span>`
+      : '<span class="tag amber">待开始</span>';
+    return `<div class="qitem"><span class="no">${i + 1}</span><span style="flex:1">${esc(q)}</span><span class="st">${st}</span></div>`;
+  }).join("");
+
+  document.getElementById("main").innerHTML = `
+    ${d.share.note ? `<div class="card"><div style="font-size:13px;color:#475569">📋 任务说明：${esc(d.share.note)}</div></div>` : ""}
+    <div class="card">
+      <h2>你分到的采集提问 <span class="tag">${(b.prompt_ids || []).length} 条</span></h2>
+      ${items}
+      <div class="hint">每人每批分配 3 条提问；由采集服务统一执行，采集完成的回答会自动进入品牌监控数据。</div>
+    </div>
+    ${b.status === "running" ? renderRunning(b) : (b.status === "assigned" || b.status === "failed" || b.status === "incomplete") ? renderStart(b.status === "failed", b.done_at, b) : renderDone(b)}
+  `;
+
+  const go = document.getElementById("goBtn");
+  if (go) go.onclick = startCollect;
+  // 风控冷却：失败批次以结束时间起算 10 分钟，期间锁定开始按钮
+  const abortAt = (b.status === "failed" && b.done_at) ? new Date(b.done_at).getTime() : 0;
+  COOLDOWN.until = abortAt ? abortAt + 10 * 60 * 1000 : 0;
+  if (COOLDOWN.timer) { clearInterval(COOLDOWN.timer); COOLDOWN.timer = null; }
+  if (b.status === "running") {
+    // 打开页面时批次已在跑：自动弹出日志窗 + 恢复进度轮询
+    openRunModal();
+    pollOnce(true);
+    if (POLL) clearInterval(POLL);
+    POLL = setInterval(() => pollOnce(false), 3000);
+  }
+  loadPlatforms();
+}
+
+function renderStart(wasAborted, doneAt, b) {
+  const cooling = wasAborted && doneAt && Date.now() < new Date(doneAt).getTime() + 600000;
+  const results = b.prompt_results || {};
+  const pending = (b.prompt_ids || []).filter(pid => results[pid] !== "success").length;
+  return `
+    ${wasAborted ? (cooling
+      ? `<div class="card" style="border-left:4px solid #dc2626"><div style="font-size:13px;color:#b91c1c">⚠ 上次采集因平台风控中止，未采集的提问已保留。开始按钮已锁定 10 分钟（倒计时见下方），冷却结束再重试，避免加重风控。</div></div>`
+      : `<div class="card" style="border-left:4px solid #f59e0b"><div style="font-size:13px;color:#b45309">上次采集因平台风控中止，未采集的提问已保留；冷却已结束，现在可直接重新开始。</div></div>`)
+    : ""}
+    ${(b.status === "incomplete" || pending) ? `<div class="card" style="border-left:4px solid #f59e0b"><div style="font-size:13px;color:#b45309">本批还有 <b>${pending}</b> 个勾选项未完成，系统已停止推进下一批。再次开始只会补采未完成项；全部成功后才释放并允许领取下一批。</div></div>` : ""}
+    <div class="card">
+      <h2>第一步 · 登录各平台 <span class="tag amber">用你自己的账号</span>
+        <label style="margin-left:auto;font-size:12px;font-weight:400;color:#475569;display:flex;align-items:center;gap:5px;cursor:pointer" title="默认弹出可见浏览器窗口；勾选后浏览器在服务器后台无头运行，屏幕上不会弹窗（适合采集服务器不在本机/无显示器的情况）">
+          <input type="checkbox" id="headlessChk"> 启用无头浏览器
+        </label>
+      </h2>
+      <div id="cfgList"><div class="hint">加载平台清单中…</div></div>
+      <div class="hint">逐个平台操作：点「去登录」→ 确认后在弹出的浏览器窗口里<b>用你自己的账号登录</b> → <b>登录成功后不要关闭窗口</b> → 回到本页点「我已登录，保存」，浏览器会自动关闭并保存登录态。保存完一个再配下一个，全部显示 ✔ 后即可开始采集。登录只需配置一次，之后自动记住。</div>
+      <div class="log hidden" id="loginLog"></div>
+    </div>
+    <div class="card">
+      <h2>第二步 · 开始采集</h2>
+      <button class="btn primary blk" id="goBtn" disabled>请先完成全部平台登录配置</button>
+      <div class="hint" id="startHint">全部平台配置完成后方可开始；采集由服务器浏览器执行，可关闭页面，进度保留在服务端。</div>
+    </div>`;
+}
+
+/* ---------- 平台配置清单 + 指纹登录 ---------- */
+async function loadPlatforms() {
+  let d;
+  try {
+    d = await jget(`/api/collect-share/${encodeURIComponent(TOKEN)}/platforms?fp=${encodeURIComponent(FP)}`);
+  } catch (e) {
+    const box = document.getElementById("cfgList");
+    if (box) box.innerHTML = `<div class="hint">平台清单加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+  PLATFORMS = d.platforms || [];
+  const box = document.getElementById("cfgList");
+  if (!box) return;
+  if (!PLATFORMS.length) {
+    box.innerHTML = `<div class="hint">该任务未配置任何采集平台，请联系管理员。</div>`;
+    return;
+  }
+  box.innerHTML = PLATFORMS.map(p => `
+    <div class="plat">
+      <span>
+        <span class="nm">${esc(p.name)}</span>
+        <span class="code">${esc(p.code)}${p.chat_url ? "" : " · 管理员配置中"}</span>
+      </span>
+      <span class="act">
+        ${p.configured
+          ? `<span class="tag green">✔ 已配置</span><button class="btn sm danger" onclick="resetPlatform('${esc(p.code)}')">清除数据</button>`
+          : `<button class="btn sm primary" onclick="confirmLogin('${esc(p.code)}')">去登录</button>`}
+      </span>
+    </div>`).join("");
+  updateStartState(d.all_configured);
+}
+
+function updateStartState(allOk) {
+  COOLDOWN.allOk = allOk;   // 记录最新就绪状态：冷却倒计时结束后据此恢复按钮
+  const btn = document.getElementById("goBtn");
+  const hint = document.getElementById("startHint");
+  if (!btn) return;
+  // 冷却期优先显示倒计时（平台是否配置好都不影响）：冷却结束时重新拉取配置状态
+  if (Date.now() < COOLDOWN.until) {
+    if (COOLDOWN.timer) clearInterval(COOLDOWN.timer);
+    const tick = () => {
+      const b = document.getElementById("goBtn");
+      const left = Math.ceil((COOLDOWN.until - Date.now()) / 1000);
+      if (!b) { clearInterval(COOLDOWN.timer); COOLDOWN.timer = null; return; }
+      if (left <= 0) {
+        clearInterval(COOLDOWN.timer); COOLDOWN.timer = null;
+        loadPlatforms();   // 冷却结束：重新拉取平台配置状态并解锁开始按钮
+        return;
+      }
+      const mm = String(Math.floor(left / 60)).padStart(2, "0");
+      const ss = String(left % 60).padStart(2, "0");
+      b.disabled = true;
+      b.textContent = `风控冷却中，${mm}:${ss} 后可重试`;
+    };
+    tick();
+    COOLDOWN.timer = setInterval(tick, 1000);
+    return;
+  }
+  if (!allOk) {
+    btn.disabled = true;
+    btn.textContent = "请先完成全部平台登录配置";
+    return;
+  }
+  btn.disabled = false;
+  const results = LAST_STATUS?.prompt_results || {};
+  const hasPending = (LAST_STATUS?.prompt_ids || []).some(pid => results[pid] !== "success");
+  btn.textContent = hasPending ? "继续采集未完成项" : `开始采集（${PLATFORMS.length} 个平台）`;
+  if (hint) hint.textContent = "配置已就绪。点开始后会弹出实时日志窗口展示采集进度（可收起）；采集由服务器浏览器执行（默认有头：屏幕上会弹出采集窗口；可勾选上方「启用无头浏览器」改为后台运行），可关闭页面，进度保留在服务端；用同一浏览器再次打开链接可继续查看。";
+}
+
+/* ---------- 清除单个平台数据：删该平台登录档案，需重新登录 ---------- */
+function resetPlatform(platform) {
+  const plat = PLATFORMS.find(p => p.code === platform) || { name: platform };
+  const old = document.getElementById("loginMask");
+  if (old) old.remove();
+  const mask = document.createElement("div");
+  mask.className = "mask";
+  mask.id = "loginMask";
+  mask.innerHTML = `
+    <div class="modal">
+      <h3>清除 ${esc(plat.name)} 登录数据</h3>
+      <p>将删除你在 <b>${esc(plat.name)}</b> 的登录数据（登录标记 + 该平台 Cookie），其他平台不受影响。清除后需重新登录该平台才能开始采集。</p>
+      <p style="margin-top:8px;color:#b91c1c">确定要清除并重新登录吗？</p>
+      <div class="ops">
+        <button class="btn" onclick="document.getElementById('loginMask').remove()">取消</button>
+        <button class="btn" style="background:#dc2626;color:#fff" id="mkResetBtn">确定清除</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector("#mkResetBtn").onclick = async () => {
+    mask.remove();
+    try {
+      await jpost(`/api/collect-share/${encodeURIComponent(TOKEN)}/reset-platform`, { fp: FP, platform });
+      loadPlatforms();
+    } catch (e) { alert("清除失败：" + e.message); }
+  };
+}
+
+/* ---------- 登录确认框：说明流程后再弹出浏览器 ---------- */
+function confirmLogin(platform) {
+  const plat = PLATFORMS.find(p => p.code === platform) || { name: platform };
+  const headless = !!document.getElementById("headlessChk")?.checked;
+  const old = document.getElementById("loginMask");
+  if (old) old.remove();
+  const mask = document.createElement("div");
+  mask.className = "mask";
+  mask.id = "loginMask";
+  mask.innerHTML = `
+    <div class="modal">
+      <h3>登录 ${esc(plat.name)}${headless ? ' <span class="tag gray">无头模式</span>' : ''}</h3>
+      <p>${headless
+        ? "已勾选<b>无头浏览器</b>：不会弹出可见窗口，浏览器在服务器后台打开并加载登录档案。"
+        : "点击「弹出浏览器登录」后，服务器会弹出一个浏览器窗口并打开 " + esc(plat.name) + " 对话页："}</p>
+      <p style="margin-top:8px">${headless
+        ? "点击「弹出浏览器登录」后，服务器后台用本指纹已保存的登录态直接完成配置并保存。"
+        : "① 在弹出的窗口里<b>用你自己的账号登录</b>；<br>② 登录成功后<b>不要关闭窗口</b>；<br>③ 回到本页点击下方「我已登录，保存」，浏览器窗口会<b>自动关闭</b>并保存登录态。"}</p>
+      <div class="ops">
+        <button class="btn" onclick="document.getElementById('loginMask').remove()">取消</button>
+        <button class="btn primary" id="mkLoginBtn">${headless ? "开始无头登录" : "弹出浏览器登录"}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector("#mkLoginBtn").onclick = () => { mask.remove(); startLogin(platform); };
+}
+
+async function startLogin(platform) {
+  const headless = !!document.getElementById("headlessChk")?.checked;
+  try {
+    await jpost(`/api/collect-share/${encodeURIComponent(TOKEN)}/login`, { fp: FP, platform, headless });
+  } catch (e) { alert("启动登录失败：" + e.message); return; }
+  pollLogin(platform, true);
+  clearInterval(LOGIN_POLL);
+  LOGIN_POLL = setInterval(() => pollLogin(platform, false), 2000);
+}
+
+async function pollLogin(platform, first) {
+  let d;
+  try {
+    d = (await jget(`/api/collect-share/${encodeURIComponent(TOKEN)}/login/status?fp=${encodeURIComponent(FP)}`)).job;
+  } catch (e) { return; }
+  const logBox = document.getElementById("loginLog");
+  if (logBox && (d.log || []).length) {
+    logBox.classList.remove("hidden");
+    logBox.textContent = (d.log || []).join("\n");
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+  if (d.status === "running" && !document.getElementById("saveLoginBtn")) {
+    // 显示「我已登录，保存」按钮
+    const plat = PLATFORMS.find(p => p.code === platform);
+    if (plat && !plat.configured) {
+      const act = logBox.parentElement;
+      const bar = document.createElement("div");
+      bar.style.cssText = "margin-top:10px";
+      bar.innerHTML = `<button class="btn sm primary" id="saveLoginBtn">我已登录，保存（${esc(plat.name)}）</button>`;
+      bar.querySelector("button").onclick = saveLogin.bind(null, platform);
+      logBox.after(bar);
+    }
+  }
+  if (d.status === "done" || d.status === "failed") {
+    clearInterval(LOGIN_POLL);
+    const save = document.getElementById("saveLoginBtn");
+    if (save) save.parentElement.remove();
+    if (d.status === "failed") alert("登录配置失败：" + (d.error || "请重试"));
+    loadPlatforms();  // 刷新配置状态；全部就绪则解锁开始按钮
+  }
+}
+
+async function saveLogin(platform) {
+  try {
+    await jpost(`/api/collect-share/${encodeURIComponent(TOKEN)}/login/save`, { fp: FP, platform });
+  } catch (e) { alert(e.message); }
+}
+
+function renderRunning(b) {
+  const total = (b.prompt_ids || []).length || 3;
+  const done = b.done_count || 0;
+  const pct = Math.round(done / total * 100);
+  LAST_STATUS = { log: b.log || [], done_count: done, prompt_ids: b.prompt_ids };
+  return `
+    <div class="card">
+      <h2>采集进度 <span class="tag green">${done}/${total}</span></h2>
+      <div class="bar"><i style="width:${pct}%"></i></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary blk" style="flex:1" onclick="openRunModal()">查看实时日志</button>
+        <button class="btn blk stopBtn" style="flex:1;background:#fee2e2;color:#b91c1c" onclick="stopCollect()">停止采集</button>
+      </div>
+      <div class="hint" style="margin:8px 0 0">采集进行中，由服务器执行；关掉本页不影响采集进度。</div>
+    </div>`;
+}
+
+function renderDone(b) {
+  const count = (b?.prompt_ids || []).length || 3;
+  return `
+    <div class="card"><div class="done-hero">
+      <div class="ic">✅</div>
+      <p><b>本批 ${count} 条提问全部采集成功</b><br>分配的数据已释放，感谢参与！<br><span style="font-size:12px;color:#94a3b8">可关闭页面；如还有剩余任务，刷新链接可继续领取下一批。</span></p>
+    </div></div>
+    <div class="card"><button class="btn primary blk" onclick="location.reload()">看看还有没有剩余任务</button></div>`;
+}
+
+/* ---------- 采集日志弹窗 ---------- */
+function openRunModal(logLines, done, total) {
+  if (logLines === undefined && LAST_STATUS) {
+    logLines = LAST_STATUS.log || [];
+    done = done ?? LAST_STATUS.done_count;
+    total = total ?? ((LAST_STATUS.prompt_ids || []).length || 3);
+  }
+  let m = document.getElementById("runMask");
+  if (!m) {
+    m = document.createElement("div");
+    m.className = "mask";
+    m.id = "runMask";
+    m.innerHTML = `
+      <div class="modal wide">
+        <div class="row" style="justify-content:space-between">
+          <h3 style="margin:0">采集实时日志 <span class="tag green" id="mCnt"></span></h3>
+          <div class="row">
+            <button class="btn sm stopBtn" id="mStop" style="background:#fee2e2;color:#b91c1c">停止采集</button>
+            <button class="btn sm" id="mHide">收起</button>
+          </div>
+        </div>
+        <div class="bar" style="margin-top:12px"><i id="mBar" style="width:0%"></i></div>
+        <div class="log" id="runLog" style="max-height:340px;margin-top:10px">等待日志…</div>
+        <div class="hint" style="margin-top:8px">采集由服务器执行；点「收起」最小化到页面，关掉本页也不影响采集进度。</div>
+      </div>`;
+    document.body.appendChild(m);
+    m.querySelector("#mHide").onclick = () => m.remove();
+    m.querySelector("#mStop").onclick = () => stopCollect(false);
+  }
+  if (logLines !== undefined) {
+    const lg = m.querySelector("#runLog");
+    lg.textContent = (logLines || []).join("\n") || "等待日志…";
+    lg.scrollTop = lg.scrollHeight;
+  }
+  const pct = total ? Math.round((done || 0) / total * 100) : 0;
+  m.querySelector("#mBar").style.width = pct + "%";
+  m.querySelector("#mCnt").textContent = `${done || 0}/${total}`;
+}
+
+function closeRunModal() {
+  const m = document.getElementById("runMask");
+  if (m) m.remove();
+}
+
+/* ---------- 停止采集 ---------- */
+let STOP_TIMER = null;
+
+async function stopCollect(force) {
+  force = force === true;
+  if (!force && !confirm("确定停止本次采集吗？已采集的结果保留，未采集的提问可随时重新开始。")) return;
+  const paint = (txt, dis, red) => document.querySelectorAll(".stopBtn").forEach(b => {
+    b.disabled = dis;
+    b.textContent = txt;
+    if (red) { b.style.background = "#dc2626"; b.style.color = "#fff"; }
+  });
+  paint(force ? "强制停止中…" : "停止中…（等当前这条结束）", true, false);
+  try {
+    await jpost(`/api/collect-share/${encodeURIComponent(TOKEN)}/stop`, { fp: FP, force });
+  } catch (e) {
+    if (STOP_TIMER) { clearTimeout(STOP_TIMER); STOP_TIMER = null; }
+    paint("停止采集", false, false);
+    alert("停止失败：" + e.message);
+    return;
+  }
+  if (!force) {
+    /* 15 秒还没停（当前提问卡住，如平台弹验证码）→ 按钮升级为「强制停止」 */
+    if (STOP_TIMER) clearTimeout(STOP_TIMER);
+    STOP_TIMER = setTimeout(() => {
+      STOP_TIMER = null;
+      document.querySelectorAll(".stopBtn").forEach(b => {
+        b.disabled = false;
+        b.textContent = "强制停止";
+        b.style.background = "#dc2626";
+        b.style.color = "#fff";
+        b.onclick = () => stopCollect(true);
+      });
+    }, 15000);
+  }
+}
+
+/* ---------- 开始采集 + 轮询 ---------- */
+async function startCollect() {
+  const btn = document.getElementById("goBtn");
+  const headless = !!document.getElementById("headlessChk")?.checked;
+  btn.disabled = true; btn.textContent = "启动中…";
+  try {
+    await jpost(`/api/collect-share/${encodeURIComponent(TOKEN)}/start`, { fp: FP, adapter: "browser", headless });
+  } catch (e) {
+    btn.disabled = false;
+    const results = LAST_STATUS?.prompt_results || {};
+    const hasPending = (LAST_STATUS?.prompt_ids || []).some(pid => results[pid] !== "success");
+    btn.textContent = hasPending ? "继续采集未完成项" : "开始采集";
+    alert("启动失败：" + e.message);
+    return;
+  }
+  /* 点开始立即弹出日志窗 */
+  const total = (LAST_STATUS?.prompt_ids || []).length || 3;
+  openRunModal([], 0, total);
+  pollOnce(true);
+  if (POLL) clearInterval(POLL);
+  POLL = setInterval(() => pollOnce(false), 3000);
+}
+
+async function pollOnce(first) {
+  let d;
+  try {
+    d = await jget(`/api/collect-share/${encodeURIComponent(TOKEN)}/status?fp=${encodeURIComponent(FP)}`);
+  } catch (e) { return; }
+  LAST_STATUS = d;
+  const main = document.getElementById("main");
+  if (d.released) {
+    clearInterval(POLL);
+    closeRunModal();
+    /* 采集完成 → 分配数据消失 */
+    main.innerHTML = renderDoneShared();
+    return;
+  }
+  const total = (d.prompt_ids || []).length || 3;
+  const done = d.done_count || 0;
+  const pct = Math.round(done / total * 100);
+  /* 采集已停止/异常复位 → 回到工作台界面（非 running 状态由 load() 重新渲染） */
+  if (d.status && d.status !== "running") {
+    clearInterval(POLL);
+    closeRunModal();
+    const prog = document.getElementById("progCard");
+    if (prog) prog.remove();
+    load();
+    return;
+  }
+  /* 实时日志在弹窗里刷新（弹窗开着才写） */
+  if (document.getElementById("runMask")) openRunModal(d.log || [], done, total);
+  /* 页面上保留迷你进度卡（弹窗收起后仍可见） */
+  let holder = document.getElementById("progCard");
+  if (!holder) {
+    holder = document.createElement("div");
+    holder.id = "progCard";
+    main.appendChild(holder);
+  }
+  holder.innerHTML = `
+    <div class="card">
+      <h2>采集进度 <span class="tag green">${done}/${total}</span></h2>
+      <div class="bar"><i style="width:${pct}%"></i></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary blk" style="flex:1" onclick="openRunModal()">查看实时日志</button>
+        <button class="btn blk stopBtn" style="flex:1;background:#fee2e2;color:#b91c1c" onclick="stopCollect()">停止采集</button>
+      </div>
+      <div class="hint" style="margin:8px 0 0">完成后本页分配的数据将自动释放消失。</div>
+    </div>`;
+}
+
+function renderDoneShared() {
+  return `
+    <div class="card"><div class="done-hero">
+      <div class="ic">✅</div>
+      <p><b>本批提问全部采集成功</b><br>分配的数据已释放，感谢参与！</p>
+    </div></div>
+    <div class="card"><button class="btn primary blk" onclick="location.reload()">看看还有没有剩余任务</button></div>`;
+}
+
+load();
+</script>
+</body>
+</html>

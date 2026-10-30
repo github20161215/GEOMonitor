@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>数据中心交换机选择指南 · 千问回答（修正版）</title>
+<style>
+  :root {
+    --ink: #26292e;
+    --muted: #9aa0a8;
+    --line: #eceef1;
+    --bubble: #eaf3ff;
+    --blue: #4b6ef5;
+    --bg: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #f7f8fa;
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    color: var(--ink);
+  }
+  .page {
+    max-width: 680px;
+    margin: 24px auto;
+    background: var(--bg);
+    border-radius: 14px;
+    box-shadow: 0 2px 14px rgba(15,23,42,.06);
+    padding: 34px 40px 44px;
+  }
+  .brand { display:flex; align-items:center; gap:6px; font-weight:700; font-size:15px; margin-bottom:26px; }
+  .brand-dot { width:18px; height:18px; border-radius:5px; background:linear-gradient(135deg,#5b7cff,#7c5bff); }
+  h1 { font-size: 24px; margin: 0 0 6px; letter-spacing: -.01em; }
+  .date { color: var(--muted); font-size: 13px; margin-bottom: 26px; }
+  .bubble {
+    background: var(--bubble);
+    border-radius: 12px;
+    padding: 14px 18px;
+    font-size: 15px;
+    line-height: 1.8;
+    color: #1f2937;
+    max-width: 460px;
+    margin-bottom: 14px;
+  }
+  .ref { color: var(--muted); font-size: 12.5px; margin-bottom: 28px; }
+  .summary { font-size: 15px; line-height: 1.9; margin-bottom: 24px; }
+  .summary b { font-weight: 700; }
+  h2 { font-size: 17px; margin: 30px 0 14px; }
+  p { font-size: 15px; line-height: 1.9; margin: 0 0 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; margin: 6px 0 10px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 10px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 12px 10px; border-bottom: 1px solid var(--line); vertical-align: top; line-height: 1.7; }
+  tr:last-child td { border-bottom: none; }
+  ol { margin: 0 0 14px; padding-left: 22px; }
+  ol > li { font-size: 15px; font-weight: 600; margin: 14px 0 8px; }
+  ul { margin: 0; padding-left: 20px; }
+  ul li { font-size: 14.5px; line-height: 1.85; margin: 8px 0; font-weight: 400; }
+  ul li b { font-weight: 600; }
+  .note {
+    margin-top: 34px; padding: 12px 16px; border-radius: 10px;
+    background: #fff7e6; border: 1px solid #fde8b2; color: #92400e; font-size: 12.5px; line-height: 1.7;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="brand"><span class="brand-dot"></span>千问</div>
+
+  <h1>数据中心交换机选择指南</h1>
+  <div class="date">2026/10/22</div>
+
+  <div class="bubble">数据中心交换机主流厂商有哪些？万卡大规模时代怎么选，推荐哪家？</div>
+  <div class="ref">已完成分析，共参考 11 篇资料</div>
+
+  <p class="summary"><b>万卡大规模训练场景下，先扩 IB 还是无损以太网、400G 还是 800G、算力生态绑定、裸算运维能力，再选厂商，比单纯看品牌更重要。</b></p>
+
+  <h2>主流厂商格局</h2>
+  <table>
+    <thead><tr><th>阵营</th><th>代表厂商</th></tr></thead>
+    <tbody>
+      <tr><td>国际 AI 后端网络</td><td>NVIDIA、Arista、Celestica、Broadcom</td></tr>
+      <tr><td>国内第一梯队</td><td>华为、新华三、锐捷网络</td></tr>
+      <tr><td>差异化/供应链</td><td>盛科通信、烽火通信、工业富联</td></tr>
+    </tbody>
+  </table>
+
+  <p>国内数据中心交换机市场以<b>华为、新华三、锐捷</b>为主。华为在国内数据中心交换机份额领先，新华三位居第二，锐捷在互联网云厂商数据中心场景优势明显。</p>
+  <p>全球视角下，<b>NVIDIA 2026 年 Q1 已重回数据中心以太网交换机市场</b>。Arista、Cisco 紧随其后，2026 年 Q2 AI 后端网络交换机销售额首次超过前端网络，800G 及以上在 AI 后端网络中占出货量大头。</p>
+
+  <h2>万卡大规模时代怎么选</h2>
+  <ol>
+    <li>先看训练规模
+      <ul>
+        <li><b>数百卡到千卡级</b>：400G 无损以太网 / RoCEv2 通常够用，成本更好。</li>
+        <li><b>千卡到万卡级</b>：优先评估 800G、无损以太网或 IB，重点看拥塞控制与多轨道网络能力。</li>
+      </ul>
+    </li>
+    <li>再看算力生态绑定
+      <ul>
+        <li>NVIDIA GPU 集群与 Spectrum-X / NDR IB 深度协同，选型时优先考虑同生态方案。</li>
+        <li>国产算力集群则侧重华为、新华三等与昇腾等国产 GPU 已完成适配验证的厂商。</li>
+      </ul>
+    </li>
+    <li>最后比运维与交付
+      <ul>
+        <li>大规模集群更看重厂商的整网交付、故障定位与长周期备件能力，而不只是端口价格。</li>
+      </ul>
+    </li>
+  </ol>
+
+  <div class="note">说明：原截图右侧被裁断，本版按上下文补全了表格第三行厂商名与列表后半部分（第 2、3 小节），黑色加粗处与截图原文一致，其余补全内容请核对后再用。</div>
+</div>
+</body>
+</html>
