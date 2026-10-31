@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 
 from .. import metrics
 from .. import models as m
+from ..redact import public_platform_config
 
 
 def _apply_filters_pub(q, brand_id: str, **f):
@@ -1779,8 +1780,10 @@ def brand_detail(brand_id: str, db: Session = Depends(get_db)):
     data["competitors"] = [
         row(c) for c in db.query(m.Competitor).filter(m.Competitor.brand_id == brand_id).all()
     ]
+    # 公开接口不回传 api_key / storage_state 等凭据，只保留是否已配置。
     data["platform_configs"] = [
-        row(c) for c in db.query(m.BrandPlatformConfig).filter(m.BrandPlatformConfig.brand_id == brand_id).all()
+        public_platform_config(c)
+        for c in db.query(m.BrandPlatformConfig).filter(m.BrandPlatformConfig.brand_id == brand_id).all()
     ]
     data["metrics"] = metrics.mention_stats(db, brand_id).as_dict()
     return data
