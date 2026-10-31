@@ -5,19 +5,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .config import APP_NAME
+from .config import APP_NAME, cors_middleware_kwargs
 from .database import Base, engine, SessionLocal
 from .routers import router, admin_router, auth_router, managers_router, audit_router
 from .routers import collect_share_router, collect_share_admin_router
 
 app = FastAPI(title=APP_NAME, version="1.0.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# 白名单来自 GEO_CORS_ORIGINS（有默认生产/本地源）。禁止 ["*"]：和 credentials 一起会反射任意 Origin。
+app.add_middleware(CORSMiddleware, **cors_middleware_kwargs())
 # audit_router 必须先于 api 路由注册：/api/audit 走带权限守卫的版本
 app.include_router(audit_router)
 app.include_router(router)
@@ -58,7 +53,7 @@ def on_startup():
 
     upgrade_safely()
     Base.metadata.create_all(engine)
-    # 管理员表为空时种入超管 admin/admin（id=1）
+    # 空库种入超管。DEBUG/dev 才是 admin/admin；生产环境写随机口令并只打印一次。
     from .routers.auth_admin import ensure_super_admin
 
     db = SessionLocal()

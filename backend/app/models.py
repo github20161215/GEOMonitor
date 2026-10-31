@@ -644,8 +644,9 @@ class CreditLedger(Base):
 
 
 class AdminUser(Base):
-    """后台管理员账号。id=1 固定为超级管理员（admin/admin），拥有全部权限；
-    普通管理员按 perms（栏目 key 列表）授权可查看的栏目与操作日志。"""
+    """后台管理员账号。id=1 固定为超级管理员，拥有全部权限；
+    普通管理员按 perms（栏目 key 列表）授权可查看的栏目与操作日志。
+    密码存 bcrypt（历史静态盐 sha256 仍可校验）。生产环境不保留 admin/admin。"""
 
     __tablename__ = "admin_users"
 

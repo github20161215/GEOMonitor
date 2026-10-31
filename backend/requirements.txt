@@ -3,3 +3,4 @@ uvicorn[standard]>=0.27
 SQLAlchemy>=2.0
 PyMySQL>=1.1
 python-dotenv>=1.0
+bcrypt>=4.1

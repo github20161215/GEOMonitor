@@ -1,6 +1,9 @@
 """后台管理员账号体系：登录、栏目级权限、管理员管理、受保护的操作日志。
 
-- id=1 固定为超级管理员（初始 admin/admin），拥有全部权限
+- id=1 固定为超级管理员，拥有全部权限
+- 密码使用 bcrypt。历史静态盐 sha256（`answerbit:` 前缀）仍可校验，登录成功后升级
+- DEBUG/dev 空库才种入 admin/admin；生产环境生成随机初始密码并只打印一次，
+  且拒绝 admin/admin。已有默认口令会在启动时重置
 - 普通管理员按 perms（栏目 key 列表）授权可查看的栏目；「设置」类栏目
   （AI 生文 / 采集设置 / 品牌评价设置等）与「操作日志」一样按栏目授权
 - 权限在后端强制校验：guard 按 URL 前缀映射栏目，无权限返回 403；
@@ -16,16 +19,23 @@ import secrets
 from datetime import datetime, timedelta
 from app.timeutil import now_cn
 
+import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import Optional
 
 from .. import models as m
+from ..config import is_dev_mode
 from ..database import get_db
 
 SUPER_ADMIN_ID = 1
 TOKEN_TTL = timedelta(days=7)
+DEFAULT_ADMIN_USERNAME = "admin"
+DEFAULT_ADMIN_PASSWORD = "admin"
+_BCRYPT_ROUNDS = 12
+_INITIAL_PASSWORD_MARK = "INITIAL_ADMIN_PASSWORD="
 
 # 可授权的栏目 key（对齐前端导航 data-view）。managers 仅超管，不在此列。
 PERM_ALL = [
@@ -62,12 +72,61 @@ _CURRENT_ADMIN = contextvars.ContextVar("current_admin", default=None)
 TOKENS: dict[str, dict] = {}  # token -> {"id": int, "exp": datetime}
 
 
-def hash_password(pw: str) -> str:
+def _legacy_password_hash(pw: str) -> str:
+    """历史静态盐：sha256("answerbit:" + password)，64 位十六进制。"""
     return hashlib.sha256(f"answerbit:{pw}".encode("utf-8")).hexdigest()
 
 
+def _is_bcrypt_hash(pw_hash: str) -> bool:
+    return pw_hash.startswith(("$2a$", "$2b$", "$2y$"))
+
+
+def _is_legacy_hash(pw_hash: str) -> bool:
+    return len(pw_hash) == 64 and all(c in "0123456789abcdefABCDEF" for c in pw_hash)
+
+
+def hash_password(pw: str) -> str:
+    digest = bcrypt.hashpw(pw.encode("utf-8"), bcrypt.gensalt(rounds=_BCRYPT_ROUNDS))
+    return digest.decode("utf-8")
+
+
 def verify_password(pw: str, pw_hash: str) -> bool:
-    return hash_password(pw) == pw_hash
+    """校验 bcrypt；无法识别时回退到历史 sha256，便于旧库迁移。"""
+    if not pw or not pw_hash:
+        return False
+    if _is_bcrypt_hash(pw_hash):
+        try:
+            return bcrypt.checkpw(pw.encode("utf-8"), pw_hash.encode("utf-8"))
+        except (ValueError, TypeError):
+            return False
+    if _is_legacy_hash(pw_hash):
+        return secrets.compare_digest(_legacy_password_hash(pw), pw_hash.lower())
+    return False
+
+
+def _password_needs_rehash(pw_hash: str) -> bool:
+    return not _is_bcrypt_hash(pw_hash or "")
+
+
+def _is_obvious_default(username: str, password: str) -> bool:
+    return username.strip() == DEFAULT_ADMIN_USERNAME and password == DEFAULT_ADMIN_PASSWORD
+
+
+def _reject_obvious_default(username: str, password: str) -> None:
+    if is_dev_mode() or not _is_obvious_default(username, password):
+        return
+    raise HTTPException(
+        401,
+        "生产环境已禁用默认口令 admin/admin，请使用启动日志中下发的初始密码",
+    )
+
+
+def _announce_initial_password(password: str, *, rotated: bool) -> None:
+    action = "检测到默认口令 admin/admin，已重置" if rotated else "已创建超级管理员 admin"
+    print(
+        f"[auth] {action}。密码仅显示一次，请立即保存: {_INITIAL_PASSWORD_MARK}{password}",
+        flush=True,
+    )
 
 
 def get_current_admin() -> m.AdminUser | None:
@@ -124,20 +183,73 @@ async def super_guard(request: Request, db: Session = Depends(get_db)) -> None:
         raise HTTPException(403, "仅超级管理员可操作")
 
 
+def _add_super_admin(db: Session, password: str) -> None:
+    db.add(m.AdminUser(
+        id=SUPER_ADMIN_ID,
+        username=DEFAULT_ADMIN_USERNAME,
+        password_hash=hash_password(password),
+        is_super=True,
+        perms=list(PERM_ALL),
+        enabled=True,
+        remark="内置超级管理员",
+    ))
+
+
 def ensure_super_admin(db: Session) -> None:
-    """管理员表为空时种入 id=1 超级管理员 admin/admin。"""
+    """空库种入 id=1 超级管理员。
+
+    DEBUG/dev：口令为 admin/admin，方便本地登录。
+    其他环境：随机初始密码，只在本次启动日志打印一次。若已有 admin 仍是
+    默认口令（含历史 sha256），则重置并同样只打印一次。
+    """
     if db.query(m.AdminUser).count() == 0:
-        db.add(m.AdminUser(
-            id=SUPER_ADMIN_ID,
-            username="admin",
-            password_hash=hash_password("admin"),
-            is_super=True,
-            perms=list(PERM_ALL),
-            enabled=True,
-            remark="内置超级管理员",
-        ))
-        db.commit()
-        print("[auth] 已创建超级管理员 admin/admin（请尽快修改密码）")
+        if is_dev_mode():
+            _add_super_admin(db, DEFAULT_ADMIN_PASSWORD)
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                return
+            print(
+                "[auth] 已创建超级管理员 admin/admin（仅 DEBUG/dev；生产环境不会使用该默认口令）",
+                flush=True,
+            )
+            return
+        password = secrets.token_urlsafe(18)
+        _add_super_admin(db, password)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            print("[auth] 超级管理员已由其他进程创建，请查看先启动的进程日志", flush=True)
+            return
+        _announce_initial_password(password, rotated=False)
+        return
+
+    if is_dev_mode():
+        return
+    admin = (
+        db.query(m.AdminUser)
+        .filter(m.AdminUser.username == DEFAULT_ADMIN_USERNAME)
+        .order_by(m.AdminUser.id)
+        .first()
+    )
+    if not admin or not verify_password(DEFAULT_ADMIN_PASSWORD, admin.password_hash or ""):
+        return
+    old_hash = admin.password_hash
+    password = secrets.token_urlsafe(18)
+    new_hash = hash_password(password)
+    rows = (
+        db.query(m.AdminUser)
+        .filter(m.AdminUser.id == admin.id, m.AdminUser.password_hash == old_hash)
+        .update({m.AdminUser.password_hash: new_hash}, synchronize_session=False)
+    )
+    db.commit()
+    db.expire_all()
+    if not rows:
+        print("[auth] 默认口令已由其他进程重置，请查看先启动的进程日志", flush=True)
+        return
+    _announce_initial_password(password, rotated=True)
 
 
 def _log(db: Session, action: str, target_type: str, target_id: str, detail: dict | None = None):
@@ -171,10 +283,13 @@ class LoginBody(BaseModel):
 @auth_router.post("/login")
 def login(body: LoginBody, db: Session = Depends(get_db)):
     a = db.query(m.AdminUser).filter(m.AdminUser.username == body.username.strip()).first()
-    if not a or not verify_password(body.password, a.password_hash):
+    if not a or not verify_password(body.password, a.password_hash or ""):
         raise HTTPException(401, "用户名或密码错误")
     if not a.enabled:
         raise HTTPException(401, "该账号已被停用")
+    _reject_obvious_default(a.username, body.password)
+    if _password_needs_rehash(a.password_hash or ""):
+        a.password_hash = hash_password(body.password)
     token = secrets.token_hex(32)
     TOKENS[token] = {"id": a.id, "exp": now_cn() + TOKEN_TTL}
     a.last_login_at = now_cn()
