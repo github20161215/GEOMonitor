@@ -350,8 +350,12 @@ def delete_article(article_id: str, db: Session = Depends(get_db)):
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    # articles.id children have no ON DELETE CASCADE (models.py):
+    # article_prompts, article_tags, article_links. Drop them first or the
+    # parent DELETE raises IntegrityError (HTTP 500).
     db.query(m.ArticlePrompt).filter(m.ArticlePrompt.article_id == article_id).delete()
     db.query(m.ArticleTag).filter(m.ArticleTag.article_id == article_id).delete()
+    db.query(m.ArticleLink).filter(m.ArticleLink.article_id == article_id).delete()
     _audit(db, "删除文章", "article", article_id, {"title": a.title})
     db.delete(a)
     db.commit()
