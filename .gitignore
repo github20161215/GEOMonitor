@@ -8,6 +8,7 @@ __pycache__/
 mysql-data*/
 crawl/api/*.json
 backend/sql/*dump*.sql
+sql/answerbit_geo.sql
 
 # 密钥不入库
 .keys/
@@ -24,6 +25,11 @@ crawl/*.png
 # 日志与导出
 *.log
 exports/
+
+# 桌面采集小组件构建产物
+desktop/build/
+desktop/dist/
+desktop/*.spec
 
 # 验收截图与生成证据
 _shot/
