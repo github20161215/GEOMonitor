@@ -38,6 +38,7 @@ def _apply_filters_pub(q, brand_id: str, **f):
     return metrics._apply_filters(q, brand_id, **f)
 from ..database import get_db, SessionLocal
 from ..platforms import platform_label as _platform_label
+from .auth_admin import require_perm
 
 router = APIRouter(prefix="/api")
 
@@ -1885,7 +1886,7 @@ class ArticleCreate(BaseModel):
     status: int = 2
 
 
-@router.post("/articles")
+@router.post("/articles", dependencies=[Depends(require_perm("articles"))])
 def create_article(payload: ArticleCreate, db: Session = Depends(get_db)):
     article = m.Article(
         id=f"ART-{int(now_cn().timestamp())}",
@@ -1914,7 +1915,7 @@ class ArticleUpdate(BaseModel):
     status: Optional[int] = None
 
 
-@router.patch("/articles/{article_id}")
+@router.patch("/articles/{article_id}", dependencies=[Depends(require_perm("articles"))])
 def update_article(article_id: str, payload: ArticleUpdate, db: Session = Depends(get_db)):
     article = db.get(m.Article, article_id)
     if not article:
@@ -2164,7 +2165,7 @@ class IssueCreate(BaseModel):
     owner_name: str = ""
 
 
-@router.post("/issues")
+@router.post("/issues", dependencies=[Depends(require_perm("issues"))])
 def create_issue(payload: IssueCreate, brand_id: str, db: Session = Depends(get_db)):
     """手动新增问题（问题中心「＋ 新增问题」）。系统告警类问题仍由采集失败自动产生。"""
     import uuid
@@ -2191,7 +2192,7 @@ class IssueUpdate(BaseModel):
     owner_name: Optional[str] = None
 
 
-@router.patch("/issues/{issue_id}")
+@router.patch("/issues/{issue_id}", dependencies=[Depends(require_perm("issues"))])
 def update_issue(issue_id: str, payload: IssueUpdate, db: Session = Depends(get_db)):
     issue = db.get(m.Issue, issue_id)
     if not issue:
@@ -2232,7 +2233,7 @@ def _month_range(period: str):
         return None, None
 
 
-@router.post("/reports")
+@router.post("/reports", dependencies=[Depends(require_perm("reports"))])
 def create_report(payload: ReportCreate, db: Session = Depends(get_db)):
     # period='YYYY-MM' 时按该月数据出快照；不传则按全量数据（兼容旧调用）
     start, end = _month_range(payload.period)
