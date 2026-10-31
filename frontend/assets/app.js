@@ -2554,11 +2554,18 @@ async function renderArticles() {
   renderArticlesShell();
 }
 
+function arIsTracked(a) {
+  // 与后台一致：article_state=tracked 即已追踪（可与旧 status=1 并存）。
+  // 旧数据仍认 status=3 / article_state=published。
+  return a.article_state === "tracked" || a.status === 3 || a.article_state === "published";
+}
+
 function arTabMatch(a, t) {
   switch (t) {
-    case "draft": return a.status === 1 && a.article_state !== "failed";
+    case "draft":
+      return a.status === 1 && a.article_state !== "failed" && a.article_state !== "publishing" && !arIsTracked(a);
     case "publishing": return a.article_state === "publishing";
-    case "tracked": return a.status === 3 || a.article_state === "published";
+    case "tracked": return arIsTracked(a);
     case "failed": return a.article_state === "failed";
     case "ai": return a.origin === "ai";
     case "local": return a.origin === "local";
@@ -2594,7 +2601,7 @@ function arFilteredArticles() {
 function arStateTag(a) {
   if (a.article_state === "failed") return `<span class="tag" style="background:#fee2e2;color:#dc2626">生成失败</span>`;
   if (a.article_state === "publishing") return `<span class="tag" style="background:#cffafe;color:#0891b2">发布中</span>`;
-  if (a.status === 3 || a.article_state === "published") return `<span class="tag" style="background:#dcfce7;color:#16a34a">已追踪</span>`;
+  if (arIsTracked(a)) return `<span class="tag" style="background:#dcfce7;color:#16a34a">已追踪</span>`;
   return `<span class="tag" style="background:#dbeafe;color:#2563eb">待发布</span>`;
 }
 
@@ -3273,11 +3280,19 @@ async function saveArticle(id) {
 }
 
 /* ---------------- materials ---------------- */
+/* 与后端 parse_status_map / 后台一致：0 待解析，1 解析中，2 已解析，3 解析失败 */
+function matParseTag(status) {
+  if (status === 2) return '<span class="tag green">已解析</span>';
+  if (status === 3) return '<span class="tag red">解析失败</span>';
+  if (status === 1) return '<span class="tag blue">解析中</span>';
+  return '<span class="tag amber">待解析</span>';
+}
+
 async function renderMaterials() {
   const d = await api(`/api/materials?brand_id=${BRAND_ID}`);
   const rows = d.list.map((m) => [
     `<div class="prompt-main">${esc(m.title)}</div><div class="prompt-sub">${m.is_dir === 1 ? "目录" : "文件"} · ${shortDate(m.updated_at)}</div>`,
-    m.parse_status === 1 ? '<span class="tag green">已解析</span>' : '<span class="tag amber">待解析</span>',
+    matParseTag(m.parse_status),
     `<span class="faint">${m.content ? "已提取正文" : "仅文件"}</span>`,
     `<button class="btn" onclick="toast('预览功能为演示占位')">预览</button>`,
   ]);
@@ -3286,8 +3301,8 @@ async function renderMaterials() {
       `<button class="btn" onclick="toast('上传功能为演示占位')">上传文件</button><button class="btn primary" onclick="toast('新建文件夹功能为演示占位')">新建文件夹</button>`)}
     <div class="grid g3">
       <div class="card"><div class="kpi-label">素材总数</div><div class="kpi-value">${d.total}</div></div>
-      <div class="card"><div class="kpi-label">已解析</div><div class="kpi-value">${d.list.filter((x) => x.parse_status === 1).length}</div></div>
-      <div class="card"><div class="kpi-label">待解析</div><div class="kpi-value">${d.list.filter((x) => x.parse_status !== 1).length}</div></div>
+      <div class="card"><div class="kpi-label">已解析</div><div class="kpi-value">${d.list.filter((x) => x.parse_status === 2).length}</div></div>
+      <div class="card"><div class="kpi-label">待解析</div><div class="kpi-value">${d.list.filter((x) => x.parse_status !== 1 && x.parse_status !== 2 && x.parse_status !== 3).length}</div></div>
     </div>
     <div class="card mt">
       <div class="section-head"><h3>根目录</h3><span class="hint">${d.total} 个文件</span></div>
