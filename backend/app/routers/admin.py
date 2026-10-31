@@ -23,7 +23,7 @@ from app.timeutil import now_cn
 from html.parser import HTMLParser
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -2675,8 +2675,8 @@ class CuriosityAddRequest(BaseModel):
 
 @router.get("/curiosity-questions")
 def list_curiosity_questions(
-    page: int = 1,
-    page_size: int = 50,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1),
     q: str = "",
     category: str = "",
     db: Session = Depends(get_db),
@@ -2692,7 +2692,7 @@ def list_curiosity_questions(
     total = query.count()
     rows = (
         query.order_by(m.CuriosityQuestion.category, m.CuriosityQuestion.id)
-        .offset((max(page, 1) - 1) * page_size)
+        .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
@@ -3470,8 +3470,8 @@ def delete_issue(issue_id: str, db: Session = Depends(get_db)):
 @router.get("/collection-runs")
 def collection_runs(
     brand_id: str,
-    page: int = 1,
-    page_size: int = 15,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(15, ge=1),
     db: Session = Depends(get_db),
 ):
     """采集批次明细（9.57）：每轮采集的计划/成功/失败，让「有效回答」能对上账。
@@ -3488,11 +3488,10 @@ def collection_runs(
         func.coalesce(func.sum(m.CollectionRun.failed), 0),
         func.coalesce(func.sum(m.CollectionRun.skipped), 0),
     ).one()
-    ps = max(1, min(page_size, 100))
-    pg = max(1, page)
+    ps = min(page_size, 100)
     items = (
         q.order_by(m.CollectionRun.started_at.desc())
-        .offset((pg - 1) * ps)
+        .offset((page - 1) * ps)
         .limit(ps)
         .all()
     )
@@ -3509,7 +3508,7 @@ def collection_runs(
             "finished_at": x.finished_at.isoformat() if x.finished_at else "",
         })
     return {
-        "list": out, "total": total, "page": pg, "page_size": ps,
+        "list": out, "total": total, "page": page, "page_size": ps,
         "sums": {"planned": int(planned), "success": int(success),
                  "failed": int(failed), "skipped": int(skipped)},
     }
