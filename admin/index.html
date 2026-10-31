@@ -3756,7 +3756,10 @@ async function renderCollect() {
       </td>
       <td><input class="cs-in" id="cs-ep-${esc(p.code)}" value="${esc(ec.endpoint || "")}" placeholder="${esc(def.endpoint || "https://api.example.com/v1/chat")}" style="width:210px"></td>
       <td><input class="cs-in" id="cs-md-${esc(p.code)}" value="${esc(curModel)}" placeholder="${esc(def.model || "模型名")}" style="width:150px"></td>
-      <td><input class="cs-in" id="cs-key-${esc(p.code)}" value="${esc(ec.api_key || "")}" placeholder="sk-..." type="password" style="width:130px"></td>
+      <td>
+        <input class="cs-in" id="cs-key-${esc(p.code)}" value="" placeholder="${c.api_key_set ? "已配置，留空不修改" : "sk-..."}" type="password" autocomplete="new-password" style="width:130px">
+        <div style="font-size:11px;margin-top:2px;color:${c.api_key_set ? "#16a34a" : "#94a3b8"}">${c.api_key_set ? "已配置（留空保存不会清除）" : "未填写"}</div>
+      </td>
       <td><textarea class="cs-in" id="cs-pm-${esc(p.code)}" rows="2" style="width:180px" placeholder='${esc(JSON.stringify(def.params || { temperature: 0.7 }))}'>${esc(ec.params && Object.keys(ec.params).length ? JSON.stringify(ec.params) : "")}</textarea></td>
       <td>${rowBtn("保存", `saveCollect('${esc(p.code)}')`, "primary")}${rowBtn("试采", `tryCollect('${esc(p.code)}')`)}</td>
     </tr>`;
@@ -3816,11 +3819,19 @@ async function saveCollect(code) {
   if (!endpoint) { toast("请填写接口地址", false); return; }
   const model = g("md").value.trim() || def.model || code; // 留空 → 正式默认模型
   const enabled = g("en").checked;
+  // 公开接口不再回传 Key。留空表示不修改；只有用户新粘贴的值才写入。
+  const execution_config = { ...(state.collectEc?.[code] || {}), model, endpoint, params };
+  delete execution_config.api_key;
+  delete execution_config.storage_state;
+  delete execution_config.cookies;
+  delete execution_config.refresh_token;
+  const typedKey = g("key").value.trim();
+  if (typedKey) execution_config.api_key = typedKey;
   const payload = {
     enabled,
     frequency_count: Math.max(1, Number(g("fc").value) || 1),
     frequency_unit: g("fu").value,
-    execution_config: { ...(state.collectEc?.[code] || {}), model, endpoint, api_key: g("key").value.trim(), params },
+    execution_config,
   };
   try {
     await adminApi(`/brands/${BRAND_ID}/platform-configs/${code}`, { method: "PATCH", body: JSON.stringify(payload) });
@@ -3856,13 +3867,22 @@ const defaultChatUrl = code => DEFAULT_CHAT_URLS[code] || "";
 
 async function browserEnvCard() {
   const platform = state.browserPlatform || "qwen";
-  const [meta, brand, doc] = await Promise.all([
+  const [meta, brand, doc, adminCfgs] = await Promise.all([
     api("/api/meta"),
     api(`/api/brands/${BRAND_ID}`),
     adminApi(`/collector/browser/doctor?brand_id=${BRAND_ID}&platform=${platform}`),
+    adminApi(`/brands/${BRAND_ID}/platform-configs`).catch(() => ({ list: [] })),
   ]);
   const cfg = (brand.platform_configs || []).find(c => c.platform_code === platform) || {};
-  const ec = cfg.execution_config || {};
+  const adm = (adminCfgs.list || []).find(c => c.platform_code === platform) || {};
+  const ec = { ...(cfg.execution_config || {}) };
+  const admEc = adm.execution_config || {};
+  // 登录态路径只从已登录的管理接口取回，公开品牌详情里已经去掉
+  if (admEc.storage_state) ec.storage_state = admEc.storage_state;
+  delete ec.api_key;
+  delete ec.cookies;
+  delete ec.refresh_token;
+  const storageSet = !!(cfg.storage_state_set || adm.storage_state_set || ec.storage_state);
   const sel = { ...DEFAULT_SELECTORS, ...(ec.selectors || {}) };
   state.browserCfg = ec;
   const job = doc.job || {};
@@ -3899,6 +3919,7 @@ async function browserEnvCard() {
             <div>
               <div style="font-size:12px;color:var(--muted);margin-bottom:6px">登录态文件 storage_state（留空 = 登录后自动存到默认路径）</div>
               <input class="cs-in" id="bwState" style="width:100%" value="${esc(ec.storage_state || "")}" placeholder="${esc(defState)}">
+              <div style="font-size:11px;margin-top:2px;color:${storageSet ? "#16a34a" : "#94a3b8"}">${storageSet ? (ec.storage_state ? "已配置" : "已配置（留空保存不会清除）") : "未配置"}</div>
             </div>
             <div>
               <div style="font-size:12px;color:var(--muted);margin-bottom:6px">浏览器 profile 目录 profile_dir（可选 · 暂未启用）</div>
@@ -3972,6 +3993,9 @@ async function saveBrowserCfg() {
     headless: document.getElementById("bwHeadless").checked,
     selectors: sel,
   };
+  delete ec.api_key;
+  delete ec.cookies;
+  delete ec.refresh_token;
   try {
     await adminApi(`/brands/${BRAND_ID}/platform-configs/${platform}`, {
       method: "PATCH",
