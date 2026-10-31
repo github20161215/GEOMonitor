@@ -124,6 +124,28 @@ async def super_guard(request: Request, db: Session = Depends(get_db)) -> None:
         raise HTTPException(403, "仅超级管理员可操作")
 
 
+def require_perm(perm: str):
+    """栏目权限依赖，给不在 /api/admin 前缀下的写接口用。
+
+    guard 的 PERM_MAP 只匹配 /api/admin*，套不到 /api/articles 这类路径。
+    这里复用同一套 token（_resolve_token）和 PERM_ALL 栏目 key：
+    未登录、过期、停用 → 401；已登录但非超管且没有该栏目 → 403。
+    必须是 async，理由同 guard（contextvar 要留在主 context）。
+    """
+    if perm not in PERM_ALL:
+        raise ValueError(f"unknown perm: {perm}")
+
+    async def _dep(request: Request, db: Session = Depends(get_db)) -> None:
+        admin = _resolve_token(request, db)
+        _CURRENT_ADMIN.set(admin)
+        if admin.is_super:
+            return
+        if perm not in set(admin.perms or []):
+            raise HTTPException(403, "无权访问该栏目")
+
+    return _dep
+
+
 def ensure_super_admin(db: Session) -> None:
     """管理员表为空时种入 id=1 超级管理员 admin/admin。"""
     if db.query(m.AdminUser).count() == 0:
