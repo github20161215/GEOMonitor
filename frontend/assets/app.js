@@ -21,11 +21,16 @@ const state = {
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+/* 写接口与 /admin 共用 localStorage 的 ab_admin_token（同域）。/app 没有单独的登录页。 */
+function adminToken() {
+  try { return localStorage.getItem("ab_admin_token") || ""; } catch (e) { return ""; }
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  const token = adminToken();
+  if (token) headers.Authorization = "Bearer " + token;
+  const res = await fetch(path, { ...options, headers });
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
 }
@@ -3255,16 +3260,24 @@ function openArticleEditor(id) {
 async function saveArticle(id) {
   const title = $("#editTitle").value.trim();
   if (!title) return toast("请填写文章标题");
+  if (!adminToken()) return toast("请先在管理后台 /admin 登录后再保存文章");
   const payload = {
     title,
     content: $("#editContent").value,
     tags: $("#editTags").value.split(",").map((x) => x.trim()).filter(Boolean),
     status: Number($("#editStatus").value),
   };
-  if (id) {
-    await api(`/api/articles/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
-  } else {
-    await api("/api/articles", { method: "POST", body: JSON.stringify({ brand_id: BRAND_ID, ...payload }) });
+  try {
+    if (id) {
+      await api(`/api/articles/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+    } else {
+      await api("/api/articles", { method: "POST", body: JSON.stringify({ brand_id: BRAND_ID, ...payload }) });
+    }
+  } catch (e) {
+    const msg = String(e.message || e);
+    if (msg.includes("401")) return toast("登录已过期，请重新打开管理后台登录");
+    if (msg.includes("403")) return toast("当前账号没有内容管理权限");
+    return toast("保存失败：" + msg);
   }
   closeDrawer();
   toast("文章已保存");

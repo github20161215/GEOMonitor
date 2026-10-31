@@ -436,10 +436,9 @@ function switchBrandAdmin(id) {
 }
 
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  if (TOKEN) headers.Authorization = "Bearer " + TOKEN;
+  const res = await fetch(path, { ...options, headers });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
