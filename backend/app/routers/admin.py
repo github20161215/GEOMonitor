@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 from .. import collector
 from .. import models as m
 from .. import sentiment as m_sa
+from ..redact import admin_platform_config, merge_execution_config
 from ..database import get_db, SessionLocal
 from ..recompute import run as recompute_run
 from .auth_admin import guard, get_current_admin, super_guard
@@ -2372,6 +2373,18 @@ class PlatformConfigUpdate(BaseModel):
     execution_config: Optional[dict] = None
 
 
+@router.get("/brands/{brand_id}/platform-configs")
+def list_platform_configs(brand_id: str, db: Session = Depends(get_db)):
+    """管理端编辑用。真实凭据只出现在带 Bearer 守卫的 /api/admin 下。"""
+    _brand_or_404(db, brand_id)
+    items = (
+        db.query(m.BrandPlatformConfig)
+        .filter(m.BrandPlatformConfig.brand_id == brand_id)
+        .all()
+    )
+    return {"list": [admin_platform_config(c) for c in items]}
+
+
 @router.patch("/brands/{brand_id}/platform-configs/{platform_code}")
 def update_platform_config(
     brand_id: str, platform_code: str, payload: PlatformConfigUpdate, db: Session = Depends(get_db)
@@ -2401,13 +2414,8 @@ def update_platform_config(
     for k, v in changed.items():
         setattr(c, k, v)
     if new_ec is not None:
-        # 合并而非整体替换：空值（""/{}/[]/None）不覆盖已有配置，避免保存时误清 API Key
-        merged = dict(c.execution_config or {})
-        for k, v in (new_ec or {}).items():
-            if v is None or v == "" or v == {} or v == []:
-                continue
-            merged[k] = v
-        c.execution_config = merged
+        # 空值不覆盖；公开页拿不到的凭据在嵌套对象被整表替换时也要留住
+        c.execution_config = merge_execution_config(c.execution_config, new_ec)
         action = f"配置采集接口 {platform_code}"
     elif "enabled" in changed:
         action = f"{'启用' if c.enabled else '停用'}监测平台 {platform_code}"
