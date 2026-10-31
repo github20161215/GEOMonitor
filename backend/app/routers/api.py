@@ -1401,8 +1401,8 @@ def prompts(
     brand_id: str,
     group_id: Optional[str] = None,
     status: Optional[int] = None,
-    page: int = 1,
-    page_size: int = 50,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1),
     db: Session = Depends(get_db),
 ):
     _brand_or_404(db, brand_id)
@@ -1512,8 +1512,8 @@ def records(
     groups: Optional[str] = None,
     start: Optional[str] = None,
     end: Optional[str] = None,
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1),
     db: Session = Depends(get_db),
 ):
     q = db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == brand_id)
@@ -1799,9 +1799,9 @@ def competitors(brand_id: str, db: Session = Depends(get_db)):
 @router.get("/articles")
 def articles(
     brand_id: str,
-    page: int = 1,
-    page_size: int = 50,
-    state: str = "",        # article_state 过滤（draft/generating/publishing/adjusted/failed/published）
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1),
+    state: str = "",        # article_state 过滤（draft/generating/publishing/tracked/adjusted/failed/published）
     origin: str = "",       # ai/local/published
     article_type: str = "", # normal/promo
     q: str = "",            # 标题搜索
@@ -2117,7 +2117,7 @@ def article_tracking(
 
 
 @router.get("/materials")
-def materials(brand_id: str, page: int = 1, page_size: int = 50, db: Session = Depends(get_db)):
+def materials(brand_id: str, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1), db: Session = Depends(get_db)):
     q = db.query(m.Material).filter(m.Material.brand_id == brand_id)
     total = q.count()
     items = (
