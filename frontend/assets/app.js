@@ -441,13 +441,23 @@ async function useBrand(id) {
   setTimeout(() => location.reload(), 400);
 }
 
-/* 前端页也走统一管理接口（复用 adminApi） */
+/* 与 /admin 登录共用 localStorage 的 ab_admin_token（同域）。/app 没有单独的登录页。 */
+function adminToken() {
+  try { return localStorage.getItem("ab_admin_token") || ""; } catch (e) { return ""; }
+}
+
+/* 前端页也走统一管理接口。公开只读 api() 不带 token，这里的 /api/admin 必须带。 */
 async function adminApi(path, options = {}) {
-  const res = await fetch(`/api/admin${path}`, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const token = adminToken();
+  if (!token) throw new Error("请先在管理后台 /admin 登录后再操作");
+  const headers = Object.assign(
+    { "Content-Type": "application/json" },
+    options.headers || {},
+    { Authorization: "Bearer " + token },
+  );
+  const res = await fetch(`/api/admin${path}`, { ...options, headers });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) throw new Error("登录已过期，请重新打开 /admin 登录");
   if (!res.ok) throw new Error(data.detail || res.statusText);
   return data;
 }
