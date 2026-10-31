@@ -1,0 +1,114 @@
+# AnswerBit 采集小组件（本机采集）
+
+当前版本：`0.1.3`
+
+一个 Windows 小窗口程序：访客在网页版工作台点击「下载桌面组件」，安装后把分享链接
+粘贴进来，用**自己的电脑、自己的网络、自己的账号**完成浏览器采集，结果回传服务端入库。
+
+与网页版「服务器浏览器采集」的区别：
+
+| | 网页版 | 桌面小组件 |
+|---|---|---|
+| 浏览器运行位置 | 采集服务器 | 访客本机 |
+| 出口 IP | 服务器机房 IP | 访客家庭/办公网络 |
+| 账号登录态 | 存在服务器 `data/browser_profiles` | 只存在访客本机 `%APPDATA%\AnswerBitCollector\profiles` |
+| 风控概率 | 高（多账号同 IP） | 低（真实设备/网络/账号） |
+
+> 生产 Docker 部署默认不带服务器浏览器运行时，分享页会自动隐藏「继续用网页版」，
+> 桌面组件是唯一开箱即用的采集方式。详见 `deploy/README.md`。
+
+## 使用流程
+
+1. 管理员在后台创建「分配采集」，把分享链接发给访客。
+2. 访客打开链接 → 选择「下载桌面组件」。
+3. 打开小组件，粘贴分享链接 → 连接任务。
+4. 逐个平台点「去登录」，在弹出的 Chrome/Edge 窗口里登录自己的账号，回到小组件点
+   「我已登录，保存」。
+5. 点「开始采集」。程序会串行打开各平台对话页、逐字输入问题、等待回答、抓取正文与引用，
+   每条完成后回传服务端；服务端统一做品牌提及解析、写库和指标重算。
+
+关闭小组件窗口即停止采集。
+
+## 本地开发运行
+
+```bash
+# 在仓库根目录
+python -m pip install -r desktop/requirements.txt
+
+# 只起本地服务（不弹窗口），浏览器打开打印出的地址
+python -m desktop.main --no-window
+
+# 或直接弹出小组件窗口（需要本机有 Chrome/Edge）
+python desktop/main.py
+```
+
+本机调试服务端时，把分享链接里的域名换成 `http://127.0.0.1:8088` 即可。
+
+## 构建 Windows 安装包
+
+```powershell
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1
+```
+
+产物：`backend/data/downloads/AnswerBitCollector.exe`（本地运行时下载接口读取这里）。
+
+Docker 部署时，`docker-compose.yml` 把宿主机 `./data` 挂到容器 `/app/backend/data`，
+所以请把 exe 放到**服务器上的仓库根目录** `data/downloads/AnswerBitCollector.exe`，
+或设置环境变量 `GEO_DESKTOP_INSTALLER=/绝对路径/AnswerBitCollector.exe`。
+
+> exe 未做代码签名，首次运行 Windows SmartScreen 会提示「更多信息 → 仍要运行」。
+
+## 服务端接口
+
+新增的公开接口（凭分享 token，无需管理员登录）：
+
+- `GET  /api/collect-share/{token}/desktop/config?fp=<device_id>`
+  领取/续用批次，返回提问、平台 `chat_url`、选择器、拟人间隔。
+- `POST /api/collect-share/{token}/desktop/start`
+- `POST /api/collect-share/{token}/desktop/result`
+  回传某条提问在各平台的结果（正文 + 外链），服务端解析提及、写 `answer_records`。
+- `POST /api/collect-share/{token}/desktop/finish`
+- `POST /api/collect-share/{token}/desktop/log`
+- `GET  /api/collect-share/download/collector`（安装包下载）
+
+## 安全与隐私
+
+- 本地服务只监听 `127.0.0.1`，随机端口。
+- 分享 token 与本机设备 ID 保存在 `%APPDATA%\AnswerBitCollector\config.json`。
+- 各平台登录态只保存在本机 profile 目录，**不上传服务器**。
+- 服务端仍会记录采集结果、设备指纹（`profile_id`）和运行日志。
+
+## 回答识别与失败诊断（0.1.1）
+
+- 发送前记录回答节点数量/最后一条文本；发送后只认**新增节点或文本变化**，
+  不会再读取上一轮回答。
+- 发送后 12 秒内没有新消息/新回答时立即中止，提示“问题可能未发送，或登录态已失效”，
+  不再空等 120 秒。
+- `answerbit_login.flag` 仅作为 UI 提示；采集前会在页面上重新验证未登录标记和输入框，
+  失效时清除标记并中止后续提问。
+- 失败时在 `%APPDATA%\AnswerBitCollector\failures\<时间>-<平台>\` 保存
+  `screenshot.png`、`page.html`、`body.txt`、`meta.json`（URL、选择器命中数、耗时、
+  浏览器版本、错误类型）；UI 显示路径，日志每 10–15 秒同步到服务端。
+- 元宝新增专用选择器与 `login_indicator`（见 `collector.py` 的 `PLATFORM_SELECTORS`），
+  最终仍建议用真实登录后的 DOM 复核类名。
+
+## 页面就绪检测（0.1.3）
+
+- 千问统一使用 `https://www.qianwen.com/`；服务端启动迁移会把旧
+  `tongyi.com/qianwen`、`chat.qwen.ai`、`/qianwen/` 地址改为该入口。
+- 登录和提问都不再依赖固定 `sleep`：`wait_ready()` 轮询输入框可见/可用，
+  默认 20 秒；千问额外记录是否命中「向千问提问」。
+- 千问 20 秒未就绪会自动 `reload` 一次再等 20 秒；仍失败则保存截图 + HTML +
+  `meta.json` 诊断包并报「千问页面初始化超时」，不会删除 Cookie 或 profile。
+- 日志包含初始/最终 URL、DOMContentLoaded 耗时、输入框等待耗时、锚点命中、
+  重试次数与截图路径。
+- `launch_context()` 在 Windows 默认开启 Chromium 沙箱，不再出现 `--no-sandbox`。
+
+## 当前 MVP 的边界
+
+- 仅 Windows；依赖本机 Chrome 或 Edge（没有时退回 Playwright 自带 Chromium，需要额外安装）。
+- 驱动优先用 patchright（Playwright 反检测分支），未安装时自动退回原版 Playwright；
+  同时清理 `navigator.webdriver`，并使用真实 Chrome/Edge + 持久 profile。
+- 暂不支持代理、截图上传、自动更新、断点续采（未完成项会回池，可重新领取）。
+- 采集节奏取各平台 `execution_config.desktop_interval/interval` 的最大值，默认 45–120 秒；
+  千问 120–300 秒、豆包 90–240 秒。

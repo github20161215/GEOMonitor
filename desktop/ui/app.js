@@ -1,0 +1,334 @@
+const $ = (id) => document.getElementById(id);
+let STATE = null;
+let PLATFORM_SIG = "";
+let LOG_SIG = "";
+let AUTO_SCROLL = true;
+let LINK_INIT = false;
+let CONNECTING = false;
+
+const STATUS_TEXT = {
+  idle: "未连接",
+  connected: "已连接",
+  exhausted: "已分配完",
+  running: "采集中",
+  done: "已完成",
+  failed: "风控中止",
+  stopped: "已停止",
+  error: "出错",
+};
+const STATUS_CLASS = {
+  connected: "ok",
+  done: "ok",
+  running: "run",
+  failed: "bad",
+  error: "bad",
+  exhausted: "bad",
+};
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (s) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[s]));
+}
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("on");
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.remove("on"), 3200);
+}
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  const r = await fetch(path, opts);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || r.statusText);
+  return d;
+}
+
+async function refresh() {
+  try {
+    STATE = await api("/api/state");
+    render();
+  } catch (e) {
+    /* 本地服务正在退出时忽略 */
+  }
+}
+
+function render() {
+  const s = STATE;
+  if (!s) return;
+
+  const pill = $("pill");
+  pill.textContent = STATUS_TEXT[s.status] || s.status;
+  pill.className = "pill " + (STATUS_CLASS[s.status] || "idle");
+
+  if (!LINK_INIT && s.link) {
+    $("linkInput").value = s.link;
+    LINK_INIT = true;
+  }
+
+  const connected = !!s.connected;
+  $("cardLogin").classList.toggle("hidden", !connected);
+  $("cardRun").classList.toggle("hidden", !connected);
+  $("shareBox").classList.toggle("hidden", !connected || !s.share_note);
+  $("exhaustedBox").classList.toggle("hidden", s.status !== "exhausted");
+  $("connectHint").textContent = connected
+    ? "已连接任务；如需切换任务，粘贴另一条分享链接后点「连接任务」。"
+    : "在网页版工作台点「复制本页链接」，粘贴到这里。";
+
+  if (connected) {
+    if (s.share_note) $("shareBox").textContent = "任务说明：" + s.share_note;
+    renderPlatforms(s);
+    renderPrompts(s);
+    renderProgress(s);
+    renderLogs(s);
+  }
+  renderLogin(s);
+  renderButtons(s);
+
+  const diag = $("diagnosticText");
+  if (diag) {
+    diag.textContent = s.last_diagnostic ? "失败诊断包：" + s.last_diagnostic : "";
+    diag.classList.toggle("hidden", !s.last_diagnostic);
+    diag.title = s.last_diagnostic ? "点击复制路径" : "";
+    diag.onclick = s.last_diagnostic
+      ? () => { navigator.clipboard?.writeText(s.last_diagnostic); toast("诊断包路径已复制"); }
+      : null;
+    diag.style.cursor = s.last_diagnostic ? "pointer" : "";
+  }
+
+  $("deviceText").textContent = (s.device_id ? "设备 " + s.device_id.slice(0, 8) : "")
+    + (s.version ? " · v" + s.version : "");
+}
+
+function renderPlatforms(s) {
+  const sig = JSON.stringify(s.platforms.map((p) => [p.code, p.configured, !!p.chat_url]));
+  if (sig === PLATFORM_SIG) return;
+  PLATFORM_SIG = sig;
+  const box = $("platformList");
+  box.innerHTML = s.platforms.map((p) => {
+    let act;
+    if (!p.chat_url) {
+      act = '<span class="tag amber">未配置对话页</span>';
+    } else if (p.configured) {
+      act = `<span class="tag green">✔ 已登录</span><button class="mini" data-reset="${esc(p.code)}">重新登录</button>`;
+    } else {
+      act = `<button class="mini primary" data-login="${esc(p.code)}">去登录</button>`;
+    }
+    return `<div class="plat">
+      <div class="plat-main"><b>${esc(p.name)}</b><span class="code">${esc(p.code)}</span></div>
+      <div class="plat-act">${act}</div>
+    </div>`;
+  }).join("");
+  box.querySelectorAll("[data-login]").forEach((b) => {
+    b.onclick = () => doLogin(b.dataset.login);
+  });
+  box.querySelectorAll("[data-reset]").forEach((b) => {
+    b.onclick = () => doResetLogin(b.dataset.reset);
+  });
+}
+
+function renderPrompts(s) {
+  const results = s.prompt_results || {};
+  const current = s.current_prompt_id || "";
+  const phaseText = {
+    typing: "输入中",
+    waiting_answer: "等待回答",
+    reporting: "回传中",
+  };
+  $("promptList").innerHTML = (s.prompts || []).map((p, i) => {
+    const r = results[p.id];
+    let tag = '<span class="tag">待采集</span>';
+    if (r === "success") tag = '<span class="tag green">✔ 完成</span>';
+    else if (r === "failed") tag = '<span class="tag red">✕ 未完成</span>';
+    else if (r === "skipped") tag = '<span class="tag amber">⊘ 跳过</span>';
+    // 只有当前正在处理的那一条显示“输入/等待/回传”，其余未开始项保持“待采集”
+    else if (current && p.id === current) {
+      tag = `<span class="tag blue">${phaseText[s.phase] || "采集中"}</span>`;
+    }
+    return `<div class="prompt"><span class="no">${i + 1}</span><span class="txt">${esc(p.text)}</span>${tag}</div>`;
+  }).join("");
+}
+
+function renderProgress(s) {
+  const done = (s.progress && s.progress.done) || 0;
+  const total = (s.progress && s.progress.total) || 0;
+  $("progressText").textContent = `${done}/${total}`;
+  $("bar").style.width = total ? Math.round((done / total) * 100) + "%" : "0%";
+  $("countdown").textContent = s.countdown > 0 ? `下一条约 ${s.countdown}s 后` : "";
+  const phaseText = {
+    typing: "正在输入问题…",
+    waiting_answer: "已发送，等待平台回答…",
+    reporting: "回答已抓到，正在回传…",
+    gap: "拟人间隔中，下一条尚未开始。",
+  };
+  $("runHint").textContent = s.collecting
+    ? (phaseText[s.phase] || "采集进行中，浏览器窗口会自动操作；请勿手动关闭窗口或切走登录账号。")
+    : "采集时浏览器窗口会自动打开；可随时停止。";
+}
+
+function renderLogs(s) {
+  const lines = s.logs || [];
+  const text = lines.join("\n");
+  if (text === LOG_SIG) return;
+  LOG_SIG = text;
+  const box = $("log");
+  box.textContent = text || "等待连接…";
+  if (AUTO_SCROLL) box.scrollTop = box.scrollHeight;
+}
+
+function renderLogin(s) {
+  const running = !!s.login_running;
+  $("loginBar").classList.toggle("hidden", !running);
+  const err = $("loginError");
+  err.textContent = s.login_error || "";
+  err.classList.toggle("hidden", !s.login_error);
+  if (running) {
+    const name = s.login_platform || "";
+    $("loginHint").textContent =
+      "浏览器窗口已打开" + (name ? `（${name}）` : "") +
+      "：请用你自己的账号登录，完成后点下面按钮保存。";
+  }
+}
+
+function renderButtons(s) {
+  const connectBtn = $("connectBtn");
+  connectBtn.disabled = CONNECTING;
+  connectBtn.textContent = CONNECTING ? "连接中…" : (s.connected ? "重新连接" : "连接任务");
+
+  const startBtn = $("startBtn");
+  const stopBtn = $("stopBtn");
+  const saveBtn = $("saveLoginBtn");
+
+  if (saveBtn) saveBtn.disabled = !s.login_running;
+  const cancelBtn = $("cancelLoginBtn");
+  if (cancelBtn) cancelBtn.disabled = !s.login_running;
+
+  if (s.collecting) {
+    startBtn.classList.add("hidden");
+    stopBtn.classList.remove("hidden");
+  } else {
+    startBtn.classList.remove("hidden");
+    stopBtn.classList.add("hidden");
+    const can = s.connected && s.all_configured && !s.login_running;
+    startBtn.disabled = !can;
+    if (!s.connected) startBtn.textContent = "请先连接任务";
+    else if (s.login_running) startBtn.textContent = "请先完成登录保存";
+    else if (!s.all_configured) startBtn.textContent = "请先完成全部平台登录";
+    else startBtn.textContent = "开始采集";
+  }
+}
+
+/* ---------- 操作 ---------- */
+async function doConnect() {
+  const link = $("linkInput").value.trim();
+  if (!link) { toast("请先粘贴分配采集链接"); return; }
+  CONNECTING = true;
+  renderButtons(STATE || {});
+  try {
+    await api("/api/connect", { link });
+    await refresh();
+    toast("任务已连接");
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    CONNECTING = false;
+    if (STATE) renderButtons(STATE);
+  }
+}
+
+async function doLogin(code) {
+  try {
+    await api("/api/login", { platform: code });
+    toast("正在打开浏览器，请登录…");
+    refresh();
+  } catch (e) {
+    const msg = e.message || "";
+    if (msg.includes("登录流程") || msg.includes("取消登录")) {
+      toast("请先点「取消登录」，再重新去登录");
+    } else {
+      toast(msg);
+    }
+  }
+}
+
+async function doCancelLogin() {
+  try {
+    await api("/api/login_cancel", {});
+    toast("已取消登录");
+    refresh();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function doResetLogin(code) {
+  if (!confirm("将清除该平台在本机的登录数据并重新打开登录窗口，确定吗？")) return;
+  try {
+    await api("/api/reset_platform", { platform: code });
+    PLATFORM_SIG = "";
+    await refresh();
+    await doLogin(code);
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function doSaveLogin() {
+  try {
+    await api("/api/login_save", {});
+    toast("正在保存登录态…");
+    refresh();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function doStart() {
+  try {
+    await api("/api/start", {});
+    toast("开始采集");
+    refresh();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function doStop() {
+  if (!confirm("确定停止本次采集吗？当前这条回答结束后停止，已完成的结果会保留。")) return;
+  try {
+    await api("/api/stop", {});
+    toast("已请求停止");
+    refresh();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function doQuit() {
+  if (!confirm("退出采集小组件？正在进行的采集会停止。")) return;
+  try { await api("/api/quit", {}); } catch (e) { /* 退出时忽略 */ }
+  window.close();
+}
+
+/* ---------- 绑定 ---------- */
+$("connectBtn").onclick = doConnect;
+$("linkInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doConnect(); });
+$("saveLoginBtn").onclick = doSaveLogin;
+$("cancelLoginBtn").onclick = doCancelLogin;
+$("startBtn").onclick = doStart;
+$("stopBtn").onclick = doStop;
+$("quitBtn").onclick = doQuit;
+$("log").addEventListener("scroll", () => {
+  const box = $("log");
+  AUTO_SCROLL = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+});
+
+refresh();
+setInterval(refresh, 1000);
