@@ -1694,17 +1694,24 @@ async function renderPrompts() {
     const inAiPending = aiPending.has(p.id);
     const neverDone = !p.real_sample_count;
     const lastFail = !!p.last_failed;
+    const channelCodes = (p.platform_codes && p.platform_codes.length)
+      ? p.platform_codes
+      : ((p.platforms || []).length ? p.platforms : (colPlat.platforms || []));
+    const channelStatus = p.platform_collect_status || {};
+    const hasIncompleteChannel = channelCodes.length
+      ? channelCodes.some(c => channelStatus[c] !== "success")
+      : (neverDone || lastFail);
     // 分配批次未完成只限制新分享链接，不阻止用 AI 兜底当前已领提问。
     // AI 自己的未完成批次必须原样重试，完成前不能选择下一批。
-    const hasActive = lockedAssign.size > 0;
     const locked = inAiPending;
-    const needAssign = inPending || locked || (!hasActive && (neverDone || lastFail));
+    const needAssign = inPending || locked || hasIncompleteChannel;
     const tip = inAiPending
       ? (runState.status === "running" ? "AI 采集进行中——完成前不能进入下一批" : "上一批 AI 采集还有此项未完成——固定勾选，全部成功前不能进入下一批")
       : inPending
       ? "该提问在未完成的分配批次中——可用 AI 采集兜底；分配批次未完成时不能生成新分享链接"
       : needAssign
-        ? (neverDone && lastFail ? "尚未真实采集过，且最近一次尝试未成功——建议勾选"
+        ? (hasIncompleteChannel ? "仍有渠道未采集成功——建议勾选"
+          : neverDone && lastFail ? "尚未真实采集过，且最近一次尝试未成功——建议勾选"
           : lastFail ? "最近一次采集未成功（失败/跳过）——建议勾选"
           : "尚未真实采集过——建议勾选")
         : `已通过真实采集获得 ${p.real_sample_count} 条回答`;
@@ -1713,14 +1720,10 @@ async function renderPrompts() {
     `<b>${esc(p.query_str)}</b>`,
     esc(p.group_name || "-"),
     (() => {
-      const codes = (p.platform_codes && p.platform_codes.length)
-        ? p.platform_codes
-        : ((p.platforms || []).length ? p.platforms : (colPlat.platforms || []));
-      if (!codes.length) return '<span class="tag">全部平台</span>';
-      const st = p.platform_collect_status || {};
+      if (!channelCodes.length) return '<span class="tag">全部平台</span>';
       const followBrand = !(p.platforms || []).length;
-      return codes.map(c => {
-        const ok = st[c] === "success";
+      return channelCodes.map(c => {
+        const ok = channelStatus[c] === "success";
         const name = esc(platName[c] || c);
         if (ok) {
           return followBrand

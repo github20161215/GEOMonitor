@@ -2498,6 +2498,61 @@ def _prompt_batch_outstanding(batch: m.PromptCollectBatch) -> list[str]:
     return [pid for pid in (batch.prompt_ids or []) if pid not in completed]
 
 
+def _reconcile_prompt_batch_scope(db: Session, batch: m.PromptCollectBatch) -> bool:
+    """按当前启用平台结算 AI 批次，避免被已移除平台的旧失败长期锁住。"""
+    if batch.status not in ("running", "incomplete"):
+        return False
+    from ..collector import resolve_prompt_platforms, successful_platforms
+
+    prompt_ids = list(batch.prompt_ids or [])
+    brand = db.get(m.Brand, batch.brand_id)
+    if not brand:
+        return False
+    prompts = {
+        p.id: p
+        for p in db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()
+    }
+    enabled_platforms = {
+        code for (code,) in db.query(m.Platform.code)
+        .filter(m.Platform.enabled.is_(True))
+        .all()
+    }
+    brand_platforms = {
+        row.platform_code
+        for row in db.query(m.BrandPlatformConfig)
+        .filter(
+            m.BrandPlatformConfig.brand_id == batch.brand_id,
+            m.BrandPlatformConfig.enabled.is_(True),
+        )
+        .all()
+    }
+    visible = enabled_platforms & brand_platforms
+    done_map = successful_platforms(db, batch.brand_id, prompt_ids)
+    completed = list(batch.completed_prompt_ids or [])
+    added = False
+    for pid in prompt_ids:
+        prompt = prompts.get(pid)
+        if not prompt or pid in completed:
+            continue
+        allowed = [
+            code for code in resolve_prompt_platforms(db, brand, prompt)
+            if code in visible
+        ]
+        if allowed and set(allowed) <= done_map.get(pid, set()):
+            completed.append(pid)
+            added = True
+    if not added:
+        return False
+    pending = [pid for pid in prompt_ids if pid not in completed]
+    batch.completed_prompt_ids = completed
+    batch.pending_prompt_ids = pending
+    batch.incomplete_reason = ""
+    if not pending:
+        batch.status = "done"
+        batch.finished_at = now_cn()
+    return True
+
+
 def _sync_assignment_prompt_status(
     prompt_id: str, adapter: str, successful_platforms: list[str],
     complete: bool,
@@ -2614,6 +2669,18 @@ def _hydrate_prompt_run_from_db(db: Session, brand_id: str) -> None:
     )
     if not batch:
         return
+    if _reconcile_prompt_batch_scope(db, batch):
+        db.commit()
+    if batch.status == "done":
+        if PROMPT_RUN_JOB.get("batch_id") == batch.id:
+            PROMPT_RUN_JOB.update(
+                status="done",
+                completed_prompt_ids=list(batch.completed_prompt_ids or []),
+                pending_prompt_ids=[],
+                incomplete_reason="",
+                finished_at=(batch.finished_at.isoformat() if batch.finished_at else now_cn().isoformat()),
+            )
+        return
     if batch.status == "running":
         batch.status = "incomplete"
         batch.incomplete_reason = "后台服务重启，上一批保留为未完成"
@@ -2692,6 +2759,10 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
         .order_by(m.PromptCollectBatch.created_at.desc())
         .first()
     )
+    if active_batch and _reconcile_prompt_batch_scope(db, active_batch):
+        db.commit()
+        if active_batch.status == "done":
+            active_batch = None
     if active_batch and active_batch.status == "running":
         # 能走到这里说明内存线程已不存在（例如服务重启），保留为待补采而不是放行下一批。
         active_batch.status = "incomplete"
