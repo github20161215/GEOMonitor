@@ -1,36 +1,54 @@
-# AnswerBit GEO 数据后台
+# GEOMonitor / AnswerBit GEO
 
-本项目包含两部分：
+AnswerBit GEO 的 Web 管理后台、采集调度服务和 Windows 桌面采集组件。
 
-1. **前端抓取快照**：`crawl/`，来自腾讯企点 AnswerBit GEO 工作空间（北京特比昂科技有限公司 / 蒙牛品牌）。
-2. **Python + MySQL 后台**：`backend/` + `admin/`，按前端接口的数据模型建表、灌入数据并提供 API 与管理界面。
+## 功能
+
+- 品牌、竞品、提问、回答、引用和 GEO 指标管理
+- 管理后台、运营前端和 FastAPI 接口
+- AI 接口采集与浏览器采集配置
+- 按分享批次分配采集任务，支持桌面小组件本机采集
+- Docker Compose 部署与 Nginx 反向代理配置
 
 ## 目录
 
 ```text
 Ai-answerbit/
-├── crawl/
-│   ├── api/            # 抓取到的接口 JSON（品牌、提问、回答、文章、素材、指标等）
-│   ├── html/           # 页面 HTML / 纯文本快照
-│   ├── screenshots/    # 页面截图
-│   └── README.md
 ├── backend/
 │   ├── app/
-│   │   ├── main.py     # FastAPI 入口
-│   │   ├── models.py   # 29 张业务表
-│   │   ├── seed.py     # 建表 + 演示数据
-│   │   └── routers/    # API 路由
-│   ├── sql/schema.sql  # MySQL DDL
-│   ├── .env            # 本地数据库配置
+│   │   ├── main.py
+│   │   ├── models.py
+│   │   ├── collector*.py
+│   │   └── routers/
+│   ├── sql/schema.sql
+│   ├── .env.example
 │   └── requirements.txt
-├── admin/index.html    # 管理后台（原生 HTML/CSS/JS）
+├── frontend/           # 运营前端
+├── admin/index.html    # 管理后台
+├── desktop/            # Windows 采集小组件
+├── deploy/             # Docker/Nginx 部署
+├── scripts/            # 验收与诊断脚本
+├── Dockerfile
+├── docker-compose.yml
 └── README.md
 ```
 
 ## 快速启动
 
+推荐使用 Docker：
+
+```bash
+cd /path/to/GEOMonitor
+./deploy/bootstrap.sh
+```
+
+`bootstrap.sh` 会创建本地 `.env`、构建并启动 MySQL/API 容器。
+
+本地开发：
+
 ```powershell
-cd D:\htdocs\Agent-Ai\Ai-answerbit\backend
+cd backend
+python -m pip install -r requirements.txt
 python -m app.seed --reset
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8088
 ```
@@ -38,8 +56,6 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8088
 打开：<http://127.0.0.1:8088/admin/>
 
 接口文档：<http://127.0.0.1:8088/docs>
-
-管理后台截图：`screenshots/admin_dashboard.png`
 
 ## 前端复刻页面
 
@@ -65,30 +81,17 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8088
 - `frontend/assets/style.css`
 - `frontend/assets/app.js`
 
-截图：`screenshots/frontend_overview.png`、`frontend_analytics.png`、`frontend_products.png`
-
 ## MySQL 配置
 
-默认连接（本机 MySQL 8.4，3306）：
-
-```text
-mysql+pymysql://root:your_password@127.0.0.1:3306/answerbit_geo?charset=utf8mb4
-```
-
-数据库已创建：
-
-```sql
-CREATE DATABASE IF NOT EXISTS answerbit_geo
-  CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-```
+复制 `backend/.env.example` 为 `backend/.env`，按本机环境填写数据库连接。
+生产部署通过 Docker Compose 环境变量 `DB_PASSWORD`、`DB_ROOT_PASSWORD` 配置，
+不要提交 `.env` 文件。
 
 如需重建表结构：
 
 ```powershell
 mysql -u root -p -P 3306 -h 127.0.0.1 --default-character-set=utf8mb4 < backend\sql\schema.sql
 ```
-
-完整数据导出：`backend/sql/answerbit_geo_dump.sql`（建表 + 种子数据，可直接导入）。
 
 > `python -m app.seed --reset` 会先删表再建表，只用于本地开发库。
 
@@ -130,9 +133,18 @@ mysql -u root -p -P 3306 -h 127.0.0.1 --default-character-set=utf8mb4 < backend\
 
 字段命名与前端接口保持一致（如 `exposure`、`avg_rank`、`score`、`ref_count`、`query_str`、`title_name` 等），便于前端直接对接。
 
+## 桌面采集组件
+
+桌面组件源码位于 `desktop/`，构建方式：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1
+```
+
+构建产物不会提交到 Git；部署时单独上传到服务器的 `data/downloads/`。
+
 ## 说明
 
-- 抓取数据来自已登录的企点 AnswerBit 工作空间；接口 JSON 保留在 `crawl/api/`，可用于对照字段。
-- 前端工作空间当前积分余量为 0，部分页面（商品 GEO、洞察分析）会回到概览或显示空态；后台用同结构数据补齐演示。
 - `admin/index.html` 不依赖构建工具，直接由 FastAPI 静态托管。
-- 生产环境请修改 `.env` 中的数据库密码，并限制 `/admin` 访问。
+- 生产环境必须修改数据库密码，并限制 `/admin` 访问。
+- 生产数据库转储、API Key、登录态、诊断包和安装包均已加入 `.gitignore`。

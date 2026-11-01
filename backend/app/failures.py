@@ -11,8 +11,8 @@
 
 处置规则
 --------
-HARD_STOP 类（captcha / login_expired）出现时：**停止本轮采集 + 落 Issue 告警**，
-等人工介入，绝不盲目重试——重试只会加重风控、加速账号报废。
+HARD_STOP 类（captcha / login_expired）出现时：**停止该平台本轮采集 + 落 Issue 告警**，
+多平台任务应踢掉该平台并继续其它平台；绝不盲目重试——重试只会加重风控、加速账号报废。
 """
 
 from __future__ import annotations

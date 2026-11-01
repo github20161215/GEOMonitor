@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
@@ -19,16 +20,19 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 from app.timeutil import now_cn
 from html.parser import HTMLParser
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from .. import collector
 from .. import models as m
+from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
+from ..platforms import BUILTIN_AI_PLATFORM_CODES, BUILTIN_AI_PLATFORM_SET
 from .. import sentiment as m_sa
 from ..database import get_db, SessionLocal
 from ..recompute import run as recompute_run
@@ -53,10 +57,20 @@ def _current_user(db: Session) -> m.User | None:
 
 
 def _audit(db: Session, action: str, target_type: str, target_id: str,
-           detail: dict | None = None, target_name: str = ""):
+           detail: dict | None = None, target_name: str = "",
+           user_name: str | None = None):
     """记一条操作日志。操作人取当前登录的管理员；对象名称优先用显式传入，
-    否则从 detail 里的 title/name/query 等字段自动提取，避免日志只显示 ID。"""
+    否则从 detail 里的 title/name/query 等字段自动提取，避免日志只显示 ID。
+
+    user_name 用于后台线程：请求线程的 AdminUser 在请求结束后会 detach，
+    不能在线程里再访问属性；启动线程前把用户名以字符串传进来。
+    """
     admin = get_current_admin()
+    if user_name is None:
+        try:
+            user_name = admin.username if admin else "system"
+        except Exception:  # noqa: BLE001 - detached/admin session closed
+            user_name = "system"
     d = detail or {}
     if not target_name:
         for k in ("title", "name", "product", "query", "file", "url", "username"):
@@ -66,7 +80,7 @@ def _audit(db: Session, action: str, target_type: str, target_id: str,
                 break
     db.add(m.AuditLog(
         team_id="",
-        user_name=admin.username if admin else "system",
+        user_name=user_name or "system",
         action=action,
         target_type=target_type,
         target_id=str(target_id),
@@ -2455,13 +2469,14 @@ class PromptCollectRequest(BaseModel):
     prompt_id: str = ""      # 单条采集（兼容旧用法）
     prompt_ids: list[str] = []  # 批量采集：勾选的提问逐条跑
     adapter: str = "http"    # http=AI 接口抓取，browser=浏览器抓取
+    force: bool = False      # True=全量重采；默认跳过已有成功回答的平台
 
 
 PROMPT_RUN_JOB: dict = {
     "status": "idle", "log": [], "prompt_id": "", "prompt_ids": [], "adapter": "",
     "started_at": None, "finished_at": None, "error": "", "stats": None,
     "brand_id": "", "completed_prompt_ids": [], "pending_prompt_ids": [],
-    "incomplete_reason": "", "batch_id": "",
+    "incomplete_reason": "", "batch_id": "", "force": False,
 }
 
 # 手动停止信号：协作式中止——当前这条采完后停止，不在采集中途硬断（避免留脏数据）
@@ -2477,24 +2492,38 @@ def _brand_of_prompts(ids: list[str]) -> str:
         return row[0] if row and row[0] else ""
 
 
-def _brand_has_incomplete_assignment(db: Session, brand_id: str) -> bool:
-    """同品牌存在未完成的分配批次时，AI 采集也不能抢跑下一批。"""
-    for share in db.query(m.CollectShare).filter(m.CollectShare.brand_id == brand_id).all():
-        chosen = set(share.prompt_ids or [])
-        if not chosen:
-            continue
-        done: set[str] = set()
-        for batch in db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == share.id).all():
-            if batch.status == "done":
-                done.update(batch.prompt_ids or [])
-        if len(done & chosen) < len(chosen):
-            return True
-    return False
-
-
 def _prompt_batch_outstanding(batch: m.PromptCollectBatch) -> list[str]:
     completed = set(batch.completed_prompt_ids or [])
     return [pid for pid in (batch.prompt_ids or []) if pid not in completed]
+
+
+def _mark_assignment_prompt_complete(prompt_id: str, adapter: str) -> None:
+    """AI 兜底成功后，把包含该提问的未完成分配批次同步记账。"""
+    with SessionLocal() as s:
+        batches = (
+            s.query(m.CollectShareBatch)
+            .filter(m.CollectShareBatch.status != "done")
+            .all()
+        )
+        changed = False
+        for batch in batches:
+            if prompt_id not in (batch.prompt_ids or []):
+                continue
+            results = dict(batch.prompt_results or {})
+            results[prompt_id] = "success"
+            batch.prompt_results = results
+            batch.log = (batch.log or []) + [
+                f"[{now_cn().strftime('%H:%M:%S')}] "
+                f"{'AI' if adapter == 'http' else '本机浏览器'}兜底完成此提问"
+            ]
+            pending = [pid for pid in (batch.prompt_ids or []) if results.get(pid) != "success"]
+            if not pending:
+                batch.status = "done"
+                batch.done_at = now_cn()
+                batch.log = batch.log + ["本批全部勾选项已完成，分配数据已释放"]
+            changed = True
+        if changed:
+            s.commit()
 
 
 def _save_prompt_batch(
@@ -2547,14 +2576,18 @@ def _hydrate_prompt_run_from_db(db: Session, brand_id: str) -> None:
 
 
 def _prompt_collection_complete(stats: dict | None) -> bool:
-    """勾选项必须所有目标平台都成功；任一失败/跳过都算未完成。"""
+    """勾选项必须所有目标平台都成功；失败或非「已成功略过」的跳过都算未完成。"""
     if not stats or stats.get("hard_stop"):
         return False
-    return (
-        int(stats.get("records") or 0) > 0
-        and int(stats.get("errors") or 0) == 0
-        and int(stats.get("skipped_platforms") or 0) == 0
-    )
+    if int(stats.get("errors") or 0) > 0:
+        return False
+    skipped = int(stats.get("skipped_platforms") or 0)
+    skipped_ok = int(stats.get("skipped_success") or 0)
+    other_skip = max(0, skipped - skipped_ok)
+    if other_skip > 0:
+        return False
+    # 新采成功，或全部因已有成功回答而略过，都算完成
+    return int(stats.get("records") or 0) > 0 or skipped_ok > 0
 
 
 def _plog(msg: str) -> None:
@@ -2578,12 +2611,6 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
     if missing:
         raise HTTPException(404, f"提问不存在：{','.join(missing[:3])}")
     brand_id = prompts_brand = _brand_of_prompts(ids)
-    if prompts_brand and _brand_has_incomplete_assignment(db, prompts_brand):
-        raise HTTPException(
-            409,
-            "当前品牌还有分配采集批次未完成，必须先完成该批次全部勾选项；"
-            "不能切换到 AI 采集开始下一批",
-        )
     active_batch = (
         db.query(m.PromptCollectBatch)
         .filter(
@@ -2608,13 +2635,19 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
                 f"上一批还有 {len(omitted)} 个勾选项未完成（{', '.join(omitted[:3])}），"
                 "必须全部成功后才能进入下一批；请保留这些勾选项并重试",
             )
-        # 未完成项必须先全部成功，才开始本轮用户额外勾选的新项
+        extra = [pid for pid in ids if pid not in (active_batch.prompt_ids or [])]
+        if extra:
+            raise HTTPException(
+                409,
+                f"上一批还有 {len(previous_pending)} 个勾选项未完成，"
+                "完成本批前不能加入新的提问；请只重试原批次",
+            )
+        # 在未完成项全部成功前，只允许原样重试，不能扩大本轮批次。
         base_ids = list(active_batch.prompt_ids or [])
-        base_ids += [pid for pid in ids if pid not in base_ids]
         ids = base_ids
         batch = active_batch
         completed = [pid for pid in (active_batch.completed_prompt_ids or []) if pid in base_ids]
-        pending = previous_pending + [pid for pid in ids if pid not in completed and pid not in previous_pending]
+        pending = previous_pending
         batch.status = "running"
         batch.adapter = payload.adapter
         batch.prompt_ids = ids
@@ -2637,7 +2670,7 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
         status="running", log=[], prompt_id=ids[0], prompt_ids=ids, adapter=payload.adapter,
         started_at=now_cn().isoformat(), finished_at=None, error="", stats=None,
         brand_id=brand_id, completed_prompt_ids=completed, pending_prompt_ids=pending,
-        incomplete_reason="", batch_id=batch.id,
+        incomplete_reason="", batch_id=batch.id, force=bool(getattr(payload, "force", False)),
     )
     label = "浏览器抓取" if payload.adapter == "browser" else "AI抓取"
     _plog(f"启动{label}任务（共 {len(ids)} 条提问）")
@@ -2826,25 +2859,25 @@ def _bg_prompt_run() -> None:
                 p = s.get(m.Prompt, pid)
                 _plog(f"—— [{idx}/{len(ids)}] {p.query_str[:40] if p else pid} ——")
             try:
-                stats = collector.run_single_prompt(pid, job["adapter"], log_fn=_plog)
+                stats = collector.run_single_prompt(pid, job["adapter"], log_fn=_plog, force=bool(job.get("force")))
                 stats = stats or {}
                 totals["records"] += stats.get("records", 0)
                 totals["citations"] += stats.get("citations", 0)
                 with SessionLocal() as s:
                     _audit(s, "单条提问采集", "collector", pid, stats)
                     s.commit()
-            except (SystemExit, Exception) as exc:  # noqa: BLE001 当前项失败后停止推进
+            except (SystemExit, Exception) as exc:  # noqa: BLE001 当前项失败后继续处理本批
                 totals["failed"] += 1
                 _plog(f"本条失败：{type(exc).__name__}: {str(exc)[:150]}")
                 job["incomplete_reason"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-                pending = [x for x in ids[idx - 1:] if x not in completed]
+                pending = [x for x in ids if x not in completed]
                 if batch_id:
                     _save_prompt_batch(
-                        batch_id, "incomplete", completed, pending,
-                        job["incomplete_reason"], finished=True,
+                        batch_id, "running", completed, pending,
+                        job["incomplete_reason"],
                     )
-                _plog("勾选项未完成，已停止推进下一批；请保留勾选后重试")
-                break
+                _plog("本条未完成；继续处理本批剩余提问，结束后失败项重新进入待选择池")
+                continue
             if not _prompt_collection_complete(stats):
                 totals["failed"] += 1
                 job["incomplete_reason"] = (
@@ -2852,15 +2885,16 @@ def _bg_prompt_run() -> None:
                     or f"成功 {stats.get('records', 0)}、失败 {stats.get('errors', 0)}、"
                        f"跳过 {stats.get('skipped_platforms', 0)}"
                 )
-                pending = [x for x in ids[idx - 1:] if x not in completed]
+                pending = [x for x in ids if x not in completed]
                 if batch_id:
                     _save_prompt_batch(
-                        batch_id, "incomplete", completed, pending,
-                        job["incomplete_reason"], finished=True,
+                        batch_id, "running", completed, pending,
+                        job["incomplete_reason"],
                     )
-                _plog(f"勾选项未完成：{job['incomplete_reason']}；已停止推进下一批")
-                break
+                _plog(f"本条未完成：{job['incomplete_reason']}；继续处理本批剩余提问")
+                continue
             completed.append(pid)
+            _mark_assignment_prompt_complete(pid, job["adapter"])
             totals["completed"] = len(completed)
             pending = [x for x in ids if x not in completed]
             job["completed_prompt_ids"] = list(completed)
@@ -2878,7 +2912,7 @@ def _bg_prompt_run() -> None:
                         totals["probe_questions"].append(probe["question"])
                 except Exception as exc:  # noqa: BLE001 探针失败不影响整批结果
                     _plog(f"探针跳过：{type(exc).__name__}: {str(exc)[:120]}")
-        if PROMPT_RUN_STOP.is_set() or pending:
+        if PROMPT_RUN_STOP.is_set():
             reason = job.get("incomplete_reason") or "存在尚未完成的勾选项"
             job.update(
                 status="incomplete", finished_at=now_cn().isoformat(), stats=totals,
@@ -2887,8 +2921,20 @@ def _bg_prompt_run() -> None:
             )
             if batch_id:
                 _save_prompt_batch(batch_id, "incomplete", completed, pending, reason, finished=True)
-            _plog(f"本批未完成：已完成 {len(completed)}/{len(ids)}；"
-                  "未完成项已保留，全部成功前不能进入下一批")
+            _plog(f"本批已停止：已完成 {len(completed)}/{len(ids)}；未完成项仍保留在本批")
+        elif pending:
+            reason = job.get("incomplete_reason") or "存在尚未完成的勾选项"
+            job.update(
+                status="incomplete", finished_at=now_cn().isoformat(), stats=totals,
+                completed_prompt_ids=completed, pending_prompt_ids=pending,
+                incomplete_reason=reason,
+            )
+            if batch_id:
+                _save_prompt_batch(batch_id, "incomplete", completed, pending, reason, finished=True)
+            _plog(
+                f"本批执行完毕：成功 {len(completed)} 条已释放；"
+                f"{len(pending)} 条失败或未采项仍锁定在本批，全部成功前不能开始下一批"
+            )
         else:
             job.update(
                 status="done", finished_at=now_cn().isoformat(), stats=totals,
@@ -3055,6 +3101,11 @@ def _bg_setup() -> None:
         BROWSER_JOB.update(status="done", finished_at=now_cn().isoformat())
     except Exception as exc:  # noqa: BLE001
         BROWSER_JOB.update(status="failed", error=str(exc), finished_at=now_cn().isoformat())
+    finally:
+        # 一键部署后清掉能力探测缓存，分享页无需重启即可看到网页版入口
+        from ..browser_runtime import reset_server_browser_status
+
+        reset_server_browser_status()
 
 
 @router.post("/collector/browser/setup")
@@ -3077,7 +3128,9 @@ class BrowserTestRequest(BaseModel):
 LOGIN_JOB: dict = {"status": "idle", "log": [], "platform": "", "error": ""}
 _login_events: dict[str, threading.Event] = {}
 
-DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "data"))
+DATA_DIR = os.getenv("GEO_DATA_DIR") or os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "data")
+)
 STATES_DIR = os.path.join(DATA_DIR, "states")
 PROFILES_DIR = os.path.join(DATA_DIR, "profiles")
 SHOTS_DIR = os.path.join(DATA_DIR, "shots")
@@ -3103,24 +3156,62 @@ def _platform_config(db: Session, brand_id: str, platform: str) -> m.BrandPlatfo
     return c
 
 
+def _server_browser_paths(code: str, ec: dict) -> tuple[str, str]:
+    """Resolve persisted browser assets inside the server data directory.
+
+    Platform settings may be edited from another machine.  A Windows absolute
+    path must not break server-side collection when the matching asset was
+    uploaded under the server data directory.  Try the configured path and
+    basename first, then the conventional per-platform location; fall back to
+    a fresh browser context when nothing exists.
+    """
+
+    def resolve(value: str, base_dir: str, default_name: str, is_dir: bool) -> str:
+        candidates: list[str] = []
+        configured = (value or "").strip()
+        if configured:
+            candidates.append(configured)
+            basename = os.path.basename(configured.replace("\\", "/"))
+            if basename:
+                candidates.append(os.path.join(base_dir, basename))
+        candidates.append(os.path.join(base_dir, default_name))
+        for candidate in candidates:
+            ok = os.path.isdir(candidate) if is_dir else os.path.isfile(candidate)
+            if ok:
+                return os.path.abspath(candidate)
+        return ""
+
+    profile = resolve((ec or {}).get("profile_dir") or "", PROFILES_DIR, code, True)
+    state = resolve((ec or {}).get("storage_state") or "", STATES_DIR, f"{code}.json", False)
+    return profile, state
+
+
 @router.post("/collector/browser/login")
 def browser_login(payload: BrowserTestRequest, db: Session = Depends(get_db)):
     """一键生成登录态：弹出有头浏览器，用户登录后点「我已登录」保存。"""
+    platform = payload.platform
     if LOGIN_JOB.get("status") == "running":
-        return {"ok": True, "status": "running"}
-    if importlib.util.find_spec("playwright") is None:
-        raise HTTPException(400, "Playwright 未安装，请先点「一键部署」")
+        if LOGIN_JOB.get("platform") == platform:
+            return {"ok": True, "status": "running"}
+        raise HTTPException(
+            409,
+            f"平台 {LOGIN_JOB.get('platform')} 的登录窗口还没关闭，"
+            "请先完成该平台登录并保存，再登录其他平台",
+        )
+    browser_status = server_browser_status()
+    if not browser_status["available"]:
+        raise HTTPException(400, f"服务器浏览器不可用：{browser_status['reason']}")
     brand_id = payload.brand_id or ""
     if not brand_id:
         raise HTTPException(400, "缺少 brand_id")
-    platform = payload.platform
     c = _platform_config(db, brand_id, platform)
     ec = c.execution_config or {}
     chat_url = (ec.get("chat_url") or "").strip()
     if not chat_url:
         raise HTTPException(400, f"平台 {platform} 未配置对话页地址 chat_url，请先在上方填写并保存")
 
-    state_path = (ec.get("storage_state") or "").strip() or os.path.join(STATES_DIR, f"{platform}.json")
+    _, state_path = _server_browser_paths(platform, ec)
+    state_path = state_path or os.path.join(STATES_DIR, f"{platform}.json")
     os.makedirs(os.path.dirname(state_path), exist_ok=True)
     os.makedirs(PROFILES_DIR, exist_ok=True)
     os.makedirs(SHOTS_DIR, exist_ok=True)
@@ -3141,10 +3232,23 @@ def browser_login(payload: BrowserTestRequest, db: Session = Depends(get_db)):
 def _bg_login(platform: str, brand_id: str, chat_url: str, state_path: str, headless: bool) -> None:
     log = LOGIN_JOB["log"]
     try:
-        from playwright.sync_api import sync_playwright
+        try:
+            from patchright.sync_api import sync_playwright
+        except ImportError:
+            from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=False)  # 登录必须有头
+            try:
+                # 与采集适配器一致：优先系统 Chrome（真 TLS 指纹）
+                browser = p.chromium.launch(
+                    headless=False, channel="chrome",
+                    chromium_sandbox=chromium_sandbox_enabled(),
+                )  # 登录必须有头
+            except Exception:
+                browser = p.chromium.launch(
+                    headless=False,
+                    chromium_sandbox=chromium_sandbox_enabled(),
+                )
             ctx = browser.new_context(locale="zh-CN", viewport={"width": 1280, "height": 860})
             page = ctx.new_page()
             log.append(f"打开 {chat_url}，请在弹出的浏览器窗口中完成登录")
@@ -3318,6 +3422,604 @@ def _bg_browser_run() -> None:
 @router.get("/collector/browser/run/status")
 def browser_run_status() -> dict:
     return BROWSER_RUN_JOB
+
+
+# --------------------------------------------------------------------------
+# 分配采集设置：AI 平台 CRUD / 组件状态 / 一键试采
+# --------------------------------------------------------------------------
+PLATFORM_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+PLATFORM_REQUIRED_SELECTORS = ("input", "send", "answer")
+PLATFORM_DEFAULT_INTERVAL = [45, 120]
+
+
+class PlatformSaveBody(BaseModel):
+    brand_id: str = ""
+    code: str = ""
+    name: str = ""
+    market_group: str = "domestic"
+    enabled: bool = True
+    chat_url: str = ""
+    selectors: dict = {}
+    timeout: int = 120
+    desktop_interval: list[float] = [45, 120]
+    cite_expand: bool = False
+    add_to_collect_platforms: Optional[bool] = None
+    headless: bool = False
+
+
+class PlatformTestBody(BaseModel):
+    brand_id: str = ""
+    question: str = "请简单介绍一下你自己"
+
+
+def _https_required(request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _validate_chat_url(value: str, https_required: bool) -> str:
+    value = (value or "").strip()
+    if not value:
+        return ""
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(400, "chat_url 必须是 http(s) 地址")
+    if https_required and parsed.scheme != "https":
+        raise HTTPException(400, "生产环境 chat_url 只允许 HTTPS")
+    return value
+
+
+def _normalize_platform_selectors(raw: dict) -> dict:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise HTTPException(400, "selectors 必须是对象")
+    out: dict = {}
+    for key in ("new_chat", "input", "send", "answer", "cite", "stop", "login_indicator"):
+        value = raw.get(key, "")
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise HTTPException(400, f"选择器 {key} 必须是字符串")
+        out[key] = value.strip()
+    candidates = raw.get("answer_candidates")
+    if candidates is not None:
+        if not isinstance(candidates, list) or not all(isinstance(x, str) for x in candidates):
+            raise HTTPException(400, "answer_candidates 必须是字符串数组")
+        out["answer_candidates"] = [x.strip() for x in candidates if x and x.strip()]
+    if "activity_timeout" in raw:
+        out["activity_timeout"] = raw["activity_timeout"]
+    return out
+
+
+def _validate_platform_payload(payload: PlatformSaveBody, code: str, request) -> dict:
+    name = (payload.name or "").strip()
+    if not (1 <= len(name) <= 100):
+        raise HTTPException(400, "平台名称需为 1-100 字")
+    if payload.headless:
+        raise HTTPException(400, "采集小助手始终使用有头模式，不能改为无头")
+    market_group = (payload.market_group or "domestic").strip()[:20] or "domestic"
+    try:
+        timeout = int(payload.timeout)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "回答超时必须是整数秒")
+    if not (30 <= timeout <= 300):
+        raise HTTPException(400, "回答超时限制为 30-300 秒")
+    interval = list(payload.desktop_interval or [])
+    if len(interval) != 2:
+        raise HTTPException(400, "采集间隔必须是两个数字")
+    try:
+        lo, hi = float(interval[0]), float(interval[1])
+    except (TypeError, ValueError):
+        raise HTTPException(400, "采集间隔必须是数字")
+    if not (30 <= lo <= hi <= 900):
+        raise HTTPException(400, "采集间隔需满足 30 <= 最小值 <= 最大值 <= 900")
+    selectors = _normalize_platform_selectors(payload.selectors)
+    selectors["cite_expand"] = bool(payload.cite_expand)
+    chat_url = _validate_chat_url(payload.chat_url, _https_required(request))
+    return {
+        "name": name,
+        "market_group": market_group,
+        "timeout": timeout,
+        "interval": [lo, hi],
+        "selectors": selectors,
+        "chat_url": chat_url,
+    }
+
+
+def _effective_platform_selectors(code: str, ec: dict) -> dict:
+    from ..collector_browser import PLATFORM_SELECTORS
+
+    configured = dict((ec or {}).get("selectors") or {})
+    if code in BUILTIN_AI_PLATFORM_SET:
+        return {**PLATFORM_SELECTORS.get(code, {}), **configured}
+    return configured
+
+
+def _platform_missing_fields(code: str, ec: dict) -> list[str]:
+    """自定义平台必须显式配置 input/send/answer；内置平台允许 Enter 发送和兜底回答区。"""
+    selectors = _effective_platform_selectors(code, ec)
+    required = ["input"] if code in BUILTIN_AI_PLATFORM_SET else list(PLATFORM_REQUIRED_SELECTORS)
+    return [key for key in required if not str(selectors.get(key) or "").strip()]
+
+
+def _platform_row(platform: m.Platform, config: m.BrandPlatformConfig | None,
+                  brand: m.Brand) -> dict:
+    ec = dict(config.execution_config or {}) if config else {}
+    selectors = _effective_platform_selectors(platform.code, ec)
+    missing = _platform_missing_fields(platform.code, ec)
+    chat_url = (ec.get("chat_url") or "").strip()
+    verified_at = (ec.get("verified_at") or "").strip()
+    if not chat_url or missing:
+        status = "missing"
+    elif verified_at:
+        status = "verified"
+    else:
+        status = "unverified"
+
+    profile = (ec.get("profile_dir") or "").strip()
+    state = (ec.get("storage_state") or "").strip()
+    login_ready = bool(
+        (profile and os.path.isdir(profile))
+        or (state and os.path.isfile(state))
+    )
+    interval = ec.get("desktop_interval") or ec.get("interval") or PLATFORM_DEFAULT_INTERVAL
+    try:
+        interval = [float(interval[0]), float(interval[1])]
+    except (TypeError, ValueError, IndexError):
+        interval = list(PLATFORM_DEFAULT_INTERVAL)
+
+    return {
+        "code": platform.code,
+        "name": platform.name,
+        "market_group": platform.market_group or "",
+        "source": "builtin" if platform.code in BUILTIN_AI_PLATFORM_SET else "custom",
+        "platform_enabled": bool(platform.enabled),
+        "enabled": bool(config.enabled) if config else False,
+        "has_config": config is not None,
+        "chat_url": chat_url,
+        "config_status": status,
+        "missing_fields": missing,
+        "verified_at": verified_at,
+        "timeout": int(ec.get("timeout") or 120),
+        "desktop_interval": interval,
+        "selectors": selectors,
+        "in_collect_platforms": platform.code in (brand.collect_platforms or []),
+        "login_ready": login_ready,
+    }
+
+
+def _config_for(db: Session, brand_id: str, code: str) -> m.BrandPlatformConfig | None:
+    return (
+        db.query(m.BrandPlatformConfig)
+        .filter(m.BrandPlatformConfig.brand_id == brand_id,
+                m.BrandPlatformConfig.platform_code == code)
+        .first()
+    )
+
+
+def _set_collect_platform(brand: m.Brand, code: str, add: bool) -> None:
+    plats = [x for x in (brand.collect_platforms or []) if x]
+    if add and code not in plats:
+        plats.append(code)
+    elif not add and code in plats:
+        plats = [x for x in plats if x != code]
+    brand.collect_platforms = plats
+
+
+@router.get("/collector/platforms")
+def list_collector_platforms(brand_id: str, db: Session = Depends(get_db)):
+    brand = _brand_or_404(db, brand_id)
+    configs = {
+        c.platform_code: c
+        for c in db.query(m.BrandPlatformConfig)
+        .filter(m.BrandPlatformConfig.brand_id == brand_id)
+        .all()
+    }
+    rows = []
+    for platform in db.query(m.Platform).all():
+        caps = platform.capabilities or {}
+        config = configs.get(platform.code)
+        if platform.code not in BUILTIN_AI_PLATFORM_SET:
+            browser_cap = bool(caps.get("desktop") or caps.get("surface") == "browser")
+            legacy = bool(
+                config and (
+                    (config.execution_config or {}).get("chat_url")
+                    or (config.execution_config or {}).get("selectors")
+                )
+            )
+            if not (browser_cap or legacy):
+                continue
+        rows.append(_platform_row(platform, config, brand))
+
+    order = {code: i for i, code in enumerate(BUILTIN_AI_PLATFORM_CODES)}
+    rows.sort(key=lambda r: (0, order.get(r["code"], 999)) if r["source"] == "builtin" else (1, r["code"]))
+    return {
+        "brand_id": brand_id,
+        "collect_platforms": [x for x in (brand.collect_platforms or []) if x],
+        "platforms": rows,
+    }
+
+
+@router.post("/collector/platforms")
+def create_collector_platform(
+    payload: PlatformSaveBody,
+    request: Request,
+    _: None = Depends(super_guard),
+    db: Session = Depends(get_db),
+):
+    brand_id = (payload.brand_id or "").strip()
+    brand = _brand_or_404(db, brand_id)
+    code = (payload.code or "").strip()
+    if not PLATFORM_CODE_RE.match(code):
+        raise HTTPException(400, "平台代码需为 2-32 位小写字母/数字/下划线/短横线，且以字母或数字开头")
+    if db.get(m.Platform, code):
+        raise HTTPException(409, f"平台代码 {code} 已存在")
+    if _config_for(db, brand_id, code):
+        raise HTTPException(409, f"品牌下已存在平台 {code} 的配置")
+
+    data = _validate_platform_payload(payload, code, request)
+    platform = m.Platform(
+        code=code, name=data["name"], market_group=data["market_group"],
+        enabled=True, capabilities={"surface": "browser", "desktop": True},
+    )
+    db.add(platform)
+    db.flush()
+    ec = {
+        "chat_url": data["chat_url"],
+        "headless": False,
+        "timeout": data["timeout"],
+        "desktop_interval": data["interval"],
+        "selectors": data["selectors"],
+        "verified_at": "",
+    }
+    config = m.BrandPlatformConfig(
+        brand_id=brand_id, platform_code=code, enabled=bool(payload.enabled),
+        frequency_count=1, frequency_unit="day", execution_config=ec,
+    )
+    db.add(config)
+    if payload.add_to_collect_platforms:
+        _set_collect_platform(brand, code, True)
+    _audit(
+        db, "新增浏览器采集平台", "collector_platform", f"{brand_id}:{code}",
+        {"code": code, "name": data["name"], "chat_url": data["chat_url"],
+         "enabled": bool(payload.enabled),
+         "add_to_collect_platforms": bool(payload.add_to_collect_platforms)},
+        target_name=data["name"],
+    )
+    db.commit()
+    return {"ok": True, "platform": _platform_row(platform, config, brand)}
+
+
+@router.put("/collector/platforms/{code}")
+def update_collector_platform(
+    code: str,
+    payload: PlatformSaveBody,
+    request: Request,
+    brand_id: str = "",
+    db: Session = Depends(get_db),
+):
+    brand_id = (brand_id or payload.brand_id or "").strip()
+    brand = _brand_or_404(db, brand_id)
+    platform = db.get(m.Platform, code)
+    if not platform:
+        raise HTTPException(404, f"平台 {code} 不存在")
+    if payload.code and payload.code.strip() != code:
+        raise HTTPException(400, "平台代码创建后不可修改")
+
+    data = _validate_platform_payload(payload, code, request)
+    admin = get_current_admin()
+    if not (admin and admin.is_super):
+        # 平台行是全局的：名称/分类会影响其他品牌，普通管理员只能改本品牌配置
+        if (data["name"] != (platform.name or "")
+                or data["market_group"] != (platform.market_group or "")):
+            raise HTTPException(403, "修改平台名称/分类需要超级管理员权限")
+    config = _config_for(db, brand_id, code)
+    if not config:
+        config = m.BrandPlatformConfig(
+            brand_id=brand_id, platform_code=code, enabled=bool(payload.enabled),
+            frequency_count=1, frequency_unit="day", execution_config={},
+        )
+        db.add(config)
+        db.flush()
+
+    old_ec = dict(config.execution_config or {})
+    old_sel = dict(old_ec.get("selectors") or {})
+    new_sel = dict(data["selectors"])
+    # 表单未暴露的扩展选择器保持不动
+    for key in ("answer_candidates", "activity_timeout"):
+        if key not in new_sel and key in old_sel:
+            new_sel[key] = old_sel[key]
+    old_chat = (old_ec.get("chat_url") or "").strip()
+    ec = dict(old_ec)
+    ec.update({
+        "chat_url": data["chat_url"],
+        "headless": False,
+        "timeout": data["timeout"],
+        "desktop_interval": data["interval"],
+        "selectors": new_sel,
+    })
+    if data["chat_url"] != old_chat or new_sel != old_sel:
+        ec["verified_at"] = ""
+    else:
+        ec.setdefault("verified_at", "")
+
+    platform.name = data["name"]
+    platform.market_group = data["market_group"]
+    config.enabled = bool(payload.enabled)
+    config.execution_config = ec
+    if payload.add_to_collect_platforms is not None:
+        _set_collect_platform(brand, code, bool(payload.add_to_collect_platforms))
+
+    _audit(
+        db, "编辑浏览器采集平台", "collector_platform", f"{brand_id}:{code}",
+        {"code": code, "name": data["name"], "enabled": bool(payload.enabled),
+         "chat_url": data["chat_url"]},
+        target_name=data["name"],
+    )
+    db.commit()
+    return {"ok": True, "platform": _platform_row(platform, config, brand)}
+
+
+@router.post("/collector/platforms/{code}/disable")
+def disable_collector_platform(code: str, brand_id: str, db: Session = Depends(get_db)):
+    _brand_or_404(db, brand_id)
+    platform = db.get(m.Platform, code)
+    if not platform:
+        raise HTTPException(404, f"平台 {code} 不存在")
+    config = _config_for(db, brand_id, code)
+    if not config:
+        raise HTTPException(404, "该品牌尚未配置此平台")
+    config.enabled = False
+    _audit(db, "停用浏览器采集平台", "collector_platform", f"{brand_id}:{code}",
+           {"code": code, "name": platform.name}, target_name=platform.name)
+    db.commit()
+    return {"ok": True, "enabled": False}
+
+
+@router.post("/collector/platforms/{code}/enable")
+def enable_collector_platform(code: str, brand_id: str, db: Session = Depends(get_db)):
+    _brand_or_404(db, brand_id)
+    platform = db.get(m.Platform, code)
+    if not platform:
+        raise HTTPException(404, f"平台 {code} 不存在")
+    config = _config_for(db, brand_id, code)
+    if not config:
+        raise HTTPException(404, "该品牌尚未配置此平台")
+    config.enabled = True
+    _audit(db, "启用浏览器采集平台", "collector_platform", f"{brand_id}:{code}",
+           {"code": code, "name": platform.name}, target_name=platform.name)
+    db.commit()
+    return {"ok": True, "enabled": True}
+
+
+PLATFORM_TEST_JOB: dict = {
+    "id": "", "status": "idle", "platform": "", "brand_id": "", "question": "",
+    "started_at": None, "finished_at": None, "error": "", "log": [], "result": None,
+}
+_PLATFORM_TEST_LOCK = threading.Lock()
+
+
+def _test_log(msg: str) -> None:
+    line = f"[{now_cn().strftime('%H:%M:%S')}] {msg}"
+    PLATFORM_TEST_JOB["log"] = (PLATFORM_TEST_JOB.get("log") or [])[-200:] + [line]
+
+
+def _trial_screenshot_b64(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        target = os.path.abspath(path)
+        roots = [
+            os.path.abspath(DATA_DIR),
+            os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data")),
+        ]
+        if not any(target == root or target.startswith(root + os.sep) for root in roots):
+            return ""
+        if os.path.getsize(target) > 2_000_000:
+            return ""
+        with open(target, "rb") as f:
+            return base64.b64encode(f.read()).decode("ascii")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _platform_test_job_payload(code: str) -> dict:
+    job = {
+        "id": PLATFORM_TEST_JOB.get("id") or "",
+        "status": PLATFORM_TEST_JOB.get("status") or "idle",
+        "platform": PLATFORM_TEST_JOB.get("platform") or "",
+        "brand_id": PLATFORM_TEST_JOB.get("brand_id") or "",
+        "question": PLATFORM_TEST_JOB.get("question") or "",
+        "started_at": PLATFORM_TEST_JOB.get("started_at"),
+        "finished_at": PLATFORM_TEST_JOB.get("finished_at"),
+        "error": PLATFORM_TEST_JOB.get("error") or "",
+        "log": list(PLATFORM_TEST_JOB.get("log") or []),
+        "result": dict(PLATFORM_TEST_JOB.get("result") or {}) or None,
+    }
+    if (job["status"] in ("done", "failed") and job["platform"] == code and job["result"]):
+        result = dict(job["result"])
+        screenshot = _trial_screenshot_b64(result.get("screenshot_path") or "")
+        if screenshot:
+            result["screenshot_b64"] = screenshot
+        job["result"] = result
+    return job
+
+
+@router.get("/collector/platforms/trial-status")
+def collector_platform_trial_status():
+    """最近一次试采任务（刷新页面/换标签页后仍能恢复结果与日志）。"""
+    return {"job": _platform_test_job_payload(PLATFORM_TEST_JOB.get("platform") or "")}
+
+
+@router.get("/collector/platforms/{code}/status")
+def collector_platform_status(code: str, brand_id: str, db: Session = Depends(get_db)):
+    brand = _brand_or_404(db, brand_id)
+    platform = db.get(m.Platform, code)
+    if not platform:
+        raise HTTPException(404, f"平台 {code} 不存在")
+    config = _config_for(db, brand_id, code)
+    return {
+        "platform": _platform_row(platform, config, brand),
+        "job": _platform_test_job_payload(code),
+    }
+
+
+@router.post("/collector/platforms/{code}/test")
+def start_collector_platform_test(
+    code: str,
+    payload: PlatformTestBody,
+    db: Session = Depends(get_db),
+):
+    brand_id = (payload.brand_id or "").strip()
+    brand = _brand_or_404(db, brand_id)
+    platform = db.get(m.Platform, code)
+    if not platform:
+        raise HTTPException(404, f"平台 {code} 不存在")
+    config = _config_for(db, brand_id, code)
+    if not config:
+        raise HTTPException(400, "该品牌尚未配置此平台，请先编辑保存配置")
+    ec = dict(config.execution_config or {})
+    if not (ec.get("chat_url") or "").strip():
+        raise HTTPException(400, "缺少 chat_url 配置，无法试采")
+    missing = _platform_missing_fields(code, ec)
+    if missing:
+        raise HTTPException(400, f"缺少 {'/'.join(missing)} 配置，请先补全后再试采")
+    status = server_browser_status()
+    if not status["available"]:
+        raise HTTPException(400, f"服务器浏览器采集不可用：{status['reason']}")
+
+    question = (payload.question or "").strip()[:500]
+    if not question:
+        raise HTTPException(400, "请填写试采提问")
+
+    with _PLATFORM_TEST_LOCK:
+        if PLATFORM_TEST_JOB.get("status") == "running":
+            raise HTTPException(409, "已有试采任务在运行，请等它结束后再试")
+        PLATFORM_TEST_JOB.update({
+            "id": uuid.uuid4().hex[:16], "status": "running", "platform": code,
+            "brand_id": brand_id, "question": question,
+            "started_at": now_cn().isoformat(), "finished_at": None,
+            "error": "", "log": [], "result": None,
+        })
+        _test_log(f"启动试采：{platform.name}（{code}）")
+        _test_log(f"提问：{question}")
+
+    _audit(db, "启动浏览器试采", "collector_platform", f"{brand_id}:{code}",
+           {"question": question}, target_name=platform.name)
+    db.commit()
+    admin = get_current_admin()
+    try:
+        actor = admin.username if admin else "system"
+    except Exception:  # noqa: BLE001
+        actor = "system"
+    threading.Thread(
+        target=_bg_platform_test, args=(brand_id, code, question, actor), daemon=True
+    ).start()
+    return {"ok": True, "status": "running", "job_id": PLATFORM_TEST_JOB["id"]}
+
+
+def _bg_platform_test(brand_id: str, code: str, question: str, actor: str = "system") -> None:
+    job = PLATFORM_TEST_JOB
+    started = time.time()
+    adapter = None
+    db = SessionLocal()
+    try:
+        brand = db.get(m.Brand, brand_id)
+        if not brand:
+            raise RuntimeError("品牌不存在")
+        competitors = db.query(m.Competitor).filter(m.Competitor.brand_id == brand_id).all()
+        platform = db.get(m.Platform, code)
+        if not platform:
+            raise RuntimeError("平台不存在")
+
+        config = _config_for(db, brand_id, code)
+        ec = dict(config.execution_config or {}) if config else {}
+        server_profile, server_state = _server_browser_paths(code, ec)
+        collector._ensure_adapters()
+        adapter = collector.get_adapter("browser", db)
+        adapter.selector_counts_enabled = True
+        _test_log("正在启动浏览器并加载配置…")
+        # 服务器端试采运行在无显示服务的 Docker 容器中，必须使用无头 Chromium；
+        # Windows 桌面小助手仍由客户端自行选择有头浏览器。
+        adapter.prepare(
+            db, brand, code, profile_dir=server_profile or None,
+            storage_state=server_state, headless=True,
+        )
+        if not server_profile and not server_state:
+            _test_log("未找到服务器登录态，将按未登录页面试采")
+        _test_log(f"打开对话页：{adapter.cfg.get('chat_url') or ''}")
+        prompt = m.Prompt(
+            id=f"trial-{uuid.uuid4().hex[:12]}", brand_id=brand_id,
+            query_str=question, status=1, platforms=[code], language="zh-CN",
+        )
+        raw = adapter.fetch_answer(prompt, brand, competitors)
+        elapsed = round(time.time() - started, 2)
+
+        if config:
+            ec = dict(config.execution_config or {})
+            ec["verified_at"] = now_cn().isoformat()
+            config.execution_config = ec
+            db.commit()
+
+        result = {
+            "platform": code,
+            "platform_name": platform.name,
+            "question": question,
+            "status": "success",
+            "elapsed": elapsed,
+            "answer_length": len(raw.answer_text or ""),
+            "answer_preview": (raw.answer_text or "")[:600],
+            "citation_count": len(raw.citations or []),
+            "selector_counts": getattr(adapter, "_last_selector_counts", {}) or {},
+            "diagnostic_path": getattr(adapter, "_last_diagnostic", "") or "",
+            "screenshot_path": getattr(adapter, "_last_shot", "") or "",
+            "error": "",
+        }
+        job.update(status="done", finished_at=now_cn().isoformat(), result=result, error="")
+        _test_log(f"试采成功：回答 {result['answer_length']} 字，引用 {result['citation_count']} 条，耗时 {elapsed}s")
+        # 审计失败不能把已经成功的试采改判为失败
+        try:
+            _audit(db, "浏览器试采成功", "collector_platform", f"{brand_id}:{code}",
+                   {"question": question, "answer_length": result["answer_length"],
+                    "citations": result["citation_count"], "elapsed": elapsed},
+                   target_name=platform.name, user_name=actor)
+            db.commit()
+        except Exception as audit_exc:  # noqa: BLE001
+            db.rollback()
+            _test_log(f"审计日志写入失败（试采结果已保留）：{audit_exc}")
+    except Exception as exc:  # noqa: BLE001
+        elapsed = round(time.time() - started, 2)
+        result = {
+            "platform": code,
+            "question": question,
+            "status": "failed",
+            "elapsed": elapsed,
+            "answer_length": 0,
+            "answer_preview": "",
+            "citation_count": 0,
+            "selector_counts": getattr(adapter, "_last_selector_counts", {}) or {},
+            "diagnostic_path": getattr(adapter, "_last_diagnostic", "") or "",
+            "screenshot_path": getattr(adapter, "_last_shot", "") or "",
+            "error": f"{type(exc).__name__}: {exc}"[:1000],
+        }
+        job.update(status="failed", finished_at=now_cn().isoformat(), result=result, error=result["error"])
+        _test_log(f"试采失败：{result['error']}")
+        try:
+            _audit(db, "浏览器试采失败", "collector_platform", f"{brand_id}:{code}",
+                   {"question": question, "error": result["error"][:500],
+                    "diagnostic_path": result.get("diagnostic_path") or ""},
+                   user_name=actor)
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+    finally:
+        if adapter is not None:
+            try:
+                adapter.close()
+            except Exception:  # noqa: BLE001
+                pass
+        db.close()
 
 
 # ---------------- 试采（带滚动日志的后台任务） ----------------

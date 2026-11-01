@@ -174,9 +174,9 @@ class CollectShare(Base):
 
 class CollectShareBatch(Base):
     """分享链接的一次领取：指纹 → 3 条提问的采集批次。
-    status: assigned 已领取 / running 采集中 / incomplete 有未完成项 / done 全部成功。
-    prompt_results: query_id -> success|failed|skipped，重试时跳过已成功项，未完成项全部成功前
-    不释放批次、不领取下一批。"""
+    status: assigned 已领取 / running 采集中 / incomplete 中途停止 / failed 风控中止 /
+    released 正常执行完或管理员释放（成功项完成，失败项回池）/ done 全部成功。
+    prompt_results: query_id -> success|failed|skipped，成功项立即完成，不再占用分配名额。"""
     __tablename__ = "collect_share_batches"
 
     id = Column(String(32), primary_key=True)

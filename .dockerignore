@@ -1,0 +1,13 @@
+.git
+.keys
+mysql-data
+backend/.env
+backend/data/browser_profiles
+backend/*.log
+backend/uvicorn_*.log
+_shot
+_shots
+screenshots
+文档
+crawl
+tasks.md

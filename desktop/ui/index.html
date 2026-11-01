@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AnswerBit 采集小组件</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="head">
+    <div class="logo">AB</div>
+    <div class="titles">
+      <h1>采集小组件</h1>
+      <p>本机采集 · 登录态只存本机</p>
+    </div>
+    <span id="pill" class="pill idle">未连接</span>
+  </header>
+
+  <main>
+    <section class="card" id="cardConnect">
+      <h2><span class="step">1</span>连接任务</h2>
+      <input id="linkInput" type="text" placeholder="粘贴分配采集链接（含 token）" autocomplete="off" spellcheck="false">
+      <button class="btn primary block" id="connectBtn">连接任务</button>
+      <p class="hint" id="connectHint">在网页版工作台点「复制本页链接」，粘贴到这里。</p>
+      <div id="shareBox" class="note hidden"></div>
+      <div id="exhaustedBox" class="empty hidden">本分享的提问已全部分配完毕，没有更多任务。</div>
+    </section>
+
+    <section class="card hidden" id="cardLogin">
+      <h2><span class="step">2</span>登录各平台</h2>
+      <div id="platformList"></div>
+      <div id="loginBar" class="hidden">
+        <p class="hint warn" id="loginHint">浏览器窗口已打开，请用你自己的账号登录；完成后点下面按钮保存。</p>
+        <button class="btn primary block" id="saveLoginBtn">我已登录，保存</button>
+        <button class="btn danger block" id="cancelLoginBtn" style="margin-top:8px">取消登录</button>
+      </div>
+      <p class="hint error" id="loginError"></p>
+    </section>
+
+    <section class="card hidden" id="cardRun">
+      <h2><span class="step">3</span>开始采集</h2>
+      <div id="promptList" class="prompts"></div>
+      <div class="bar"><i id="bar" style="width:0%"></i></div>
+      <div class="row space">
+        <span class="hint" id="progressText">0/0</span>
+        <span class="hint" id="countdown"></span>
+      </div>
+      <div class="row">
+        <button class="btn primary" id="startBtn">开始采集</button>
+        <button class="btn danger hidden" id="stopBtn">停止</button>
+      </div>
+      <p class="hint" id="runHint">采集时浏览器窗口会自动打开；可随时停止。</p>
+      <p class="hint error hidden" id="diagnosticText"></p>
+      <div class="log" id="log">等待连接…</div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span id="deviceText" class="hint"></span>
+    <button class="linkbtn" id="quitBtn">退出小组件</button>
+  </footer>
+  <div class="toast" id="toast"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

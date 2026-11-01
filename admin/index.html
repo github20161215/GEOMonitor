@@ -225,7 +225,7 @@
     <div class="nav-item" data-view="aigen"><span>AI 生文</span></div>
     <div class="nav-item" data-view="collect"><span>AI 采集设置</span></div>
     <div class="nav-item" data-view="sentiment"><span>品牌评价设置</span></div>
-    <div class="nav-item" data-view="browser"><span>浏览器模拟</span><span class="nav-badge">BETA</span></div>
+    <div class="nav-item" data-view="browser"><span>分配采集设置</span><span class="nav-badge">BETA</span></div>
     <div class="nav-item" data-view="managers" style="display:none"><span>管理员管理</span></div>
   </aside>
 
@@ -242,7 +242,7 @@
         <span id="topUserName" style="font-size:12.5px;color:#475569"></span>
         <button class="btn" onclick="doLogout()" style="padding:5px 12px;font-size:12px">退出</button>
       </div>
-      <a class="btn-fe" href="/app/" target="_blank" rel="noopener">前端页面</a>
+      <a class="btn-fe" href="../app/" target="_blank" rel="noopener">前端页面</a>
     </header>
     <div class="content" id="app"></div>
   </main>
@@ -266,21 +266,29 @@ const NAV_PERMS = [
   ["overview", "概览"], ["brand", "品牌与竞品"], ["prompts", "用户提问"], ["records", "回答记录"],
   ["styleProfiles", "风格画像"], ["knowledge", "知识库"], ["articles", "内容管理"], ["products", "商品 GEO"],
   ["issues", "问题中心"], ["reports", "报告中心"], ["audit", "操作日志"],
-  ["aigen", "AI 生文"], ["collect", "AI 采集设置"], ["sentiment", "品牌评价设置"], ["browser", "浏览器模拟"],
+  ["aigen", "AI 生文"], ["collect", "AI 采集设置"], ["sentiment", "品牌评价设置"], ["browser", "分配采集设置"],
 ];
 const NAV_ORDER = NAV_PERMS.map(x => x[0]);
+const IS_WINDOWS_CLIENT = /Windows NT/i.test(navigator.userAgent || "");
 let TOKEN = localStorage.getItem("ab_admin_token") || "";
 let ME = null;
+const APP_ROOT_PATH = (() => {
+  const parts = location.pathname.split("/").filter(Boolean);
+  const adminIndex = parts.lastIndexOf("admin");
+  return adminIndex > 0 ? "/" + parts.slice(0, adminIndex).join("/") : "";
+})();
+const withAppRoot = path => path.startsWith("/") ? `${APP_ROOT_PATH}${path}` : path;
 
 /* 全局 fetch 拦截：给 /api/* 请求带上登录 token；401 时唤起登录层 */
 const _origFetch = window.fetch.bind(window);
 window.fetch = (url, opts = {}) => {
-  const u = String(url);
-  if (u.startsWith("/api/") && TOKEN) {
+  const raw = String(url);
+  const u = withAppRoot(raw);
+  if (raw.startsWith("/api/") && TOKEN) {
     opts.headers = Object.assign({}, opts.headers, { Authorization: "Bearer " + TOKEN });
   }
-  return _origFetch(url, opts).then(res => {
-    if (res.status === 401 && !u.startsWith("/api/admin/auth/")) showLogin("登录已过期，请重新登录");
+  return _origFetch(u, opts).then(res => {
+    if (res.status === 401 && !raw.startsWith("/api/admin/auth/")) showLogin("登录已过期，请重新登录");
     return res;
   });
 };
@@ -302,7 +310,7 @@ async function doLogin() {
   const btn = document.getElementById("lgBtn");
   btn.disabled = true; btn.textContent = "登录中…"; setLgErr("");
   try {
-    const r = await _origFetch("/api/admin/auth/login", {
+    const r = await _origFetch(withAppRoot("/api/admin/auth/login"), {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username: u, password: p }),
     });
@@ -331,6 +339,7 @@ async function doLogout() {
 function canView(v) {
   if (!ME) return false;
   if (v === "managers") return !!ME.is_super;
+  if (v === "browser" && !IS_WINDOWS_CLIENT) return false;
   if (ME.is_super) return true;
   return (ME.perms || []).includes(v);
 }
@@ -781,7 +790,7 @@ async function renderAssignShare(body, ids) {
         method: "POST",
         body: JSON.stringify({ prompt_ids: ids, note: body.querySelector("#asNote").value.trim() }),
       });
-      const url = `${location.origin}/app/collect.html?token=${encodeURIComponent(r.token)}`;
+      const url = `${location.origin}${withAppRoot("/app/collect.html")}?token=${encodeURIComponent(r.token)}`;
       body.querySelector("#asShareOut").innerHTML = `
         <div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px">
           <div style="font-size:12px;color:#94a3b8;margin-bottom:6px">分享链接（点击复制后发给协作者）</div>
@@ -813,7 +822,21 @@ async function renderAssignStats(body) {
   let d;
   try { d = await adminApi("/collect-assign"); }
   catch (e) { body.innerHTML = `<div style="padding:20px;color:#dc2626;font-size:13px">加载失败：${esc(e.message)}</div>`; return; }
-  const rows = (d.list || []).map(s => `
+  const batchStatusText = { assigned: "已领取", running: "采集中", incomplete: "已停止", failed: "风控中止", released: "已释放", done: "已完成" };
+  const rows = (d.list || []).map(s => {
+    const activeBatches = (s.batches_detail || []).filter(b => ["assigned", "running", "incomplete", "failed"].includes(b.status));
+    const batchRows = activeBatches.map(b => {
+      const pending = Math.max(0, (b.prompt_ids || []).length - Number(b.success || 0));
+      const fp = (b.fingerprint || "").slice(0, 12);
+      return `<div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px dashed #e2e8f0;font-size:12px">
+        <span class="code" title="${esc(b.fingerprint || "")}">指纹 ${esc(fp)}…</span>
+        <span class="tag">${esc(batchStatusText[b.status] || b.status)}</span>
+        <span>成功 ${Number(b.success || 0)} / 待处理 ${pending}</span>
+        <button class="btn" style="margin-left:auto;padding:3px 10px;font-size:11.5px" ${b.status === "running" ? "disabled" : ""}
+          onclick="releaseAssignBatch('${esc(b.id)}','${esc(s.id)}',this)">释放指纹锁</button>
+      </div>`;
+    }).join("");
+    return `
     <div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:10px">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
         <b style="flex:1;font-size:13.5px">${esc(s.note || "（无说明）")}</b>
@@ -830,14 +853,33 @@ async function renderAssignStats(body) {
         <button class="btn" style="padding:4px 12px;font-size:12px" onclick="copyAssignUrl('${esc(s.token)}')">复制链接</button>
         <button class="btn" style="padding:4px 12px;font-size:12px" onclick="delAssignShare('${s.id}')">删除</button>
       </div>
-    </div>`).join("");
+      ${batchRows ? `<div style="margin-top:6px">${batchRows}</div>` : ""}
+    </div>`;
+  }).join("");
   body.innerHTML = (d.list || []).length ? rows
     : '<div style="padding:30px;text-align:center;color:#94a3b8;font-size:13px">还没有分享记录 —— 在「分享」Tab 生成第一个链接。</div>';
 }
 
 function copyAssignUrl(token) {
-  const url = `${location.origin}/app/collect.html?token=${encodeURIComponent(token)}`;
+  const url = `${location.origin}${withAppRoot("/app/collect.html")}?token=${encodeURIComponent(token)}`;
   navigator.clipboard.writeText(url).then(() => toast("链接已复制")).catch(() => toast("复制失败，请手动复制：" + url, false));
+}
+
+async function releaseAssignBatch(batchId, shareId, btn) {
+  const ok = await uiConfirm("确认释放该指纹锁？成功项保持完成，未成功项会重新进入待分配池，其他成员可以再次领取。", {
+    title: "释放指纹锁", okText: "释放",
+  });
+  if (!ok) return;
+  if (btn) { btn.disabled = true; btn.textContent = "释放中…"; }
+  try {
+    const r = await adminApi(`/collect-assign/batches/${batchId}/release`, { method: "POST" });
+    toast(`指纹锁已释放，${r.released || 0} 条未成功项回到待分配池`);
+    const mask = document.getElementById("assignMask");
+    if (mask) await renderAssignStats(mask.querySelector("#asBody"));
+  } catch (e) {
+    toast("释放失败：" + e.message, false);
+    if (btn) { btn.disabled = false; btn.textContent = "释放指纹锁"; }
+  }
 }
 
 function delAssignShare(id) {
@@ -1425,7 +1467,13 @@ function viewHead(title, sub, action = "") {
 }
 
 async function loadMeta() {
-  state.meta = await api("/api/meta");
+  // 角标和品牌数据没有前后依赖，和 meta 一起并行加载。
+  const [meta, teamOverview] = await Promise.all([
+    api("/api/meta"),
+    api("/api/team/overview").catch(() => null),
+  ]);
+  state.meta = meta;
+  state.teamOverview = teamOverview;
   const brands = state.meta.brands || (state.meta.brand ? [state.meta.brand] : []);
   if (brands.length && !brands.some((b) => b.id === BRAND_ID)) {
     BRAND_ID = brands[0].id;
@@ -1441,6 +1489,7 @@ async function loadMeta() {
   if (team) {
     document.getElementById("brandMeta").textContent = `${team.name} · 入门版`;
   }
+  if (teamOverview) await refreshNavBadges(teamOverview);
 }
 
 async function renderOverview() {
@@ -1619,11 +1668,10 @@ async function renderPrompts() {
     adminApi(`/collector/prompt/run/status?brand_id=${encodeURIComponent(BRAND_ID)}`)
       .catch(() => ({ status: "idle", pending_prompt_ids: [] })),
   ]);
-  const pendingAssign = new Set();
+  const lockedAssign = new Set();
   (assign.list || []).forEach(s => {
     if (s.brand_id !== BRAND_ID || Number(s.done || 0) >= Number(s.total || 0)) return;
-    const doneSet = new Set(s.done_pids || []);
-    (s.prompt_ids || []).forEach(pid => { if (!doneSet.has(pid)) pendingAssign.add(pid); });
+    (s.locked_pids || []).forEach(pid => lockedAssign.add(pid));
   });
   const aiPending = new Set(
     ["running", "incomplete"].includes(runState.status) && runState.brand_id === BRAND_ID
@@ -1638,19 +1686,19 @@ async function renderPrompts() {
   ]);
   const platName = Object.fromEntries((state.meta?.platforms || []).map(pl => [pl.code, pl.name || pl.code]));
   const promptRows = prompts.prompts.map(p => {
-    const inPending = pendingAssign.has(p.id);
+    const inPending = lockedAssign.has(p.id);
     const inAiPending = aiPending.has(p.id);
     const neverDone = !p.real_sample_count;
     const lastFail = !!p.last_failed;
-    // 勾选口径：有进行中的分配批次 → 批次名单固定勾选（AI 采集成功也不解锁，整批完成才清零）；
-    // 没有进行中批次 → 给下一批建议：从未真实采集 ∨ 最近一次未成功。
-    const hasActive = pendingAssign.size > 0;
-    const locked = inPending || inAiPending;
-    const needAssign = locked || (!hasActive && (neverDone || lastFail));
+    // 分配批次未完成只限制新分享链接，不阻止用 AI 兜底当前已领提问。
+    // AI 自己的未完成批次必须原样重试，完成前不能选择下一批。
+    const hasActive = lockedAssign.size > 0;
+    const locked = inAiPending;
+    const needAssign = inPending || locked || (!hasActive && (neverDone || lastFail));
     const tip = inAiPending
       ? (runState.status === "running" ? "AI 采集进行中——完成前不能进入下一批" : "上一批 AI 采集还有此项未完成——固定勾选，全部成功前不能进入下一批")
       : inPending
-      ? "进行中批次的固定名单——整批采集完成后自动清零，才能选下一批"
+      ? "该提问在未完成的分配批次中——可用 AI 采集兜底；分配批次未完成时不能生成新分享链接"
       : needAssign
         ? (neverDone && lastFail ? "尚未真实采集过，且最近一次尝试未成功——建议勾选"
           : lastFail ? "最近一次采集未成功（失败/跳过）——建议勾选"
@@ -1660,11 +1708,24 @@ async function renderPrompts() {
     `<input type="checkbox" class="pSel" value="${esc(p.id)}" ${needAssign ? "checked" : ""} ${locked ? "disabled" : ""} title="${tip}" style="cursor:${locked ? "not-allowed" : "pointer"};accent-color:#2f6df6">`,
     `<b>${esc(p.query_str)}</b>`,
     esc(p.group_name || "-"),
-    (p.platforms || []).length
-      ? (p.platforms || []).map(c => `<span class="tag blue">${esc(platName[c] || c)}</span>`).join("")
-      : (colPlat.platforms || []).length
-        ? colPlat.platforms.map(c => `<span class="tag" style="cursor:default;background:#eef4ff;color:#2f6df6;border:1px solid #c7dbff" title="跟随「采集平台」保存的品牌默认渠道">${esc(platName[c] || c)}</span>`).join("")
-        : '<span class="tag">全部平台</span>',
+    (() => {
+      const codes = (p.platform_codes && p.platform_codes.length)
+        ? p.platform_codes
+        : ((p.platforms || []).length ? p.platforms : (colPlat.platforms || []));
+      if (!codes.length) return '<span class="tag">全部平台</span>';
+      const st = p.platform_collect_status || {};
+      const followBrand = !(p.platforms || []).length;
+      return codes.map(c => {
+        const ok = st[c] === "success";
+        const name = esc(platName[c] || c);
+        if (ok) {
+          return followBrand
+            ? `<span class="tag" style="cursor:default;background:#eef4ff;color:#2f6df6;border:1px solid #c7dbff" title="已成功采集（跟随品牌默认渠道）">${name}</span>`
+            : `<span class="tag blue" title="已成功采集">${name}</span>`;
+        }
+        return `<span class="tag red" style="cursor:default" title="尚未成功采集，补采将重试此平台">${name}</span>`;
+      }).join("");
+    })(),
     fmtPct(p.exposure),
     fmtNum(p.avg_rank),
     p.status === 1 ? '<span class="tag green">启用</span>' : '<span class="tag">停用</span>',
@@ -1672,7 +1733,7 @@ async function renderPrompts() {
       rowBtn(p.status === 1 ? "停用" : "启用", `togglePrompt('${p.id}',${p.status})`) +
       rowBtn("删除", `delPrompt('${p.id}','${esc(p.query_str).replace(/'/g, "&#39;")}')`) +
       rowBtn("AI抓取", `runPromptOnce('${p.id}','http')`) +
-      rowBtn("浏览器抓取", `runPromptOnce('${p.id}','browser')`),
+      (IS_WINDOWS_CLIENT ? rowBtn("浏览器抓取", `runPromptOnce('${p.id}','browser')`) : ""),
   ];
   });
   document.getElementById("navPrompt").textContent = prompts.total;
@@ -3833,7 +3894,7 @@ async function saveCollect(code) {
   }
 }
 
-/* ---------------- 浏览器模拟采集 ---------------- */
+/* ---------------- 旧「浏览器模拟」页（已由 renderCollectorSettings 取代，保留备查） ---------------- */
 const DEFAULT_SELECTORS = {
   new_chat: "", input: "textarea", send: "button[type=submit]",
   answer: "main", cite: "a[href]", stop: "",
@@ -3841,7 +3902,7 @@ const DEFAULT_SELECTORS = {
 
 /* 各平台对话页默认地址：保存时留空自动落默认值 */
 const DEFAULT_CHAT_URLS = {
-  qwen: "https://www.tongyi.com/qianwen/",
+  qwen: "https://www.qianwen.com/",
   deepseek: "https://chat.deepseek.com",
   doubao: "https://www.doubao.com/chat/",
   yuanbao: "https://yuanbao.tencent.com/chat/",
@@ -4177,11 +4238,610 @@ function pollTryCollect(rendered = 0) {
   }, 1000);
 }
 
+/* ---------------- 分配采集设置（Windows 客户端） ---------------- */
+const COLLECTOR_PLATFORM_DEFAULTS = {
+  new_chat: "", input: "[contenteditable=true]", send: "button[type=submit]",
+  answer: "", cite: "a[href]", stop: "", login_indicator: "", cite_expand: false,
+};
+const COLLECTOR_STATUS_META = {
+  missing: ["缺少配置", "red"],
+  unverified: ["未验证", "amber"],
+  verified: ["完整", "green"],
+};
+
+function fmtCollectorBytes(n) {
+  if (!n) return "-";
+  return (Number(n) / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function collectorStatusTag(status, missing) {
+  const [text, cls] = COLLECTOR_STATUS_META[status] || ["未知", ""];
+  const title = (missing || []).length ? `缺少 ${missing.join("、")}` : "";
+  return `<span class="tag ${cls}" title="${esc(title)}">${text}</span>`;
+}
+
+function collectorDownloadCard(dl, caps) {
+  const available = !!dl.available;
+  const server = (caps && caps.server_browser) || {};
+  const downloadUrl = withAppRoot("/api/collect-share/download/collector");
+  const sha = dl.sha256 || "";
+  return `<div class="card" style="margin-bottom:16px">
+    <div class="card-title"><h3>采集方式</h3><span>桌面采集小助手 · Windows 本机采集</span></div>
+    <div class="notice" style="margin-bottom:14px">访客领取任务后，用本机 Chrome/Edge 和自己的账号采集。本页不展示访客分享链接；分享链接请到「用户提问 → 分配采集」生成。</div>
+    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px">
+      <div><div class="hint">版本号</div><b>${esc(dl.version || "-")}</b></div>
+      <div><div class="hint">安装包大小</div><b>${fmtCollectorBytes(dl.size)}</b></div>
+      <div><div class="hint">最近构建时间</div><b>${esc(dl.built_at || "-")}</b></div>
+      <div style="grid-column:span 2"><div class="hint">SHA-256</div>
+        <span class="code" style="word-break:break-all">${esc(sha || "-")}</span>
+        ${sha ? `<button class="btn" style="padding:3px 8px;font-size:11px;margin-left:6px" onclick="copyCollectorSha()">复制</button>` : ""}
+      </div>
+      <div><div class="hint">下载状态</div>${available ? '<span class="tag green">可用</span>' : '<span class="tag red">不可用</span>'}</div>
+    </div>
+    <div class="row" style="margin-top:14px;align-items:center">
+      ${available
+        ? `<a class="btn primary" style="text-decoration:none" href="${downloadUrl}" download>下载桌面组件</a>`
+        : `<button class="btn" disabled>安装包未发布</button>`}
+      <span class="hint">下载地址：<span class="code" style="cursor:pointer;text-decoration:underline dotted" title="点击复制完整下载地址" onclick="copyCollectorDownloadUrl()">${esc(downloadUrl)}</span><button class="btn" style="padding:3px 8px;font-size:11px;margin-left:6px" onclick="copyCollectorDownloadUrl()">复制</button></span>
+    </div>
+    <div class="hint" style="margin-top:10px">
+      服务器浏览器运行时：
+      ${server.available
+        ? '<span class="tag green">可用</span>'
+        : `<span class="tag red">不可用</span> ${esc(server.reason || "未安装 Playwright/Patchright")}
+           <button class="btn" style="padding:3px 9px;font-size:11px;margin-left:8px" onclick="setupCollectorRuntime()">安装/修复运行时</button>`}
+      ${server.available ? "" : "（试采需要服务器浏览器运行时；Docker 默认镜像不含，安装可能不持久）"}
+    </div>
+  </div>`;
+}
+
+function collectorPlatformTable(rows, job) {
+  const busy = job && job.status === "running";
+  const trs = (rows || []).map(p => {
+    const enabledTag = p.enabled ? '<span class="tag green">启用</span>' : '<span class="tag gray">停用</span>';
+    const sourceTag = p.source === "builtin" ? '<span class="tag">内置</span>' : '<span class="tag blue">自定义</span>';
+    const loginTag = p.login_ready
+      ? '<span class="tag green" title="采集服务器上已有登录态">已登录</span>'
+      : '<span class="tag amber" title="采集服务器上还没有登录态">未登录</span>';
+    const testBtn = busy
+      ? '<button class="btn" disabled style="padding:4px 9px;font-size:12px">试采中…</button>'
+      : rowBtn("试采", `openCollectorTrial('${esc(p.code)}')`);
+    const toggle = p.has_config
+      ? rowBtn(p.enabled ? "停用" : "启用",
+          `toggleCollectorPlatform('${esc(p.code)}', ${p.enabled ? "false" : "true"})`,
+          p.enabled ? "" : "primary")
+      : "";
+    const loginBtn = p.enabled && p.chat_url
+      ? rowBtn("登录", `collectorPlatformLogin('${esc(p.code)}')`)
+      : "";
+    return [
+      `<b>${esc(p.name)}</b><div class="hint">${esc(p.market_group || "")}${p.in_collect_platforms ? " · 已加入默认采集" : ""}</div>`,
+      `<span class="code">${esc(p.code)}</span>`,
+      sourceTag,
+      `${enabledTag}<div style="margin-top:3px">${loginTag}</div>`,
+      `<span class="code" style="word-break:break-all">${esc(p.chat_url || "-")}</span>`,
+      collectorStatusTag(p.config_status, p.missing_fields),
+      esc(p.verified_at ? String(p.verified_at).replace("T", " ").slice(0, 19) : "-"),
+      `<div style="display:flex;gap:6px;flex-wrap:wrap">${rowBtn("编辑", `openCollectorPlatformForm('${esc(p.code)}')`)}${testBtn}${toggle}${loginBtn}</div>`,
+    ];
+  });
+  return `<div id="collectorPlatformTableBox">${table(
+    ["平台名称", "平台代码", "来源", "浏览器采集", "chat_url", "配置状态", "最近验证时间", "操作"],
+    trs, "还没有平台，点右上角「新增 AI 平台」"
+  )}</div>`;
+}
+
+async function renderCollectorSettings() {
+  const [list, dl, caps, lastTrial] = await Promise.all([
+    adminApi(`/collector/platforms?brand_id=${encodeURIComponent(BRAND_ID)}`),
+    api("/api/collect-share/download/collector/info").catch(() => ({ available: false })),
+    api("/api/collect-share/capabilities").catch(() => ({ server_browser: { available: false, reason: "无法读取服务端能力" } })),
+    adminApi("/collector/platforms/trial-status").catch(() => ({ job: null })),
+  ]);
+  state.collectorPlatforms = list.platforms || [];
+  state.collectorCollectPlatforms = list.collect_platforms || [];
+  state.collectorDownload = dl;
+  state.collectorCaps = caps;
+  if ((!state.collectorTrial || !state.collectorTrial.job) && lastTrial?.job && lastTrial.job.status !== "idle") {
+    state.collectorTrial = { code: lastTrial.job.platform || "", job: lastTrial.job, timer: null };
+  }
+  const canCreate = !!(ME && ME.is_super);
+  document.getElementById("app").innerHTML = `
+    ${viewHead(
+      "分配采集设置",
+      "配置采集小助手可用的 AI 平台、DOM 选择器，并用 Windows 本机进行一键试采",
+      canCreate ? `<button class="btn primary" onclick="openCollectorPlatformForm()">+ 新增 AI 平台</button>` : ""
+    )}
+    ${collectorDownloadCard(dl, caps)}
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title"><h3>平台列表</h3><span>共 ${state.collectorPlatforms.length} 个平台</span></div>
+      ${collectorPlatformTable(state.collectorPlatforms, state.collectorTrial?.job)}
+    </div>
+    <div id="collectorTrialCard"></div>
+    <div class="notice" style="margin-top:16px">合规提示：自动化访问需遵守各平台用户协议，仅建议用于内部评估与授权范围内的监测；生产采集优先使用官方 API，浏览器模拟作为补充口径。</div>
+  `;
+  renderCollectorTrialCard();
+  const job = state.collectorTrial?.job;
+  if (job && job.status === "running") {
+    startCollectorTrialPoll(job.platform || state.collectorTrial.code, true);
+  }
+}
+
+async function setupCollectorRuntime() {
+  try {
+    await adminApi("/collector/browser/setup", { method: "POST", body: "{}" });
+    toast("开始检测/安装服务器浏览器运行时…");
+    if (state.collectorSetupTimer) clearInterval(state.collectorSetupTimer);
+    state.collectorSetupTimer = setInterval(async () => {
+      try {
+        const d = await adminApi("/collector/browser/doctor");
+        if ((d.job || {}).status !== "running") {
+          clearInterval(state.collectorSetupTimer);
+          state.collectorSetupTimer = null;
+          const ok = (d.job || {}).status === "done";
+          toast(ok ? "服务器浏览器运行时已就绪" : `安装失败：${(d.job || {}).error || ""}`, ok);
+          await renderCollectorSettings();
+        }
+      } catch (_) {
+        clearInterval(state.collectorSetupTimer);
+        state.collectorSetupTimer = null;
+      }
+    }, 2500);
+  } catch (e) {
+    toast(`启动安装失败：${e.message}`, false);
+  }
+}
+
+function copyCollectorDownloadUrl() {
+  const path = withAppRoot("/api/collect-share/download/collector");
+  const url = new URL(path, location.origin).href;
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(url).then(
+      () => toast("下载地址已复制"),
+      () => prompt("下载地址", url),
+    );
+  } else {
+    prompt("下载地址", url);
+  }
+}
+
+function copyCollectorSha() {
+  const sha = state.collectorDownload?.sha256 || "";
+  if (!sha) return;
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(sha).then(() => toast("SHA-256 已复制"), () => prompt("SHA-256", sha));
+  } else {
+    prompt("SHA-256", sha);
+  }
+}
+
+function closeCollectorPlatformForm() {
+  document.querySelectorAll("#collectorPlatformModal").forEach(el => el.remove());
+}
+
+function openCollectorPlatformForm(code) {
+  closeCollectorPlatformForm();
+  const edit = code ? (state.collectorPlatforms || []).find(p => p.code === code) : null;
+  const p = edit || {
+    code: "", name: "", market_group: "domestic", enabled: true, chat_url: "",
+    selectors: { ...COLLECTOR_PLATFORM_DEFAULTS }, timeout: 120,
+    desktop_interval: [45, 120], in_collect_platforms: false, source: "custom",
+  };
+  const sel = { ...COLLECTOR_PLATFORM_DEFAULTS, ...(p.selectors || {}) };
+  const [lo, hi] = (p.desktop_interval || [45, 120]);
+  const isBuiltin = p.source === "builtin";
+  const enabledDefault = p.has_config === false ? true : !!p.enabled;
+  const canEditGlobal = !!(ME && ME.is_super);
+  const inputStyle = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none";
+  const labelStyle = "display:block;font-size:12px;color:#64748b;margin-bottom:4px";
+  const fld = (label, inner, hint = "") => `<div><label style="${labelStyle}">${label}</label>${inner}${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
+  const inp = (id, value, placeholder = "", type = "text", extra = "") =>
+    `<input class="cs-in" id="${id}" type="${type}" style="${inputStyle}" value="${esc(value ?? "")}" placeholder="${esc(placeholder)}" ${extra}>`;
+  const selInput = (id, value, placeholder = "") => inp(id, value, placeholder);
+  const mask = document.createElement("div");
+  mask.id = "collectorPlatformModal";
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center", padding: "18px", overflow: "auto",
+  });
+  mask.onclick = e => { if (e.target === mask) closeCollectorPlatformForm(); };
+  mask.innerHTML = `
+    <div style="width:860px;max-width:96vw;max-height:92vh;overflow:auto;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
+        <div><h3 style="margin:0;font-size:16px">${edit ? "编辑平台" : "新增 AI 平台"}</h3>
+          <div class="hint" style="margin-top:4px">${isBuiltin ? "内置平台：平台代码不可修改，可编辑品牌配置" : "自定义平台：保存后可在小助手重新连接时下发"}${edit && !canEditGlobal ? "；名称/分类仅超级管理员可改" : ""}</div>
+        </div>
+        <button class="btn" onclick="closeCollectorPlatformForm()">关闭</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        ${fld("平台代码 code", inp("cpCode", p.code, "new-ai", "text", edit ? "disabled" : ""), "2-32 位小写字母/数字/下划线/短横线；创建后不可修改")}
+        ${fld("平台名称 name", inp("cpName", p.name, "New AI", "text", (edit && !canEditGlobal) ? "disabled" : ""))}
+        ${fld("平台分类 market_group", `<select class="cs-in" id="cpGroup" style="${inputStyle}" ${(edit && !canEditGlobal) ? "disabled" : ""}>
+          <option value="domestic" ${p.market_group !== "overseas" ? "selected" : ""}>domestic（国内）</option>
+          <option value="overseas" ${p.market_group === "overseas" ? "selected" : ""}>overseas（海外）</option>
+          ${p.market_group && !["domestic", "overseas"].includes(p.market_group)
+            ? `<option value="${esc(p.market_group)}" selected>${esc(p.market_group)}</option>` : ""}
+        </select>`)}
+        ${fld("对话页地址 chat_url", inp("cpUrl", p.chat_url || (edit ? defaultChatUrl(edit.code) : ""), "https://example.com/chat"))}
+      </div>
+      <div style="margin-top:16px;border-top:1px solid #eef1f6;padding-top:14px">
+        <div style="font-size:13px;font-weight:600;margin-bottom:10px">DOM 选择器 <span class="hint" style="font-weight:400">（input / send / answer 为试采必填；内置平台可用 Enter 发送和兜底回答区）</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          ${fld("输入框 input *", selInput("cpInput", sel.input, "[contenteditable=true]"))}
+          ${fld("发送按钮 send *", selInput("cpSend", sel.send, "button[type=submit]"))}
+          ${fld("新对话 new_chat", selInput("cpNewChat", sel.new_chat, "button:has-text(\"新建对话\")"))}
+          ${fld("回答区 answer *", selInput("cpAnswer", sel.answer, ".markdown"))}
+          ${fld("引用链接 cite", selInput("cpCite", sel.cite, "a[href]"))}
+          ${fld("停止生成 stop", selInput("cpStop", sel.stop, "button:has-text(\"停止\")"))}
+          ${fld("未登录标记 login_indicator", selInput("cpLoginIndicator", sel.login_indicator, "button:has-text(\"登录\")"))}
+          <div style="display:flex;align-items:flex-end">
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;padding-bottom:8px">
+              <input type="checkbox" id="cpCiteExpand" ${sel.cite_expand ? "checked" : ""}> 引用面板需要展开（cite_expand）
+            </label>
+          </div>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:16px">
+        ${fld("回答超时（秒）", inp("cpTimeout", p.timeout || 120, "120", "number"))}
+        ${fld("采集间隔最小值（秒）", inp("cpIntervalMin", lo, "45", "number"))}
+        ${fld("采集间隔最大值（秒）", inp("cpIntervalMax", hi, "120", "number"))}
+      </div>
+      <div style="display:flex;gap:20px;align-items:center;margin-top:16px;flex-wrap:wrap">
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px">
+          <input type="checkbox" id="cpEnabled" ${enabledDefault ? "checked" : ""}> 启用浏览器采集
+        </label>
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px">
+          <input type="checkbox" id="cpAddCollect" ${p.in_collect_platforms ? "checked" : ""}> 加入当前品牌默认采集平台
+        </label>
+        <span class="hint">勾选后更新品牌 collect_platforms；不勾选则只在后续手动选择时生效。</span>
+      </div>
+      <div class="hint" style="margin-top:10px">采集小助手始终使用有头模式；保存后会清除旧的 verified_at，重新试采成功才标记为完整。</div>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">
+        <button class="btn" onclick="closeCollectorPlatformForm()">取消</button>
+        <button class="btn primary" onclick="saveCollectorPlatform('${edit ? esc(edit.code) : ""}')">保存</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+}
+
+async function saveCollectorPlatform(editCode) {
+  const g = id => document.getElementById(id);
+  const code = (editCode || g("cpCode")?.value || "").trim();
+  const name = (g("cpName")?.value || "").trim();
+  const chatUrl = (g("cpUrl")?.value || "").trim();
+  const timeout = Number(g("cpTimeout")?.value);
+  const lo = Number(g("cpIntervalMin")?.value);
+  const hi = Number(g("cpIntervalMax")?.value);
+  if (!editCode && !/^[a-z0-9][a-z0-9_-]{1,31}$/.test(code)) {
+    toast("平台代码需为 2-32 位小写字母/数字/下划线/短横线", false); return;
+  }
+  if (!name) { toast("请填写平台名称", false); return; }
+  if (!(timeout >= 30 && timeout <= 300)) { toast("回答超时需为 30-300 秒", false); return; }
+  if (!(lo >= 30 && hi >= lo && hi <= 900)) { toast("采集间隔需满足 30 ≤ 最小 ≤ 最大 ≤ 900", false); return; }
+  if (chatUrl && !/^https?:\/\//i.test(chatUrl)) { toast("chat_url 必须是 http(s) 地址", false); return; }
+  if (chatUrl && location.protocol === "https:" && /^http:\/\//i.test(chatUrl)) {
+    toast("生产环境 chat_url 只允许 HTTPS", false); return;
+  }
+  const body = {
+    brand_id: BRAND_ID,
+    code,
+    name,
+    market_group: g("cpGroup")?.value || "domestic",
+    enabled: !!g("cpEnabled")?.checked,
+    chat_url: chatUrl,
+    selectors: {
+      new_chat: g("cpNewChat")?.value || "",
+      input: g("cpInput")?.value || "",
+      send: g("cpSend")?.value || "",
+      answer: g("cpAnswer")?.value || "",
+      cite: g("cpCite")?.value || "a[href]",
+      stop: g("cpStop")?.value || "",
+      login_indicator: g("cpLoginIndicator")?.value || "",
+    },
+    timeout,
+    desktop_interval: [lo, hi],
+    cite_expand: !!g("cpCiteExpand")?.checked,
+    add_to_collect_platforms: !!g("cpAddCollect")?.checked,
+    headless: false,
+  };
+  try {
+    if (editCode) {
+      await adminApi(`/collector/platforms/${encodeURIComponent(editCode)}?brand_id=${encodeURIComponent(BRAND_ID)}`,
+        { method: "PUT", body: JSON.stringify(body) });
+    } else {
+      await adminApi("/collector/platforms", { method: "POST", body: JSON.stringify(body) });
+    }
+    closeCollectorPlatformForm();
+    toast(editCode ? "平台配置已保存" : "平台已创建");
+    await renderCollectorSettings();
+  } catch (e) {
+    toast(`保存失败：${e.message}`, false);
+  }
+}
+
+async function toggleCollectorPlatform(code, enable) {
+  const p = (state.collectorPlatforms || []).find(x => x.code === code);
+  const action = enable ? "启用" : "停用";
+  const ok = await uiConfirm(
+    `确定${action}「${p ? p.name : code}」的浏览器采集？${enable ? "" : "停用后新小助手不再收到该平台，历史回答记录仍保留。"}`,
+    { title: `${action}平台`, okText: action, danger: !enable }
+  );
+  if (!ok) return;
+  try {
+    await adminApi(`/collector/platforms/${encodeURIComponent(code)}/${enable ? "enable" : "disable"}?brand_id=${encodeURIComponent(BRAND_ID)}`,
+      { method: "POST", body: "{}" });
+    toast(`已${action}`);
+    await renderCollectorSettings();
+  } catch (e) {
+    toast(`${action}失败：${e.message}`, false);
+  }
+}
+
+function closeCollectorTrialModal() {
+  document.querySelectorAll("#collectorTrialModal").forEach(el => el.remove());
+}
+
+function openCollectorTrial(code) {
+  closeCollectorTrialModal();
+  const p = (state.collectorPlatforms || []).find(x => x.code === code);
+  const mask = document.createElement("div");
+  mask.id = "collectorTrialModal";
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center", padding: "18px",
+  });
+  mask.onclick = e => { if (e.target === mask) closeCollectorTrialModal(); };
+  mask.innerHTML = `
+    <div style="width:520px;max-width:94vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px">
+      <h3 style="margin:0 0 8px;font-size:16px">试采 · ${esc(p ? p.name : code)}</h3>
+      <p class="hint" style="margin-bottom:12px">会真实打开浏览器并发送一条提问；试采结果不写入回答记录，仅用于验证配置与登录态。</p>
+      <label style="display:block;font-size:12px;color:#64748b;margin-bottom:4px">试采提问</label>
+      <textarea id="ctQuestion" class="cs-in" rows="3" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px">请简单介绍一下你自己</textarea>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
+        <button class="btn" onclick="closeCollectorTrialModal()">取消</button>
+        <button class="btn primary" onclick="startCollectorTrial('${esc(code)}')">开始试采</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  setTimeout(() => document.getElementById("ctQuestion")?.focus(), 30);
+}
+
+async function startCollectorTrial(code) {
+  const question = (document.getElementById("ctQuestion")?.value || "").trim();
+  if (!question) { toast("请填写试采提问", false); return; }
+  closeCollectorTrialModal();
+  if (state.collectorTrial?.timer) { clearInterval(state.collectorTrial.timer); }
+  state.collectorTrial = {
+    code, timer: null,
+    job: { status: "running", platform: code, question, log: ["正在启动试采…"] },
+  };
+  renderCollectorTrialCard();
+  renderCollectorTableOnly();
+  try {
+    await adminApi(`/collector/platforms/${encodeURIComponent(code)}/test`, {
+      method: "POST",
+      body: JSON.stringify({ brand_id: BRAND_ID, question }),
+    });
+    startCollectorTrialPoll(code);
+  } catch (e) {
+    state.collectorTrial.job = {
+      status: "failed", platform: code, question, error: e.message,
+      log: [`启动失败：${e.message}`], result: { status: "failed", platform: code, question, error: e.message },
+    };
+    renderCollectorTrialCard();
+    renderCollectorTableOnly();
+    toast(`试采启动失败：${e.message}`, false);
+  }
+}
+
+function renderCollectorTableOnly() {
+  const box = document.getElementById("collectorPlatformTableBox");
+  if (box) box.innerHTML = collectorPlatformTable(state.collectorPlatforms || [], state.collectorTrial?.job);
+}
+
+function startCollectorTrialPoll(code, resume = false) {
+  if (state.collectorTrial?.timer) clearInterval(state.collectorTrial.timer);
+  if (!state.collectorTrial) state.collectorTrial = { code, timer: null, job: null };
+  state.collectorTrial.code = code;
+  const tick = async () => {
+    try {
+      const d = await adminApi(`/collector/platforms/${encodeURIComponent(code)}/status?brand_id=${encodeURIComponent(BRAND_ID)}`);
+      state.collectorTrial.job = d.job;
+      renderCollectorTrialCard();
+      if (!d.job || d.job.status !== "running") {
+        clearInterval(state.collectorTrial.timer);
+        state.collectorTrial.timer = null;
+        if (d.job && d.job.status === "done") toast("试采成功，已记录验证时间");
+        else if (d.job) toast(`试采失败：${d.job.error || "请查看诊断包"}`, false);
+        await refreshCollectorPlatformList();
+      }
+    } catch (e) {
+      clearInterval(state.collectorTrial.timer);
+      state.collectorTrial.timer = null;
+      toast(`试采状态查询失败：${e.message}`, false);
+    }
+  };
+  state.collectorTrial.timer = setInterval(tick, 1500);
+  tick();
+}
+
+async function refreshCollectorPlatformList() {
+  try {
+    const list = await adminApi(`/collector/platforms?brand_id=${encodeURIComponent(BRAND_ID)}`);
+    state.collectorPlatforms = list.platforms || [];
+    state.collectorCollectPlatforms = list.collect_platforms || [];
+    const box = document.getElementById("collectorPlatformTableBox");
+    if (box) box.innerHTML = collectorPlatformTable(state.collectorPlatforms, state.collectorTrial?.job);
+  } catch (e) { /* 列表刷新失败不覆盖试采结果 */ }
+  renderCollectorTrialCard();
+}
+
+function downloadTrialScreenshot() {
+  const img = document.getElementById("collectorTrialShot");
+  if (!img) return;
+  const a = document.createElement("a");
+  a.href = img.src;
+  a.download = "trial-screenshot.png";
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+function renderCollectorTrialCard() {
+  const box = document.getElementById("collectorTrialCard");
+  if (!box) return;
+  const job = state.collectorTrial?.job;
+  if (!job) {
+    box.innerHTML = `<div class="card"><div class="card-title"><h3>试采结果</h3><span>尚未试采</span></div>
+      <div class="empty">在平台列表点「试采」验证 chat_url、选择器与登录态。</div></div>`;
+    return;
+  }
+  const statusTag = job.status === "running"
+    ? '<span class="tag blue">进行中</span>'
+    : job.status === "done" ? '<span class="tag green">成功</span>' : '<span class="tag red">失败</span>';
+  let body = "";
+  if (job.status === "running") {
+    body = `<div class="empty">正在试采 ${esc(job.platform || "")}…</div>
+      <pre class="code-block" style="max-height:220px;overflow:auto;white-space:pre-wrap">${esc((job.log || []).join("\n"))}</pre>`;
+  } else if (job.result) {
+    const r = job.result;
+    const sc = r.selector_counts || {};
+    const scText = Object.entries(sc).map(([k, v]) =>
+      `${k.padEnd(22)} ${(v.counts || []).join(" / ")}    ${v.selector || ""}`
+    ).join("\n");
+    const shot = r.screenshot_b64 || "";
+    body = `
+      <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px">
+        <div><div class="hint">平台</div><b>${esc(job.platform || r.platform || "-")}</b></div>
+        <div><div class="hint">提问</div><span title="${esc(r.question || "")}">${esc((r.question || "-").slice(0, 40))}</span></div>
+        <div><div class="hint">状态</div>${r.status === "success" ? '<span class="tag green">成功</span>' : '<span class="tag red">失败</span>'}</div>
+        <div><div class="hint">耗时</div><b>${r.elapsed != null ? r.elapsed + "s" : "-"}</b></div>
+        <div><div class="hint">回答长度</div><b>${r.answer_length || 0} 字</b></div>
+        <div><div class="hint">引用数</div><b>${r.citation_count || 0}</b></div>
+        <div><div class="hint">选择器命中</div><b>${Object.keys(sc).length} 项</b></div>
+        <div><div class="hint">验证时间</div><span>${r.status === "success" ? "已记录" : "-"}</span></div>
+      </div>
+      ${r.error ? `<div class="notice" style="margin-bottom:10px">${esc(r.error)}</div>` : ""}
+      ${(job.log || []).length ? `<details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:13px;color:#475569">试采日志</summary>
+        <pre class="code-block" style="max-height:220px;overflow:auto;white-space:pre-wrap;margin-top:8px">${esc(job.log.join("\n"))}</pre></details>` : ""}
+      <details ${r.status === "failed" ? "open" : ""} style="margin-bottom:10px">
+        <summary style="cursor:pointer;font-size:13px;color:#475569">选择器命中数</summary>
+        <pre class="code-block" style="max-height:240px;overflow:auto;white-space:pre-wrap;margin-top:8px">${esc(scText || "无")}</pre>
+      </details>
+      ${r.diagnostic_path ? `<div class="hint" style="margin-bottom:8px">失败诊断路径：<span class="code" style="word-break:break-all">${esc(r.diagnostic_path)}</span></div>` : ""}
+      ${r.answer_preview ? `<details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:13px;color:#475569">回答预览</summary>
+        <pre class="code-block" style="max-height:220px;overflow:auto;white-space:pre-wrap;margin-top:8px">${esc(r.answer_preview)}</pre></details>` : ""}
+      ${shot ? `<div><div class="hint" style="margin-bottom:6px">试采截图</div>
+        <img id="collectorTrialShot" src="data:image/png;base64,${shot}" style="max-width:100%;border:1px solid #e2e8f0;border-radius:10px">
+        <div style="margin-top:8px"><button class="btn" onclick="downloadTrialScreenshot()">下载截图</button></div></div>` : ""}
+    `;
+  }
+  box.innerHTML = `<div class="card"><div class="card-title"><h3>试采结果</h3><span>${statusTag} ${esc(job.platform || "")}</span></div>${body}</div>`;
+}
+
+function closeCollectorLoginModal() {
+  document.querySelectorAll("#collectorLoginModal").forEach(el => el.remove());
+  if (state.collectorLoginTimer) { clearInterval(state.collectorLoginTimer); state.collectorLoginTimer = null; }
+}
+
+async function collectorPlatformLogin(code) {
+  const p = (state.collectorPlatforms || []).find(x => x.code === code);
+  const ok = await uiConfirm(
+    `会在采集服务器上弹出一个浏览器窗口，请在该窗口登录「${p ? p.name : code}」，登录完成后回到本页点「我已登录，保存」。`,
+    { title: "登录采集平台", okText: "弹出浏览器" }
+  );
+  if (!ok) return;
+  closeCollectorLoginModal();
+  const mask = document.createElement("div");
+  mask.id = "collectorLoginModal";
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center", padding: "18px",
+  });
+  mask.innerHTML = `
+    <div style="width:640px;max-width:94vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:20px 22px">
+      <h3 style="margin:0 0 8px;font-size:16px">登录 · ${esc(p ? p.name : code)}</h3>
+      <p class="hint">浏览器窗口已在服务器打开。请完成登录后点「我已登录，保存」；登录态只保存在采集服务器的 profile/登录态文件中。</p>
+      <pre class="code-block" id="collectorLoginLog" style="max-height:220px;overflow:auto;white-space:pre-wrap;margin:10px 0">正在启动…</pre>
+      <div style="display:flex;justify-content:flex-end;gap:10px">
+        <button class="btn danger" style="margin-right:auto" onclick="clearCollectorLogin('${esc(code)}')">清除登录数据</button>
+        <button class="btn" onclick="closeCollectorLoginModal()">关闭</button>
+        <button class="btn primary" onclick="saveCollectorLogin('${esc(code)}')">我已登录，保存</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  try {
+    await adminApi("/collector/browser/login", {
+      method: "POST",
+      body: JSON.stringify({ platform: code, brand_id: BRAND_ID, limit: 1 }),
+    });
+    toast("已请求打开登录浏览器");
+    startCollectorLoginPoll(code);
+  } catch (e) {
+    toast(`启动登录失败：${e.message}`, false);
+    closeCollectorLoginModal();
+  }
+}
+
+async function clearCollectorLogin(code) {
+  const ok = await uiConfirm(
+    `确定清除「${code}」在采集服务器上的登录数据？登录态文件与 profile 目录会被删除，需要重新登录。`,
+    { title: "清除登录数据", okText: "确定清除", danger: true }
+  );
+  if (!ok) return;
+  try {
+    await adminApi("/collector/browser/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ platform: code, brand_id: BRAND_ID }),
+    });
+    closeCollectorLoginModal();
+    toast("登录数据已清除");
+    await refreshCollectorPlatformList();
+  } catch (e) {
+    toast(`清除失败：${e.message}`, false);
+  }
+}
+
+async function saveCollectorLogin(code) {
+  try {
+    await adminApi("/collector/browser/login/save", {
+      method: "POST",
+      body: JSON.stringify({ platform: code }),
+    });
+    toast("正在保存登录态…");
+  } catch (e) {
+    toast(`保存失败：${e.message}`, false);
+  }
+}
+
+function startCollectorLoginPoll(code) {
+  if (state.collectorLoginTimer) clearInterval(state.collectorLoginTimer);
+  const tick = async () => {
+    try {
+      const d = await adminApi(`/collector/browser/doctor?brand_id=${encodeURIComponent(BRAND_ID)}&platform=${encodeURIComponent(code)}`);
+      const lj = d.login_job || {};
+      const pre = document.getElementById("collectorLoginLog");
+      if (pre) pre.textContent = (lj.log || ["等待登录…"]).join("\n");
+      if (lj.status !== "running") {
+        clearInterval(state.collectorLoginTimer);
+        state.collectorLoginTimer = null;
+        if (lj.status === "done") {
+          toast("登录态已保存");
+          closeCollectorLoginModal();
+          await refreshCollectorPlatformList();
+        } else if (lj.status === "failed") {
+          toast(`登录失败：${lj.error || ""}`, false);
+        }
+      }
+    } catch (e) { /* 弹窗关闭/网络抖动时继续轮询 */ }
+  };
+  state.collectorLoginTimer = setInterval(tick, 2000);
+  tick();
+}
+
 const views = {
   overview: renderOverview, brand: renderBrand, prompts: renderPrompts, records: renderRecords,
   articles: renderArticles, styleProfiles: renderStyleProfiles, knowledge: renderKnowledge, products: renderProducts,
   issues: renderIssues, reports: renderReports, audit: renderAudit, collectRuns: renderCollectRuns,
-  collect: renderCollect, aigen: renderAiGen, sentiment: renderSentiment, browser: renderBrowserSim,
+  collect: renderCollect, aigen: renderAiGen, sentiment: renderSentiment, browser: renderCollectorSettings,
   managers: renderManagers,
 };
 
@@ -4481,11 +5141,11 @@ window.addEventListener("hashchange", async () => {
   }
 });
 
-async function refreshNavBadges() {
+async function refreshNavBadges(preloaded = null) {
   /* 启动即刷新侧边栏角标：之前只在打开概览/用户提问时才更新，
      hash 路由直接落在其他页面（如品牌与竞品）时角标一直是初始值 0 */
   try {
-    const d = await api("/api/team/overview");
+    const d = preloaded || await api("/api/team/overview");
     const row = (d.brands || []).find((b) => b.brand_id === BRAND_ID) || (d.brands || [])[0];
     if (!row) return;
     const ni = document.getElementById("navIssue");
@@ -4497,7 +5157,6 @@ async function refreshNavBadges() {
 
 async function bootApp() {
   await loadMeta();
-  refreshNavBadges();
   const boot = parseHash(); // 刷新后停在原来的栏目
   await switchView(boot.view || firstAllowed(), { fromHash: true });
   setHash(state.view, state.view === "articles" ? artState.tab : ""); // 首次进入补上 #/xxx，地址栏可直接收藏

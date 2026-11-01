@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from app.timeutil import now_cn
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from . import failures
@@ -354,6 +355,49 @@ def split_test_prompts(prompts: list) -> tuple[list, list]:
 # --------------------------------------------------------------------------
 # 采集任务
 # --------------------------------------------------------------------------
+
+def successful_platforms(db: Session, brand_id: str, prompt_ids: list[str]) -> dict[str, set[str]]:
+    """prompt_id -> 已有真实（非 demo）回答的平台 code 集合。补采时据此跳过已成功平台。"""
+    ids = [x for x in (prompt_ids or []) if x]
+    if not brand_id or not ids:
+        return {}
+    rows = (
+        db.query(m.AnswerRecord.prompt_id, m.AnswerRecord.platform_code)
+        .filter(
+            m.AnswerRecord.brand_id == brand_id,
+            m.AnswerRecord.prompt_id.in_(ids),
+            func.coalesce(m.AnswerRecord.surface, "") != "demo",
+            m.AnswerRecord.platform_code.isnot(None),
+            m.AnswerRecord.platform_code != "",
+        )
+        .distinct()
+        .all()
+    )
+    out: dict[str, set[str]] = {}
+    for pid, code in rows:
+        if pid and code:
+            out.setdefault(pid, set()).add(code)
+    return out
+
+
+def resolve_prompt_platforms(db: Session, brand: m.Brand, prompt: m.Prompt) -> list[str]:
+    """提问可采集平台：提问勾选 > 品牌 collect_platforms > 品牌启用平台。"""
+    allowed = [x for x in (getattr(prompt, "platforms", None) or []) if x]
+    if not allowed:
+        allowed = [x for x in (getattr(brand, "collect_platforms", None) or []) if x]
+    if not allowed:
+        allowed = [
+            c.platform_code
+            for c in db.query(m.BrandPlatformConfig)
+            .filter(
+                m.BrandPlatformConfig.brand_id == brand.id,
+                m.BrandPlatformConfig.enabled.is_(True),
+            )
+            .all()
+        ]
+    return allowed
+
+
 def run_collection(
     platform: str,
     brand_id: str | None = None,
@@ -424,6 +468,18 @@ def run_collection(
             stats["prompts"] += len(prompts)
 
             for p in prompts:
+                # 补采默认跳过该提问在本平台已有的成功回答
+                if not dry_run:
+                    _done = successful_platforms(db, brand.id, [p.id]).get(p.id, set())
+                    if platform in _done:
+                        stats["skipped_platforms"] += 1
+                        stats["details"].append({
+                            "prompt": (p.query_str or "")[:120], "prompt_id": p.id,
+                            "status": "skipped", "error": "已有成功回答，补采略过",
+                            "time": now_cn().isoformat(), "cost": 0,
+                        })
+                        log.info("跳过已成功：prompt=%s platform=%s", p.id, platform)
+                        continue
                 if is_browser and not dry_run and q_done > 0:
                     lo, hi = gap_range
                     if last_failed:
@@ -532,10 +588,11 @@ def run_collection(
 
 
 def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: str | None = None,
-                      headless: bool | None = None) -> dict:
+                      headless: bool | None = None, force: bool = False) -> dict:
     """单条提问采集：AI 接口（adapter="http"）或浏览器（adapter="browser"）。
 
     平台范围：提问勾选的 platforms；未勾选则跟随品牌启用的全部平台。
+    默认跳过该提问已有成功回答的平台（force=True 时全量重采）。
     log_fn: 可选回调（str -> None），把过程逐行推给前端日志弹窗。
     profile_dir: browser 专用——覆盖浏览器档案目录（分配采集按访客指纹隔离登录态）。
     headless: browser 专用——覆盖是否无头运行（分配采集工作台勾选框），None = 用平台配置值。
@@ -555,20 +612,12 @@ def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: st
         if not brand:
             raise SystemExit("提问所属品牌不存在")
         # 平台范围：提问勾选 > 品牌默认(collect_platforms) > 品牌启用的全部平台（AI 采集设置）
-        allowed = [x for x in (p.platforms or []) if x]
-        if not allowed:
-            allowed = [x for x in (getattr(brand, "collect_platforms", None) or []) if x]
-        if not allowed:
-            allowed = [
-                c.platform_code
-                for c in db.query(m.BrandPlatformConfig)
-                .filter(m.BrandPlatformConfig.brand_id == brand.id, m.BrandPlatformConfig.enabled.is_(True))
-                .all()
-            ]
+        allowed = resolve_prompt_platforms(db, brand, p)
         _log(f"提问：{(p.query_str or '')[:60]}")
         _log(f"平台范围：{', '.join(allowed) if allowed else '（品牌未启用任何平台）'}")
         if not allowed:
             raise SystemExit("该提问没有可采集的平台（未勾选且品牌无启用平台）")
+        already_ok = set() if force else successful_platforms(db, brand.id, [p.id]).get(p.id, set())
         competitors = db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
         ad = get_adapter(adapter, db)
 
@@ -585,6 +634,25 @@ def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: st
                 details=[detail] if detail else [],
                 started_at=t_start, finished_at=now_cn(),
             ))
+
+        if already_ok:
+            skip_done = [x for x in allowed if x in already_ok]
+            allowed = [x for x in allowed if x not in already_ok]
+            for platform in skip_done:
+                stats["skipped_platforms"] += 1
+                stats["skipped_success"] = int(stats.get("skipped_success") or 0) + 1
+                _log(f"  跳过 {platform}：已有成功回答，补采略过")
+                _run_row(platform, 1, 0, 0, 1, {}, "", now_cn(),
+                         detail={"prompt": (p.query_str or "")[:120], "prompt_id": p.id,
+                                 "status": "skipped", "error": "已有成功回答，补采略过",
+                                 "time": now_cn().isoformat(), "cost": 0})
+            if skip_done:
+                _log(f"已跳过 {len(skip_done)} 个已成功平台；待采：{', '.join(allowed) or '无'}")
+            if not allowed:
+                stats["platforms"] = sorted(already_ok)
+                _log("全部目标平台已有成功回答，无需补采")
+                db.commit()
+                return stats
 
         for platform in allowed:
             try:
@@ -618,13 +686,12 @@ def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: st
                 fail_detail = {"prompt": (p.query_str or "")[:120], "prompt_id": p.id,
                                "status": "failed", "error": failures.LABELS.get(cat, cat),
                                "time": t_p.isoformat(), "cost": round(time.time() - t0, 1)}
-                # 风控/登录失效：停止后续平台并告警，绝不盲目重试
+                # 风控/登录失效：落告警并踢掉该平台，继续其它平台（勿整批中止；勿盲目重试该平台）
                 if cat in failures.HARD_STOP:
                     failures.record_issue(db, brand, platform, cat, str(exc))
-                    stats["hard_stop"] = cat
                     _run_row(platform, 1, 0, 1, 0, ebt, cat, t_p, fail_detail)
-                    _log(f"  ⚠ 触发{failures.LABELS[cat]}，本轮采集中止，请人工处理后重试")
-                    break
+                    _log(f"  ⚠ 触发{failures.LABELS[cat]}，本批踢掉该平台，继续其它平台")
+                    continue
                 _run_row(platform, 1, 0, 1, 0, ebt, "", t_p, fail_detail)
                 continue
             rec = write_answer(

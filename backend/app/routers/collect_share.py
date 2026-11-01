@@ -7,22 +7,29 @@
   浏览器，登录态写入该指纹专属档案目录 data/browser_profiles/{fp}，实现按指纹保留
   登录信息、互不干扰。配置全部完成后才能开始采集；批次完成后数据从分享页消失。
 """
-import importlib.util
+import hashlib
+import logging
 import os
 import re
 import shutil
 import threading
 import secrets
 from datetime import datetime, timedelta
-from app.timeutil import now_cn
+from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.timeutil import now_cn
+
 from .. import collector
+from .. import failures as failures_svc
 from .. import models as m
+from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..database import get_db, SessionLocal
 from .auth_admin import guard, get_current_admin
 
@@ -32,6 +39,7 @@ admin_router = APIRouter(prefix="/api/admin", dependencies=[Depends(guard)], tag
 BATCH_SIZE = 3          # 每人每批分配的提问数
 MIN_SHARE = 4           # 创建分享要求的最少勾选数
 COOLDOWN = timedelta(minutes=10)   # 风控中止后的重试冷却时间
+ACTIVE_BATCH_STATUSES = ("assigned", "running", "incomplete", "failed")
 
 # 进行中的采集线程：batch_id -> None（仅用于防止同批重复启动）
 _RUNNING: set[str] = set()
@@ -42,6 +50,8 @@ _STOP_EVENTS: dict[str, threading.Event] = {}
 # 指纹登录流程状态：fp -> {"status", "platform", "log", "error"}（同一指纹同时只允许一个登录流程）
 _LOGIN_JOBS: dict[str, dict] = {}
 _LOGIN_EVENTS: dict[str, threading.Event] = {}
+
+log = logging.getLogger("collect_share")
 
 
 def _profile_dir(fp: str) -> str:
@@ -78,6 +88,14 @@ def _batch_row(b: m.CollectShareBatch, prompts: dict[str, str] | None = None) ->
         "done_at": (b.done_at.isoformat() if b.done_at else None),
         "prompts": prompts or {},
     }
+
+
+def _success_ids(batch: m.CollectShareBatch) -> set[str]:
+    prompt_ids = set(batch.prompt_ids or [])
+    if batch.status == "done":
+        return prompt_ids
+    results = batch.prompt_results or {}
+    return {pid for pid in prompt_ids if results.get(pid) == "success"}
 
 
 def _prompt_result(stats: dict | None) -> str:
@@ -150,8 +168,7 @@ def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
             continue
         done0: set[str] = set()
         for b0 in db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == s0.id).all():
-            if b0.status == "done":
-                done0.update(b0.prompt_ids or [])
+            done0.update(_success_ids(b0))
         if len(done0 & set(pids0)) < len(pids0):
             blocked = s0
             break
@@ -186,10 +203,10 @@ def list_shares(db: Session = Depends(get_db)):
         done_pids: set[str] = set()
         active_pids: set[str] = set()
         for b in batches:
-            if b.status == "done":
-                done_pids.update(b.prompt_ids or [])
-            else:
-                active_pids.update(b.prompt_ids or [])
+            succeeded = _success_ids(b)
+            done_pids.update(succeeded)
+            if b.status in ACTIVE_BATCH_STATUSES:
+                active_pids.update(pid for pid in (b.prompt_ids or []) if pid not in succeeded)
         total = s.prompt_ids or []
         out.append({
             **_row(s),
@@ -197,12 +214,62 @@ def list_shares(db: Session = Depends(get_db)):
             "done": len(done_pids & set(total)),
             "active": len(active_pids & set(total)),
             "remaining": len([p for p in total if p not in done_pids and p not in active_pids]),
+            # 整批锁：生成分享时选中的全部提问，成功后才逐条移出勾选。
+            "locked_pids": sorted(set(total) - done_pids),
             "batches": len(batches),
             "done_batches": sum(1 for b in batches if b.status == "done"),
             # 已完成提问明细：管理端据此把"上批未完成、待采集"的提问默认勾选
             "done_pids": sorted(done_pids & set(total)),
+            # 已领但尚未完成的提问：可用于 AI 兜底采集
+            "active_pids": sorted(active_pids & set(total)),
+            "batches_detail": [
+                {
+                    "id": b.id,
+                    "fingerprint": b.fingerprint or "",
+                    "status": b.status,
+                    "prompt_ids": b.prompt_ids or [],
+                    "prompt_results": b.prompt_results or {},
+                    "success": len(_success_ids(b)),
+                    "created_at": b.created_at.isoformat() if b.created_at else None,
+                    "done_at": b.done_at.isoformat() if b.done_at else None,
+                }
+                for b in batches
+            ],
         })
     return {"list": out, "batch_size": BATCH_SIZE}
+
+
+@admin_router.post("/collect-assign/batches/{batch_id}/release")
+def release_share_batch(batch_id: str, db: Session = Depends(get_db)):
+    batch = db.get(m.CollectShareBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, "批次不存在")
+    if batch.status == "done":
+        raise HTTPException(400, "该批次已全部完成，无需释放")
+    if batch.status == "running":
+        raise HTTPException(409, "该批次正在采集，请先停止采集再释放指纹锁")
+    if batch.status == "released":
+        return {"ok": True, "status": "released"}
+    pending = [
+        pid for pid in (batch.prompt_ids or [])
+        if (batch.prompt_results or {}).get(pid) != "success"
+    ]
+    batch.status = "released"
+    batch.done_at = now_cn()
+    batch.log = (batch.log or []) + [
+        f"[{now_cn().strftime('%H:%M:%S')}] 管理员释放指纹锁；"
+        f"{len(pending)} 个未成功项已回到待分配池"
+    ]
+    admin = get_current_admin()
+    db.add(m.AuditLog(
+        team_id="", user_name=admin.username if admin else "system",
+        action="释放分配采集指纹锁", target_type="collect_share_batch",
+        target_id=batch.id, target_name=batch.fingerprint[:12],
+        detail={"share_id": batch.share_id, "pending_prompt_ids": pending},
+        ip="admin-console", created_at=now_cn(),
+    ))
+    db.commit()
+    return {"ok": True, "status": "released", "released": len(pending)}
 
 
 @admin_router.delete("/collect-assign/{share_id}")
@@ -238,12 +305,12 @@ def _load_prompt_texts(db: Session, ids: list[str]) -> dict[str, str]:
     return {p.id: (p.query_str or "") for p in rows}
 
 
-@router.get("/{token}")
-def open_share(token: str, fp: str, db: Session = Depends(get_db)):
-    """打开分享页：按指纹领取一批（3 条）或返回已有批次；整单串行推进。"""
-    fp = (fp or "").strip()[:64]
-    if not fp:
-        raise HTTPException(400, "缺少浏览器指纹")
+def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Optional[m.CollectShareBatch], bool]:
+    """按指纹领取/续用批次，返回 (分享, 批次, 是否已分配完)。
+
+    网页版与桌面小组件共用同一套领取规则：同一指纹续用自己的未完成批次，
+    不同指纹只能领尚未被占用且未完成的提问，绝不重复分配已交付的提问。
+    """
     # 锁分享主记录，确保两个不同指纹同时打开时也只有一个能创建下一批。
     # MySQL 下 with_for_update 会在整个批次创建/提交期间串行化领取。
     s = (
@@ -260,43 +327,25 @@ def open_share(token: str, fp: str, db: Session = Depends(get_db)):
     batch = (db.query(m.CollectShareBatch)
              .filter(m.CollectShareBatch.share_id == s.id,
                      m.CollectShareBatch.fingerprint == fp,
-                     m.CollectShareBatch.status != "done")
+                     m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES))
              .order_by(m.CollectShareBatch.created_at.desc())
              .first())
     if batch:
-        return {"share": {"note": s.note, "created_at": s.created_at.isoformat() if s.created_at else None},
-                "batch": _batch_row(batch, _load_prompt_texts(db, batch.prompt_ids or [])),
-                "exhausted": False}
-
-    # 分享级闸门：任意指纹的一批未完成时，整单停在当前批，其他指纹也不能领取下一批。
-    # 同一指纹的未完成批次已在上方原样返回；这里拦截的只会是另一个指纹。
-    locked = (
-        db.query(m.CollectShareBatch)
-        .filter(
-            m.CollectShareBatch.share_id == s.id,
-            m.CollectShareBatch.status != "done",
-        )
-        .order_by(m.CollectShareBatch.created_at.desc())
-        .first()
-    )
-    if locked:
-        raise HTTPException(
-            409,
-            "当前分享还有上一批未完成，必须等该批全部勾选项采集成功后才能领取下一批",
-        )
+        return s, batch, False
 
     # 分配新批次：取尚未被占用（未完成批次）且未完成的提问。
+    # 每个人的未完成批次只锁自己；其他人仍可领取本分享剩下未分配的提问。
     # 已完成批次采过的提问视为已交付，绝不重复分配（否则采完刷新又能领到同样的提问）
     taken: set[str] = set()
     done_pids: set[str] = set()
     for b in db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == s.id).all():
-        if b.status == "done":
-            done_pids.update(b.prompt_ids or [])
-        else:
-            taken.update(b.prompt_ids or [])
+        succeeded = _success_ids(b)
+        done_pids.update(succeeded)
+        if b.status in ACTIVE_BATCH_STATUSES:
+            taken.update(pid for pid in (b.prompt_ids or []) if pid not in succeeded)
     remaining = [p for p in total if p not in taken and p not in done_pids]
     if not remaining:
-        return {"share": {"note": s.note}, "batch": None, "exhausted": True}
+        return s, None, True
 
     assign = remaining[:BATCH_SIZE]
     batch = m.CollectShareBatch(
@@ -305,9 +354,429 @@ def open_share(token: str, fp: str, db: Session = Depends(get_db)):
     )
     db.add(batch)
     db.commit()
+    return s, batch, False
+
+
+def _active_batch(db: Session, share_id: str, fp: str) -> Optional[m.CollectShareBatch]:
+    """该指纹在分享下最近的未完成批次。"""
+    return (db.query(m.CollectShareBatch)
+            .filter(m.CollectShareBatch.share_id == share_id,
+                    m.CollectShareBatch.fingerprint == fp,
+                    m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES))
+            .order_by(m.CollectShareBatch.created_at.desc())
+            .first())
+
+
+@router.get("/capabilities")
+def share_capabilities():
+    """公开能力探测：网页版工作台据此决定是否展示「继续用网页版」。
+
+    生产镜像包含 Playwright 与 Chromium；若运行时损坏或被显式关闭，
+    server_browser.available=false，分享页只保留桌面组件入口。
+    必须定义在 /{token} 之前，否则会被单段动态路由吞掉。
+    """
+    installer = _installer_path()
+    return {
+        "server_browser": server_browser_status(),
+        "desktop": {"available": installer.is_file()},
+    }
+
+
+@router.get("/{token}")
+def open_share(token: str, fp: str, db: Session = Depends(get_db)):
+    """打开分享页：按指纹领取一批（3 条）或返回该指纹已有批次。"""
+    fp = (fp or "").strip()[:64]
+    if not fp:
+        raise HTTPException(400, "缺少浏览器指纹")
+    s, batch, exhausted = _claim_batch(db, token, fp)
+    if exhausted:
+        return {"share": {"note": s.note}, "batch": None, "exhausted": True}
+    assert batch is not None
     return {"share": {"note": s.note, "created_at": s.created_at.isoformat() if s.created_at else None},
-            "batch": _batch_row(batch, _load_prompt_texts(db, assign)),
+            "batch": _batch_row(batch, _load_prompt_texts(db, batch.prompt_ids or [])),
             "exhausted": False, "batch_size": BATCH_SIZE}
+
+
+# --------------------------------------------------------------------------
+# 桌面采集小组件：本机浏览器采集（用访客自己的 IP / 账号，降低平台风控）
+# --------------------------------------------------------------------------
+# 平台默认拟人间隔（秒）；execution_config 里的 desktop_interval/interval 优先
+_DESKTOP_INTERVALS = {"qwen": [120, 300], "doubao": [90, 240]}
+# 安装包位置：backend/data/downloads（本地与 Docker 数据卷一致），可用环境变量覆盖
+_DESKTOP_EXE_NAME = "AnswerBitCollector.exe"
+
+
+def _norm_fp(fp: str) -> str:
+    fp = (fp or "").strip()[:64]
+    if not re.fullmatch(r"[0-9a-fA-F_-]{8,64}", fp):
+        raise HTTPException(400, "设备标识格式不正确")
+    return fp
+
+
+def _desktop_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) -> list[dict]:
+    """桌面组件可见的平台配置：只下发 chat_url / 选择器 / 间隔，绝不下发登录档案与密钥。"""
+    from ..collector_browser import DEFAULT_SELECTORS, PLATFORM_SELECTORS
+
+    plats = _required_platforms(db, s, prompt_ids)
+    cfgs = {
+        c.platform_code: (c.execution_config or {})
+        for c in db.query(m.BrandPlatformConfig)
+        .filter(m.BrandPlatformConfig.brand_id == s.brand_id)
+        .all()
+    }
+    out = []
+    for p in plats:
+        ec = cfgs.get(p["code"]) or {}
+        selectors = {
+            **DEFAULT_SELECTORS,
+            **PLATFORM_SELECTORS.get(p["code"], {}),
+            **(ec.get("selectors") or {}),
+        }
+        interval = (
+            ec.get("desktop_interval")
+            or ec.get("interval")
+            or _DESKTOP_INTERVALS.get(p["code"], [45, 120])
+        )
+        try:
+            lo, hi = float(interval[0]), float(interval[1])
+        except (TypeError, ValueError, IndexError):
+            lo, hi = 45.0, 120.0
+        if lo > hi:
+            lo, hi = hi, lo
+        out.append({
+            "code": p["code"], "name": p["name"], "chat_url": p.get("chat_url") or "",
+            "selectors": selectors,
+            "timeout": int(ec.get("timeout") or 120),
+            # 本机组件不按服务器节奏跑，给一个更保守的下限
+            "interval": [max(15.0, lo), max(15.0, hi)],
+        })
+    return out
+
+
+@router.get("/{token}/desktop/config")
+def desktop_config(token: str, fp: str, db: Session = Depends(get_db)):
+    """桌面小组件领取/续用批次，并取回本机采集所需的平台配置。"""
+    fp = _norm_fp(fp)
+    s, batch, exhausted = _claim_batch(db, token, fp)
+    if exhausted or batch is None:
+        return {"exhausted": True, "share": {"note": s.note},
+                "batch": None, "prompts": {}, "platforms": [],
+                "prompt_needed_platforms": {}}
+    prompts = _load_prompt_texts(db, batch.prompt_ids or [])
+    pids = batch.prompt_ids or []
+    return {
+        "share": {"note": s.note, "created_at": s.created_at.isoformat() if s.created_at else None},
+        "batch": _batch_row(batch, prompts),
+        "prompts": prompts,
+        "platforms": _desktop_platforms(db, s, pids),
+        "prompt_needed_platforms": _prompt_needed_platforms(db, s, pids),
+        "exhausted": False,
+    }
+
+
+class DesktopStartBody(BaseModel):
+    fp: str
+    run_id: str = ""
+
+
+@router.post("/{token}/desktop/start")
+def desktop_start(token: str, payload: DesktopStartBody, db: Session = Depends(get_db)):
+    """桌面组件开始采集：只置状态与日志，真正执行在访客本机。"""
+    fp = _norm_fp(payload.fp)
+    s = _get_share(db, token)
+    batch = _active_batch(db, s.id, fp)
+    if not batch:
+        raise HTTPException(404, "没有进行中的批次，请先在小组件里重新连接任务")
+    if batch.status == "failed" and batch.done_at:
+        left = (batch.done_at + COOLDOWN) - now_cn()
+        if left.total_seconds() > 0:
+            mm, ss = divmod(int(left.total_seconds()), 60)
+            raise HTTPException(
+                400, f"上次采集触发平台风控，冷却中：还剩约 {mm} 分 {ss} 秒，"
+                     "期间请勿重新采集，避免加重风控")
+    batch.adapter = "browser"
+    batch.profile_dir = f"desktop:{fp[:32]}"   # 标记为本机采集，不占用服务器档案目录
+    batch.status = "running"
+    batch.log = (batch.log or [])[-200:] + [
+        f"[{now_cn().strftime('%H:%M:%S')}] 桌面小组件开始采集"
+        f"（设备 {fp[:8]}… · 本机浏览器）"
+    ]
+    db.commit()
+    return {"ok": True, "status": "running"}
+
+
+class DesktopPlatformResult(BaseModel):
+    platform: str
+    status: str = "failed"          # success | failed | skipped
+    answer_text: str = ""
+    links: list[str] = []
+    error: str = ""
+
+
+class DesktopPromptResult(BaseModel):
+    fp: str
+    run_id: str = ""
+    prompt_id: str
+    platforms: list[DesktopPlatformResult] = []
+
+
+def _citations_from_links(links: list[str], chat_url: str) -> list:
+    """把本机回传的外链归一成 Citation；平台自身域名不算引用信源。"""
+    own = (urlparse(chat_url or "").hostname or "").lower()
+    own = own[4:] if own.startswith("www.") else own
+    seen: set[str] = set()
+    out = []
+    for url in (links or [])[:200]:
+        url = (url or "").strip()
+        if not url.startswith("http"):
+            continue
+        try:
+            host = (urlparse(url).hostname or "").lower()
+        except ValueError:
+            continue
+        host = host[4:] if host.startswith("www.") else host
+        if not host or host == own or host in seen:
+            continue
+        seen.add(host)
+        out.append(collector.Citation(domain=host, url=url, title=host))
+        if len(out) >= collector.MAX_CITATIONS:
+            break
+    return out
+
+
+@router.post("/{token}/desktop/result")
+def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depends(get_db)):
+    """桌面组件回传一条提问在各平台的采集结果：服务端统一解析品牌提及并入库。"""
+    fp = _norm_fp(payload.fp)
+    s = _get_share(db, token)
+    batch = _active_batch(db, s.id, fp)
+    if not batch:
+        raise HTTPException(404, "没有进行中的批次，请先在小组件里重新连接任务")
+    if payload.prompt_id not in (batch.prompt_ids or []):
+        raise HTTPException(400, "提问不在本批任务里")
+    prompt = db.get(m.Prompt, payload.prompt_id)
+    if not prompt:
+        raise HTTPException(404, "提问不存在")
+    brand = db.get(m.Brand, prompt.brand_id)
+    if not brand:
+        raise HTTPException(404, "品牌不存在")
+
+    cfg_by_code = {p["code"]: p for p in _desktop_platforms(db, s, batch.prompt_ids or [])}
+    allowed = set(cfg_by_code)
+    competitors = db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
+
+    from ..collector import successful_platforms as _ok_plats
+    already = _ok_plats(db, brand.id, [payload.prompt_id]).get(payload.prompt_id, set()) & allowed
+
+    new_ids: list[tuple[str, str]] = []
+    successes: set[str] = set(already)
+    failures: list[tuple[str, str, str]] = []
+    for pr in payload.platforms:
+        code = (pr.platform or "").strip()
+        if code not in allowed:
+            continue
+        # 补采回传「已有成功 / skipped」：计入成功，不再重复入库
+        if code in already or (pr.status == "skipped" and "已有成功回答" in (pr.error or "")):
+            successes.add(code)
+            continue
+        text = (pr.answer_text or "").strip()[:100_000]
+        if pr.status == "success" and text:
+            mentions = collector.parse_mentions(text, brand, competitors)
+            cites = _citations_from_links(pr.links, cfg_by_code[code].get("chat_url") or "")
+            raw = collector.RawAnswer(answer_text=text, mentions=mentions, citations=cites)
+            rec = collector.write_answer(
+                db, brand, prompt, raw, code, surface="browser",
+                extra={
+                    "run_id": payload.run_id,
+                    "login_state": "logged_in",
+                    "profile_id": fp[:60],
+                    "parser_version": collector.PARSER_VERSION,
+                },
+            )
+            new_ids.append((brand.id, rec.id))
+            successes.add(code)
+        elif pr.status == "skipped":
+            failures.append((code, "skipped", pr.error or "平台未配置对话页地址"))
+        else:
+            failures.append((code, "failed", pr.error or "未抓到回答"))
+
+    if any(kind == "failed" for _, kind, _ in failures):
+        prompt_status = "failed"
+    elif failures:
+        prompt_status = "skipped"
+    elif allowed and allowed <= successes:
+        prompt_status = "success"
+    else:
+        prompt_status = "failed"
+
+    results = dict(batch.prompt_results or {})
+    results[payload.prompt_id] = prompt_status
+    batch.prompt_results = results
+    line = (
+        f"[{now_cn().strftime('%H:%M:%S')}] 提问 {payload.prompt_id[-8:]}："
+        f"{prompt_status}（成功平台 {len(successes)} 个"
+        + (f"，失败 {len(failures)} 个" if failures else "") + "）"
+    )
+    batch.log = (batch.log or [])[-200:] + [line]
+
+    for code, kind, err in failures:
+        cat = failures_svc.classify(err)
+        if cat in failures_svc.HARD_STOP:
+            failures_svc.record_issue(db, brand, code, cat, err)
+
+    db.commit()
+
+    if new_ids:
+        try:
+            from .. import sentiment as sen_svc
+
+            grouped: dict[str, list[str]] = {}
+            for bid, rid in new_ids:
+                grouped.setdefault(bid, []).append(rid)
+            for bid, ids in grouped.items():
+                sen_svc.label_records_async(bid, ids)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("桌面采集情感打标失败: %s", exc)
+
+    return {"ok": True, "prompt_status": prompt_status,
+            "records": len(new_ids), "platforms": sorted(successes)}
+
+
+class DesktopFinishBody(BaseModel):
+    fp: str
+    run_id: str = ""
+    aborted: bool = False       # 风控/登录失效导致的中止
+    manual_stop: bool = False   # 用户主动停止
+    reason: str = ""
+
+
+@router.post("/{token}/desktop/finish")
+def desktop_finish(token: str, payload: DesktopFinishBody, db: Session = Depends(get_db)):
+    """桌面组件结束本轮：按完成度收尾批次，并触发一次指标重算。"""
+    fp = _norm_fp(payload.fp)
+    s = _get_share(db, token)
+    batch = _active_batch(db, s.id, fp)
+    if not batch:
+        return {"ok": True, "status": "none"}
+    results = dict(batch.prompt_results or {})
+    pending = [pid for pid in (batch.prompt_ids or []) if results.get(pid) != "success"]
+    if payload.aborted:
+        batch.status = "failed"
+        batch.done_at = now_cn()
+        tail = "风控/登录态异常，本批中止；未完成项保留，请人工处理后重试"
+    elif payload.manual_stop:
+        batch.status = "incomplete"
+        batch.done_at = None
+        tail = "已手动停止；未完成项保留，可再次开始补采"
+    elif pending:
+        batch.status = "released"
+        batch.done_at = now_cn()
+        tail = f"本批执行完毕：{len(pending)} 个失败项已回到待分配池"
+    else:
+        batch.status = "done"
+        batch.done_at = now_cn()
+        tail = "本批采集完成，分配数据已释放"
+    batch.log = (batch.log or [])[-200:] + [
+        f"[{now_cn().strftime('%H:%M:%S')}] {tail}"
+        + (f"（{payload.reason[:120]}）" if payload.reason else "")
+    ]
+    db.commit()
+
+    if any(v == "success" for v in results.values()):
+        try:
+            from ..recompute import run as recompute_all
+
+            recompute_all()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("桌面采集后指标重算失败: %s", exc)
+    return {"ok": True, "status": batch.status, "pending": len(pending)}
+
+
+class DesktopLogBody(BaseModel):
+    fp: str
+    lines: list[str] = []
+
+
+@router.post("/{token}/desktop/log")
+def desktop_log(token: str, payload: DesktopLogBody, db: Session = Depends(get_db)):
+    """本机日志同步到管理台批次日志，便于远程排查。"""
+    fp = _norm_fp(payload.fp)
+    s = _get_share(db, token)
+    batch = _active_batch(db, s.id, fp)
+    if not batch:
+        return {"ok": False}
+    lines = [(x or "").strip()[:500] for x in (payload.lines or []) if (x or "").strip()][-30:]
+    if lines:
+        batch.log = (batch.log or [])[-200:] + lines
+        db.commit()
+    return {"ok": True, "count": len(lines)}
+
+
+# 安装包下载：网页版工作台「下载桌面组件」入口
+def _installer_path() -> Path:
+    env = (os.getenv("GEO_DESKTOP_INSTALLER") or "").strip()
+    if env:
+        return Path(env)
+    return Path(__file__).resolve().parents[2] / "data" / "downloads" / _DESKTOP_EXE_NAME
+
+
+_INSTALLER_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _sha256_file(path: Path) -> str:
+    """安装包 SHA-256（按 size+mtime 缓存，避免每次开弹窗都重算 90MB）。"""
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    key = str(path)
+    cached = _INSTALLER_HASH_CACHE.get(key)
+    if cached and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+        return cached[2]
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        value = digest.hexdigest()
+    except OSError:
+        return ""
+    _INSTALLER_HASH_CACHE[key] = (stat.st_size, stat.st_mtime_ns, value)
+    return value
+
+
+@router.get("/download/collector/info")
+def desktop_installer_info():
+    p = _installer_path()
+    ok = p.is_file()
+    stat = p.stat() if ok else None
+    return {
+        "available": ok,
+        "size": stat.st_size if stat else 0,
+        "sha256": _sha256_file(p) if ok else "",
+        "filename": "AnswerBit采集小组件.exe",
+        "version": "0.1.11",
+        "built_at": (
+            datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            if stat else ""
+        ),
+    }
+
+
+@router.get("/download/collector")
+def download_desktop_collector():
+    p = _installer_path()
+    if not p.is_file():
+        raise HTTPException(
+            404,
+            "桌面组件安装包尚未发布：请管理员运行 desktop/build.ps1 生成，"
+            "并放到 backend/data/downloads/AnswerBitCollector.exe",
+        )
+    return FileResponse(
+        str(p),
+        filename="AnswerBit采集小组件.exe",
+        media_type="application/vnd.microsoft.portable-executable",
+    )
 
 
 class StartBody(BaseModel):
@@ -323,7 +792,7 @@ def start_batch(token: str, payload: StartBody, db: Session = Depends(get_db)):
     batch = (db.query(m.CollectShareBatch)
              .filter(m.CollectShareBatch.share_id == s.id,
                      m.CollectShareBatch.fingerprint == fp,
-                     m.CollectShareBatch.status != "done")
+                     m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES))
              .order_by(m.CollectShareBatch.created_at.desc())
              .first())
     if not batch:
@@ -332,6 +801,12 @@ def start_batch(token: str, payload: StartBody, db: Session = Depends(get_db)):
         return {"ok": True, "status": "running"}
     if payload.adapter != "browser":
         raise HTTPException(400, "分配采集仅支持浏览器通道，请先完成登录配置")
+    status = server_browser_status()
+    if not status["available"]:
+        raise HTTPException(
+            400,
+            f"服务器浏览器采集不可用：{status['reason']}。请改用桌面小组件领取本批任务",
+        )
     # 风控冷却：风控中止后 10 分钟内不允许重新启动（防止绕过页面倒计时直接调接口）
     if batch.status == "failed" and batch.done_at:
         left = (batch.done_at + COOLDOWN) - now_cn()
@@ -406,6 +881,7 @@ def _run_batch(batch_id: str, headless: bool = False, stop_evt: threading.Event 
                 log(f"—— 第 {i}/{len(pids)} 条 ——")
                 log("完成：此前的成功结果已保留，本次不重复采集")
                 continue
+            incomplete_reason = ""
             # 拟人间隔：连续提问触发平台频率风控（如千问滑块），条与条之间随机停一会
             if attempted > 0:
                 gap = random.uniform(15, 30)
@@ -449,8 +925,7 @@ def _run_batch(batch_id: str, headless: bool = False, stop_evt: threading.Event 
                 aborted = True
                 break
             if incomplete_reason:
-                log("本批仍有勾选项未完成，已停止推进下一批；请重试未完成项，全部成功后才释放")
-                break
+                log("本条未完成，继续处理本批剩余提问；结束后失败项会重新进入待分配池")
         with SessionLocal() as s:
             b = s.get(m.CollectShareBatch, batch_id)
             if b:
@@ -469,10 +944,10 @@ def _run_batch(batch_id: str, headless: bool = False, stop_evt: threading.Event 
                         "本批因平台风控中止；未完成项保留，全部成功前不能进入下一批"
                     ]
                 elif pending:
-                    b.status = "incomplete"
-                    b.done_at = None
+                    b.status = "released"
+                    b.done_at = now_cn()
                     b.log = (b.log or []) + [
-                        f"本批仍有 {len(pending)} 个勾选项未完成，未释放分配名额"
+                        f"本批已执行完毕：成功项已释放；{len(pending)} 个失败项已回到待分配池"
                     ]
                 else:
                     b.status = "done"
@@ -620,16 +1095,44 @@ def _required_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) -
             if c.platform_code not in codes:
                 codes.append(c.platform_code)
 
-    names = {p.code: p.name for p in db.query(m.Platform).filter(m.Platform.code.in_(codes or ["-"])).all()}
-    cfgs = {c.platform_code: (c.execution_config or {}) for c in
-            db.query(m.BrandPlatformConfig)
-            .filter(m.BrandPlatformConfig.brand_id == s.brand_id,
-                    m.BrandPlatformConfig.platform_code.in_(codes or ["-"]))
-            .all()}
+    platform_rows = db.query(m.Platform).filter(m.Platform.code.in_(codes or ["-"])).all()
+    cfg_rows = db.query(m.BrandPlatformConfig).filter(
+        m.BrandPlatformConfig.brand_id == s.brand_id,
+        m.BrandPlatformConfig.platform_code.in_(codes or ["-"]),
+    ).all()
+    # 停用（全局平台或该品牌的平台配置）后，新小助手不再收到该平台；
+    # 历史回答记录不受影响（平台行与回答记录都保留）。
+    enabled_codes = {p.code for p in platform_rows if p.enabled}
+    disabled_codes = {c.platform_code for c in cfg_rows if not c.enabled}
+    codes = [c for c in codes if c in enabled_codes and c not in disabled_codes]
+    names = {p.code: p.name for p in platform_rows}
+    cfgs = {c.platform_code: (c.execution_config or {}) for c in cfg_rows}
     out = []
     for code in codes:
         out.append({"code": code, "name": names.get(code, code),
                     "chat_url": (cfgs.get(code) or {}).get("chat_url", "")})
+    return out
+
+
+
+def _prompt_needed_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) -> dict[str, list[str]]:
+    """每条提问仍需补采的平台：配置范围内去掉已有成功 answer_records 的平台。"""
+    from ..collector import successful_platforms, resolve_prompt_platforms
+
+    brand = db.get(m.Brand, s.brand_id)
+    prompts = {p.id: p for p in db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()}
+    # 批次可见平台（启用且未停用）
+    visible = {p["code"] for p in _required_platforms(db, s, prompt_ids)}
+    done_map = successful_platforms(db, s.brand_id, list(prompt_ids or []))
+    out: dict[str, list[str]] = {}
+    for pid in (prompt_ids or []):
+        p = prompts.get(pid)
+        if not p or not brand:
+            out[pid] = [c for c in visible]
+            continue
+        allowed = [c for c in resolve_prompt_platforms(db, brand, p) if c in visible]
+        done = done_map.get(pid, set())
+        out[pid] = [c for c in allowed if c not in done]
     return out
 
 
@@ -667,8 +1170,12 @@ class FpPlatformBody(BaseModel):
 @router.post("/{token}/login")
 def share_login(token: str, payload: FpPlatformBody, db: Session = Depends(get_db)):
     """按指纹启动某平台的登录配置：服务器弹出有头浏览器（用该指纹专属档案目录）。"""
-    if importlib.util.find_spec("playwright") is None and importlib.util.find_spec("patchright") is None:
-        raise HTTPException(400, "服务器未安装 playwright/patchright，无法进行浏览器采集")
+    status = server_browser_status()
+    if not status["available"]:
+        raise HTTPException(
+            400,
+            f"服务器浏览器采集不可用：{status['reason']}。请改用桌面小组件完成采集",
+        )
     fp = (payload.fp or "").strip()[:64]
     s = _get_share(db, token)
     job = _LOGIN_JOBS.get(fp)
@@ -715,11 +1222,13 @@ def _bg_share_login(fp: str, platform: str, chat_url: str, evt: threading.Event,
                 ctx = p.chromium.launch_persistent_context(
                     user_data_dir=profile, channel=channel, headless=headless,
                     no_viewport=True, locale="zh-CN",
+                    chromium_sandbox=chromium_sandbox_enabled(),
                 )
             except Exception:  # noqa: BLE001
                 channel = ""
                 ctx = p.chromium.launch_persistent_context(
                     user_data_dir=profile, headless=headless, no_viewport=True, locale="zh-CN",
+                    chromium_sandbox=chromium_sandbox_enabled(),
                 )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             log(f"已打开浏览器（{'系统 Chrome' if channel else '内置 Chromium'}{' · 无头运行' if headless else ''}），请在窗口内登录 {platform}")
@@ -789,9 +1298,13 @@ def _clear_platform_cookies(profile: str, chat_url: str) -> None:
         with sync_playwright() as p:
             try:
                 ctx = p.chromium.launch_persistent_context(
-                    user_data_dir=profile, channel="chrome", headless=True)
+                    user_data_dir=profile, channel="chrome", headless=True,
+                    chromium_sandbox=chromium_sandbox_enabled())
             except Exception:  # noqa: BLE001
-                ctx = p.chromium.launch_persistent_context(user_data_dir=profile, headless=True)
+                ctx = p.chromium.launch_persistent_context(
+                    user_data_dir=profile, headless=True,
+                    chromium_sandbox=chromium_sandbox_enabled(),
+                )
             try:
                 for ck in ctx.cookies():
                     dom = (ck.get("domain") or "").lstrip(".").lower()

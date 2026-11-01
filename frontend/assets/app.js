@@ -1,6 +1,15 @@
 /* 当前品牌：本地记忆 + /api/meta 校验。切换品牌后全站所有页面数据按该品牌加载。 */
 let BRAND_ID = localStorage.getItem("ab_brand_id") || "2104844592137371648";
 const TEAM_ID = "2104828187010662400";
+const APP_ROOT_PATH = (() => {
+  const parts = location.pathname.split("/").filter(Boolean);
+  const appIndex = parts.lastIndexOf("app");
+  return appIndex > 0 ? "/" + parts.slice(0, appIndex).join("/") : "";
+})();
+
+function withAppRoot(path) {
+  return path.startsWith("/") ? `${APP_ROOT_PATH}${path}` : path;
+}
 
 const state = {
   meta: null,
@@ -22,7 +31,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 async function api(path, options = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(withAppRoot(path), {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
@@ -316,7 +325,11 @@ function navGo(route) {
 
 async function loadMeta() {
   try {
-    const meta = await api("/api/meta");
+    // 两个首屏接口互不依赖，并行请求可少等一个完整网络往返。
+    const [meta, team] = await Promise.all([
+      api("/api/meta"),
+      api("/api/team/overview"),
+    ]);
     state.meta = meta;
     // 校验本地记录的品牌，失效则回落到列表第一个
     const brands = meta.brands || (meta.brand ? [meta.brand] : []);
@@ -332,7 +345,6 @@ async function loadMeta() {
     }
     buildBrandSwitcher();
     // 工作区副标题保持原版样式：公司名 + 入门版 标记，不用接口值覆盖（会丢 plan 标记）
-    const team = await api("/api/team/overview");
     state.team = team;
     // 角标 = 当前品牌的提问数（原版遗留显示的是「未关闭问题数」，与提问无关，已改）
     const badge = $("#promptBadge");
@@ -443,7 +455,7 @@ async function useBrand(id) {
 
 /* 前端页也走统一管理接口（复用 adminApi） */
 async function adminApi(path, options = {}) {
-  const res = await fetch(`/api/admin${path}`, {
+  const res = await fetch(withAppRoot(`/api/admin${path}`), {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
@@ -2448,7 +2460,7 @@ async function recRenderDetail() {
     </div>
     ${r.screenshot_path ? `<div class="rec-evid">
       <div class="rec-evid-head"><span class="rec-evid-ico">📷</span>代表性证据 <span class="rec-evid-n">(1)</span></div>
-      <div class="rec-evid-card"><img src="/api/answers/${r.id}/screenshot" alt="回答原始页面截图" title="点击查看原图" onclick="window.open(this.src, '_blank')"></div>
+      <div class="rec-evid-card"><img src="${withAppRoot(`/api/answers/${r.id}/screenshot`)}" alt="回答原始页面截图" title="点击查看原图" onclick="window.open(this.src, '_blank')"></div>
     </div>` : ""}`;
 }
 

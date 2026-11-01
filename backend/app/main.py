@@ -1,16 +1,16 @@
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .config import APP_NAME
+from .config import APP_NAME, APP_ROOT_PATH
 from .database import Base, engine, SessionLocal
 from .routers import router, admin_router, auth_router, managers_router, audit_router
 from .routers import collect_share_router, collect_share_admin_router
 
-app = FastAPI(title=APP_NAME, version="1.0.0")
+app = FastAPI(title=APP_NAME, version="1.0.0", root_path=APP_ROOT_PATH)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -35,8 +35,16 @@ class SafeStaticFiles(StaticFiles):
             response = await super().get_response(path, scope)
         except OSError:
             return Response("Not found", status_code=404)
-        # 单文件前端迭代频繁，禁用缓存保证改完即生效（本地局域网服务，无需缓存）
-        response.headers["Cache-Control"] = "no-store"
+        request_path = scope.get("path", "")
+        lower_path = request_path.lower()
+        if "/assets/" in lower_path or "/original/" in lower_path:
+            # 带版本参数的静态资源允许浏览器复用；服务端仍会用 ETag 校验更新。
+            response.headers["Cache-Control"] = "public, max-age=86400"
+        elif "/admin/" in lower_path or lower_path.rstrip("/").endswith("/admin") or lower_path.endswith(".html"):
+            # HTML 不直接复用旧内容，但允许保存 ETag，未变更时服务端返回 304 而非整页。
+            response.headers["Cache-Control"] = "no-cache"
+        else:
+            response.headers["Cache-Control"] = "no-store"
         return response
 
 
@@ -69,5 +77,6 @@ def on_startup():
 
 
 @app.get("/")
-def root():
-    return RedirectResponse("/app/")
+def root(request: Request):
+    prefix = request.scope.get("root_path", "").rstrip("/")
+    return RedirectResponse(f"{prefix}/app/")

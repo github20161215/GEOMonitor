@@ -1,0 +1,1647 @@
+"""本机浏览器采集：用访客自己的 Chrome/Edge、自己的网络和账号提问。
+
+只负责「打开对话页 → 输入问题 → 等回答 → 抓正文/引用」，
+品牌提及解析与入库统一在服务端完成（与网页版口径一致）。
+
+登录态保存在本机 %APPDATA%/AnswerBitCollector/profiles/<platform>，
+不会上传服务器。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import subprocess
+import time
+
+DEFAULT_SELECTORS = {
+    "new_chat": "",
+    "input": "textarea",
+    "send": "button[type=submit]",
+    "answer": "main",
+    "answer_candidates": [],
+    "cite": "a[href]",
+    "stop": "",
+}
+
+# 平台实测预设：服务端 `_desktop_platforms` 也会下发同一份，桌面端保留一份
+# 作为旧版服务端/离线调试时的兜底。空字符串表示用 Enter 发送。
+PLATFORM_SELECTORS = {
+    "qwen": {
+        "new_chat": "text=新对话",
+        "input": '[contenteditable="true"]',
+        "send": "",
+        "answer": ".answer-common-card",
+        "cite": ".answer-common-card a[href]",
+        "cite_expand": True,
+    },
+    "doubao": {
+        "new_chat": '[data-testid="create_conversation_button"]',
+        "input": '[contenteditable="true"]',
+        "send": "",
+        "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
+    },
+    # 元宝（2026-10 实测类名；类名漂移时仍保留文本锚点和结构兜底）
+    "yuanbao": {
+        "new_chat": 'text="新建对话"',
+        "input": '[contenteditable="true"], textarea',
+        "send": "#yuanbao-send-btn",
+        "login_indicator": ".agent-dialogue__tool__login, .hyc-login__dialog",
+        "answer": (
+            ".agent-chat__list__content-wrapper [class*='markdown'], "
+            ".agent-dialogue__content-wrapper [class*='markdown'], "
+            "[class*='hyc-common-markdown']"
+        ),
+        "answer_candidates": [
+            ".agent-chat__list__content-wrapper [class*='markdown']",
+            ".agent-dialogue__content-wrapper [class*='markdown']",
+            "[class*='hyc-common-markdown']",
+            ".agent-chat__list__content-wrapper [class*='conv-item']",
+        ],
+        "cite": (
+            ".hyc-common-markdown__ref_card a[href], "
+            ".agent-chat__list__content-wrapper a[href]"
+        ),
+    },
+}
+
+# 千问统一入口：避免经过 tongyi.com/qianwen 或 /qianwen/ 中间重定向后卡骨架屏
+QWEN_CHAT_URL = "https://www.qianwen.com/"
+
+# 与 backend/app/collector_browser.py 保持一致的回答区兜底链
+ANSWER_FALLBACKS = [
+    ".answer-common-card",
+    ".agent-chat__list__content-wrapper [class*='markdown']",
+    ".agent-dialogue__content-wrapper [class*='markdown']",
+    "[class*='hyc-common-markdown']",
+    ".agent-chat__list__content-wrapper [class*='conv-item']",
+    ".agent-dialogue__content-wrapper [class*='content']",
+    '[data-testid*="receive_message"]',
+    '[data-testid*="assistant"]',
+    '[data-testid*="message"]',
+    '[class*="receive-message"]',
+    '[class*="receive_message"]',
+    '[class*="message-content"]',
+    '[class*="wrapper-answer"]',
+    '[class*="markdown"]',
+    "main",
+]
+
+# 新消息锚点：用于判断“发送后页面真的多了一条消息/回答”，
+# 避免只盯回答节点导致上一轮内容被当成新回答。
+ACTIVITY_SELECTORS = [
+    '[data-testid*="message"]',
+    '[data-testid*="chat-item"]',
+    '[class*="conv-item"]',
+    '[class*="message-item"]',
+    '[class*="chat-item"]',
+    '[class*="user-message"]',
+    '[class*="user_message"]',
+    '[class*="question-item"]',
+    '[class*="receive-message"]',
+    "article",
+]
+
+UI_CHROME_LABELS = {
+    "对话", "新对话", "新建对话", "图像生成", "图片生成", "PPT 生成", "帮我写作", "写作",
+    "视频生成", "录音转写", "音乐生成", "更多", "专家", "智能体", "AI 搜索", "深度思考",
+    "联网搜索", "发送", "停止生成", "复制", "重新生成", "分享", "点赞", "点踩", "编辑",
+    "展开", "收起", "登录", "注册", "首页", "发现", "我的", "文档", "翻译", "学习", "工作",
+    "回到顶部", "上传", "附件", "语音", "清空对话",
+    "相关视频", "参考来源", "参考资料", "为你推荐", "猜你想问",
+}
+UI_CHROME_RES = (
+    re.compile(r"^(今天|昨天|前天|刚刚|上午|下午|晚上)\s*\d{0,2}:?\d{0,2}$"),
+    re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$"),
+    re.compile(r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?$"),
+)
+GENERIC_CONTAINERS = ("main", "body", "#app", "#root", "div")
+
+CAPTCHA_KEYWORDS = (
+    "请拖动下方滑块", "拖动滑块", "完成验证", "安全验证", "请完成以下操作",
+    "通过验证以确保正常访问", "请选择所有符合", "拖拽到下方", "请按住滑块",
+    "请完成下列验证", "点击此处完成验证", "验证码", "请拖拽", "语义推理",
+    "请求过于频繁", "操作过于频繁", "访问过于频繁",
+)
+CAPTCHA_URL_HINTS = (
+    "verifycenter/captcha", "verify.zijieapi.com", "captcha/v2",
+    "captcha-delivery", "geetest", "nocaptcha",
+)
+VISIBLE_IFRAMES_JS = """
+() => Array.from(document.querySelectorAll('iframe')).filter(el => {
+  const r = el.getBoundingClientRect();
+  const cs = getComputedStyle(el);
+  return r.width > 60 && r.height > 60
+    && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || 1) > 0.1;
+}).map(el => el.src || '')
+"""
+
+
+class CaptchaError(RuntimeError):
+    """平台弹出滑块/选图/语义验证。"""
+
+
+class LoginExpiredError(RuntimeError):
+    """页面显示未登录，需要重新登录。"""
+
+
+class PageReadyTimeout(RuntimeError):
+    """页面超时后仍没有出现可交互输入框。"""
+
+
+class PageInitTimeout(RuntimeError):
+    """千问骨架屏刷新一次后仍未就绪。"""
+
+
+class SendNotDetectedError(LoginExpiredError):
+    """发送后 10–15 秒内没有新消息/新回答：可能没发出去，也可能登录态失效。
+
+    继承 LoginExpiredError：引擎清登录标记并在本批跳过该平台，继续其他平台，
+    不再空等 120 秒。
+    """
+
+
+class AnswerTimeoutError(RuntimeError):
+    """已经看到新回答，但等待超时仍未完成。"""
+
+
+def chromium_sandbox_enabled() -> bool:
+    """Windows 默认开启 Chromium 沙箱；其他平台允许显式开启。"""
+    override = os.getenv("BROWSER_CHROMIUM_SANDBOX", "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    if override in {"0", "false", "no", "off"}:
+        return False
+    return os.name == "nt"
+
+
+def start_playwright(prefer_patchright: bool = True):
+    """优先 patchright（Playwright 反检测分支），未安装/启动失败退回原版 playwright。
+
+    登录流程请传 prefer_patchright=False：阿里系「获取验证码」会在 CDP/自动化环境下直接禁用。
+    """
+    if prefer_patchright:
+        try:
+            from patchright.sync_api import sync_playwright as _patchright
+
+            try:
+                return _patchright().start(), "patchright"
+            except Exception:  # noqa: BLE001
+                pass
+        except ImportError:
+            pass
+    from playwright.sync_api import sync_playwright as _playwright
+
+    return _playwright().start(), "playwright"
+
+
+def _win_create_no_window() -> int:
+    """Windows CREATE_NO_WINDOW：子进程不闪控制台窗口。"""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+
+
+def _run_powershell_hidden(script: str, *, timeout: int = 15, text: bool = False):
+    """静默跑一段 PowerShell（无窗口、无 Profile）。失败抛出原异常。"""
+    args = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
+    ]
+    kwargs = {
+        "args": args,
+        "capture_output": True,
+        "timeout": timeout,
+    }
+    if text:
+        kwargs["text"] = True
+    if os.name == "nt":
+        kwargs["creationflags"] = _win_create_no_window()
+        # 额外兜底：隐藏窗口
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kwargs["startupinfo"] = si
+    return subprocess.run(**kwargs)
+
+
+class LocalCollector:
+    def __init__(self, profiles_root: str, log, failures_root: str | None = None):
+        self.profiles_root = profiles_root
+        self.failures_root = failures_root or os.path.join(
+            os.path.dirname(os.path.abspath(profiles_root)), "failures"
+        )
+        self.log = log
+        self.last_diagnostic = ""
+
+    # ---- 档案与登录态 ----
+    def profile_dir(self, platform: str) -> str:
+        path = os.path.join(self.profiles_root, re.sub(r"[^A-Za-z0-9_-]", "_", platform or "default"))
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def login_flag(self, platform: str) -> str:
+        return os.path.join(self.profile_dir(platform), "answerbit_login.flag")
+
+    def is_logged_in(self, platform: str) -> bool:
+        return os.path.isfile(self.login_flag(platform))
+
+    def mark_logged_in(self, platform: str) -> None:
+        with open(self.login_flag(platform), "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def clear_login_flag(self, platform: str) -> None:
+        """登录态失效时只摘标记，保留 profile 方便用户重新登录。"""
+        try:
+            os.remove(self.login_flag(platform))
+        except FileNotFoundError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def clear_platform(self, platform: str) -> None:
+        import shutil
+
+        path = self.profile_dir(platform)
+        shutil.rmtree(path, ignore_errors=True)
+
+    # ---- 选择器 ----
+    @staticmethod
+    def selectors_for(cfg: dict) -> dict:
+        """平台预设 + 服务端配置。
+
+        旧版服务端只会下发 DEFAULT_SELECTORS（如 answer=main），不能让它覆盖
+        桌面端针对元宝等平台的新预设；空值和默认值都视为“未定制”。
+        """
+        code = (cfg.get("code") or "").strip()
+        preset = PLATFORM_SELECTORS.get(code, {})
+        merged = {**DEFAULT_SELECTORS, **preset}
+        for key, value in (cfg.get("selectors") or {}).items():
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            if key in preset and value == DEFAULT_SELECTORS.get(key):
+                continue
+            merged[key] = value
+        return merged
+
+    @staticmethod
+    def chat_url_for(cfg: dict) -> str:
+        """千问统一走 www.qianwen.com，兼容旧服务端下发的重定向地址。"""
+        code = (cfg.get("code") or "").strip()
+        url = (cfg.get("chat_url") or "").strip()
+        low = url.lower()
+        if (code == "qwen" or "qianwen.com" in low
+                or "tongyi.com/qianwen" in low or "chat.qwen.ai" in low):
+            return QWEN_CHAT_URL
+        return url
+
+    @staticmethod
+    def answer_selectors(sel: dict) -> list[str]:
+        configured = (sel.get("answer") or "").strip()
+        candidates = sel.get("answer_candidates") or []
+        if isinstance(candidates, str):
+            candidates = [candidates]
+        merged = [configured, *candidates, *ANSWER_FALLBACKS]
+        return [s for s in dict.fromkeys(merged) if s and s.strip()]
+
+    @classmethod
+    def specific_answer_selectors(cls, sel: dict) -> list[str]:
+        """明确回答区选择器；main/body 等泛容器不参与新回答判定。"""
+        return [s for s in cls.answer_selectors(sel) if s not in GENERIC_CONTAINERS]
+
+    # ---- 浏览器启动 ----
+    def launch_context(self, pw, platform: str, headless: bool = False,
+                       *, for_login: bool = False):
+        """真实 Chrome / Edge 优先；都没有才退回内置 Chromium。
+
+        for_login=True：不加 stealth 脚本，并阻止 AutomationControlled 黄条（仅作 CDP 回退路径）。
+        采集流程仍走默认反检测注入。
+        """
+        profile = self.profile_dir(platform)
+        args = ["--lang=zh-CN"]
+        if for_login:
+            args.append("--disable-blink-features=IdleDetection")
+        common = dict(
+            user_data_dir=profile,
+            headless=headless,
+            no_viewport=True,
+            locale="zh-CN",
+            args=args,
+            ignore_default_args=["--enable-automation"],
+            chromium_sandbox=chromium_sandbox_enabled(),
+        )
+        last = None
+        for channel in ("chrome", "msedge"):
+            try:
+                ctx = pw.chromium.launch_persistent_context(channel=channel, **common)
+                if not for_login:
+                    self._stealth(ctx)
+                return ctx
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                self.log(f"启动 {channel} 失败：{str(exc)[:120]}")
+        try:
+            ctx = pw.chromium.launch_persistent_context(**common)
+            if not for_login:
+                self._stealth(ctx)
+            return ctx
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"无法启动本机浏览器（请先安装 Chrome 或 Edge）：{str(last or exc)[:200]}"
+            ) from exc
+
+    @staticmethod
+    def _stealth(ctx) -> None:
+        """基础自动化标记清理；patchright 级别的补丁后续可替换进来。"""
+        try:
+            ctx.add_init_script(
+                """
+                try {
+                  Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                } catch (e) {}
+                """
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---- 系统浏览器（登录用，不走 CDP） ----
+    @staticmethod
+    def _system_browser_candidates() -> list[tuple[str, str]]:
+        """返回 (可执行文件, 名称) 列表，Chrome 优先。"""
+        local = os.environ.get("LOCALAPPDATA", "")
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        pairs = [
+            (os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"), "Chrome"),
+            (os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"), "Chrome"),
+            (os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"), "Chrome"),
+            (os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"), "Edge"),
+            (os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"), "Edge"),
+            (os.path.join(local, "Microsoft", "Edge", "Application", "msedge.exe"), "Edge"),
+        ]
+        out = []
+        seen = set()
+        for exe, label in pairs:
+            key = os.path.normcase(os.path.abspath(exe)) if exe else ""
+            if exe and key not in seen and os.path.isfile(exe):
+                seen.add(key)
+                out.append((exe, label))
+        return out
+
+    def spawn_system_browser(self, platform: str, url: str):
+        """无 CDP 拉起系统 Chrome/Edge，写入同一 user-data-dir，供真人点「获取验证码」。"""
+        candidates = self._system_browser_candidates()
+        if not candidates:
+            return None, ""
+        profile = self.profile_dir(platform)
+        self.kill_profile_browsers()
+        time.sleep(0.8)
+        last_err = None
+        for exe, label in candidates:
+            args = [
+                exe,
+                f"--user-data-dir={profile}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-features=TranslateUI",
+                "--new-window",
+                url,
+            ]
+            try:
+                creationflags = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    if os.name == "nt" else 0
+                )
+                proc = subprocess.Popen(
+                    args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                return proc, label
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                self.log(f"启动系统 {label} 失败：{str(exc)[:120]}")
+        if last_err:
+            self.log(f"系统浏览器均启动失败：{str(last_err)[:160]}")
+        return None, ""
+
+    def kill_profile_browsers(self) -> None:
+        """关掉命令行里带本组件 profiles 目录的 Chrome/Edge（含无 CDP 登录窗）。"""
+        if os.name != "nt":
+            return
+        marker = os.path.abspath(self.profiles_root).replace("'", "''")
+        script = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe') "
+            f"-and $_.CommandLine -like '*{marker}*' }} | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        )
+        try:
+            _run_powershell_hidden(script, timeout=15)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def profile_browser_running(self) -> bool:
+        """是否还有占用本组件 profiles 目录的 Chrome/Edge。"""
+        if os.name != "nt":
+            return False
+        marker = os.path.abspath(self.profiles_root).replace("'", "''")
+        script = (
+            "$p = Get-CimInstance Win32_Process | "
+            "Where-Object { ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe') "
+            f"-and $_.CommandLine -like '*{marker}*' }}; "
+            "if ($p) { '1' } else { '0' }"
+        )
+        try:
+            proc = _run_powershell_hidden(script, timeout=15, text=True)
+            return "1" in (proc.stdout or "")
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _visible_input_locator(scope, target: str, wait_ms: int = 1000):
+        """返回第一个可见且可用的匹配节点；避免 skeleton/隐藏模板占用 .first。"""
+        deadline = time.time() + max(0, wait_ms) / 1000
+        while True:
+            try:
+                loc = scope.locator(target)
+                for idx in range(min(loc.count(), 8)):
+                    node = loc.nth(idx)
+                    if node.is_visible() and node.is_enabled():
+                        return node
+            except Exception:  # noqa: BLE001
+                pass
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.1)
+
+    def _open_login_ui(self, page, cfg: dict) -> bool:
+        """尽力点开登录入口（右上角「登录」/平台 login_indicator），方便用户继续扫码或输账号。"""
+        sel = self.selectors_for(cfg)
+        candidates = []
+        indicator = (sel.get("login_indicator") or "").strip()
+        if indicator:
+            candidates.extend([part.strip() for part in indicator.split(",") if part.strip()])
+        candidates.extend([
+            'header button:has-text("登录")',
+            'button:has-text("登录")',
+            'a:has-text("登录")',
+            '[class*="login"] >> text=/^登录$/',
+            'text=/^登录$/',
+        ])
+        seen = set()
+        for target in candidates:
+            if not target or target in seen:
+                continue
+            seen.add(target)
+            try:
+                loc = page.locator(target)
+                total = loc.count()
+            except Exception:  # noqa: BLE001
+                continue
+            for idx in range(min(total, 6)):
+                try:
+                    node = loc.nth(idx)
+                    if not node.is_visible():
+                        continue
+                    box = node.bounding_box()
+                    if (not box or box.get("width", 0) < 8
+                            or box.get("height", 0) < 8):
+                        continue
+                    node.click(timeout=4000)
+                    time.sleep(0.6)
+                    return True
+                except Exception:  # noqa: BLE001
+                    continue
+        return False
+
+    def _verify_saved_login(self, cfg: dict, where: str = "保存登录时") -> None:
+        """系统浏览器登录后，用短生命周期 CDP 会话校验档案是否已登录。"""
+        pw, flavor = start_playwright(prefer_patchright=False)
+        self.log(f"校验登录态驱动：{flavor}")
+        ctx = None
+        try:
+            code = cfg["code"]
+            target_url = self.chat_url_for(cfg)
+            ctx = self.launch_context(pw, code, headless=False, for_login=True)
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            self.ensure_page_ready(
+                page, cfg, timeout=int(cfg.get("ready_timeout") or 20),
+                initial_url=target_url,
+            )
+            self.verify_login(page, cfg, where)
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 登录 ----
+    def login(self, cfg: dict, save_event, stop_event, timeout: int = 600) -> None:
+        """打开本机浏览器供用户登录。
+
+        优先：无 CDP 的系统 Chrome/Edge（同一 user-data-dir）。阿里系在自动化/CDP
+        窗口里常禁用「获取验证码」，真人系统浏览器不受影响。
+        回退：stock Playwright（不用 patchright）+ for_login 启动参数。
+        """
+        cfg = {**cfg, "chat_url": self.chat_url_for(cfg)}
+        code = cfg["code"]
+        name = cfg.get("name") or code
+        target_url = cfg.get("chat_url") or ""
+        self.profile_dir(code)
+        deadline = time.time() + timeout
+
+        proc, browser_label = self.spawn_system_browser(code, target_url)
+        if proc is not None:
+            self.log(
+                f"已用系统 {browser_label} 打开 {name}（非自动化控制）：请点击「登录」后"
+                "正常获取验证码/扫码；完成后回小组件点「我已登录，保存」"
+            )
+            try:
+                next_alive_check = 0.0
+                while time.time() < deadline:
+                    if stop_event.is_set():
+                        raise RuntimeError("已取消登录")
+                    if save_event.wait(1.0):
+                        break
+                    now = time.time()
+                    if now < next_alive_check:
+                        continue
+                    next_alive_check = now + 5.0
+                    launcher_dead = proc.poll() is not None
+                    alive = self.profile_browser_running()
+                    if launcher_dead and not alive:
+                        raise RuntimeError("浏览器窗口被关闭，登录未保存，请重新登录")
+                else:
+                    raise RuntimeError("等待登录超时（10 分钟）：请重新点「去登录」")
+                self.log("正在保存登录态…")
+                self.kill_profile_browsers()
+                time.sleep(1.2)
+                self._verify_saved_login(cfg, where="保存登录时")
+                self.mark_logged_in(code)
+                self.log(f"{name} 登录态已验证并保存到本机（不会上传服务器）")
+            except LoginExpiredError:
+                self.clear_login_flag(code)
+                raise
+            finally:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.kill_profile_browsers()
+            return
+
+        self.log("未找到系统 Chrome/Edge，回退为组件内浏览器（验证码可能仍不可点）")
+        pw, flavor = start_playwright(prefer_patchright=False)
+        self.log(f"浏览器驱动：{flavor}（登录模式）")
+        ctx = None
+        try:
+            ctx = self.launch_context(pw, code, headless=False, for_login=True)
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            nav_started = time.time()
+            page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            dom_ms = int((time.time() - nav_started) * 1000)
+            # 登录窗口不能只看到 HTML 骨架就提示“已打开”：必须等输入框可交互
+            self.ensure_page_ready(
+                page, cfg, timeout=int(cfg.get("ready_timeout") or 20),
+                initial_url=target_url, dom_ms=dom_ms,
+            )
+            try:
+                page.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.8)
+            opened = False
+            try:
+                opened = self._open_login_ui(page, cfg)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"{name} 自动打开登录入口失败：{str(exc)[:120]}")
+            if opened:
+                self.log(
+                    f"已打开 {name} 登录入口：若「获取验证码」点不了，请安装 Chrome 后重试；"
+                    "也可改用右侧扫码。完成后回小组件点「我已登录，保存」"
+                )
+            else:
+                self.log(
+                    f"已打开 {name}：请点击「登录」。若验证码按钮无效请改用扫码或安装 Chrome。"
+                )
+            while time.time() < deadline:
+                if stop_event.is_set():
+                    raise RuntimeError("已取消登录")
+                if save_event.wait(1.0):
+                    break
+                try:
+                    if page.is_closed():
+                        raise RuntimeError("浏览器窗口被关闭，登录未保存，请重新登录")
+                    pages = list(ctx.pages)
+                except RuntimeError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        "浏览器窗口被关闭，登录未保存，请重新登录"
+                    ) from exc
+                if not pages:
+                    raise RuntimeError("浏览器窗口被关闭，登录未保存，请重新登录")
+            else:
+                raise RuntimeError("等待登录超时（10 分钟）：请重新点「去登录」")
+            self.log("正在保存登录态…")
+            # 标记文件不能当作登录成功的证明：保存前必须在当前页面验证一次
+            self.verify_login(page, cfg, "保存登录时")
+            try:
+                ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
+            ctx = None
+            self.mark_logged_in(code)
+            self.log(f"{name} 登录态已验证并保存到本机（不会上传服务器）")
+        except LoginExpiredError:
+            self.clear_login_flag(code)
+            raise
+        except Exception:
+            # 页面初始化/网络/浏览器启动失败不清登录标记，避免误删有效档案
+            raise
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def preflight_login(self, cfg: dict, *, ready_timeout: int = 12) -> None:
+        """开跑前轻量校验：短超时打开对话页并 verify_login。
+
+        只证明当前档案还能进对话页；失败抛 LoginExpiredError（由调用方清标记）。
+        """
+        code = (cfg.get("code") or "").strip()
+        name = cfg.get("name") or code or "平台"
+        target_url = self.chat_url_for(cfg)
+        if not target_url:
+            raise LoginExpiredError(f"开跑前校验失败：{name} 未配置对话页地址")
+        pw, flavor = start_playwright(prefer_patchright=True)
+        ctx = None
+        try:
+            self.log(f"开跑前校验 {name}（{flavor}，超时 {ready_timeout}s）…")
+            ctx = self.launch_context(pw, code, headless=False)
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                self.ensure_page_ready(
+                    page, cfg, timeout=ready_timeout, initial_url=target_url,
+                )
+            except (PageReadyTimeout, PageInitTimeout) as exc:
+                raise LoginExpiredError(
+                    f"开跑前校验失败：{name} 页面未就绪，请重新登录该平台"
+                ) from exc
+            self.verify_login(page, cfg, "开跑前校验")
+            self.log(f"  ✓ {name} 登录态有效")
+        except (CaptchaError, LoginExpiredError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise LoginExpiredError(
+                f"开跑前校验失败：{name}（{type(exc).__name__}: {exc}）"
+            ) from exc
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 单条提问 ----
+    def ask(self, page, cfg: dict, text: str, first: bool = False, phase_cb=None) -> tuple[str, list[str]]:
+        cfg = {**cfg, "chat_url": self.chat_url_for(cfg)}
+        sel = self.selectors_for(cfg)
+        target_url = cfg.get("chat_url") or ""
+        ready_timeout = int(cfg.get("ready_timeout") or 20)
+        started = time.time()
+        phase = "typing"
+
+        def set_phase(name: str) -> None:
+            nonlocal phase
+            phase = name
+            if phase_cb:
+                try:
+                    phase_cb(name)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        try:
+            if first:
+                nav_started = time.time()
+                page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+                dom_ms = int((time.time() - nav_started) * 1000)
+                self.ensure_page_ready(
+                    page, cfg, timeout=ready_timeout,
+                    initial_url=target_url, dom_ms=dom_ms,
+                )
+            else:
+                if not self._new_chat(page, sel):
+                    nav_started = time.time()
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+                    dom_ms = int((time.time() - nav_started) * 1000)
+                    self.ensure_page_ready(
+                        page, cfg, timeout=ready_timeout,
+                        initial_url=target_url, dom_ms=dom_ms,
+                    )
+                else:
+                    # 新建会话不重新导航，但仍要等输入框真正可交互
+                    self.ensure_page_ready(
+                        page, cfg, timeout=ready_timeout,
+                        initial_url=page.url, dom_ms=None,
+                    )
+
+            self._check_captcha(page, "打开对话页时")
+            self.verify_login(page, cfg, "采集前")
+
+            # 发送前记录“旧回答”快照：后面只认新增节点/文本变化，
+            # 避免把上一轮回答当成这一轮的结果。
+            set_phase("typing")
+            snap = self._snapshot(page, sel)
+
+            self._fill_input(page, sel, text)
+            time.sleep(random.uniform(0.8, 2.4))
+            self._send(page, sel)
+            set_phase("waiting_answer")
+            self._wait_answer(page, sel, int(cfg.get("timeout") or 120), snap, text)
+            self._check_captcha(page, "抓取回答时")
+
+            answer = self._extract_answer(page, sel, text, snap)
+            if not answer:
+                raise RuntimeError(
+                    "未抓到本轮新回答正文（页面改版或选择器失效）；"
+                    "已保留发送前快照，不会回退读取上一轮回答"
+                )
+            links = self._harvest_links(page, sel)
+            return answer, links
+        except Exception as exc:
+            existing = (getattr(exc, "diagnostic_dir", "") or "").strip()
+            if existing:
+                raise
+            diag = self._save_failure_bundle(page, cfg, sel, text, exc, started, phase)
+            if diag:
+                try:
+                    exc.diagnostic_dir = diag  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pass
+                self.log(f"失败诊断包已保存：{diag}")
+            raise
+
+    # ---- 页面交互 ----
+    def _new_chat(self, page, sel: dict) -> bool:
+        target = (sel.get("new_chat") or "").strip()
+        if not target:
+            return False
+        try:
+            loc = page.locator(target).first
+            loc.wait_for(state="visible", timeout=6000)
+            self._human_click(page, loc)
+            time.sleep(random.uniform(0.6, 1.8))
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _human_click(page, loc) -> None:
+        try:
+            box = loc.bounding_box()
+        except Exception:  # noqa: BLE001
+            box = None
+        if box and box.get("width") and box.get("height"):
+            x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
+            y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
+            page.mouse.move(x, y, steps=random.randint(6, 16))
+            time.sleep(random.uniform(0.08, 0.35))
+            page.mouse.click(x, y)
+        else:
+            loc.click()
+
+    def _fill_input(self, page, sel: dict, text: str) -> None:
+        tried = []
+        for target in dict.fromkeys([sel.get("input") or "", "textarea", '[contenteditable="true"]']):
+            if not target:
+                continue
+            tried.append(target)
+            editable = "contenteditable" in target
+            try:
+                loc = self._visible_input_locator(page, target, wait_ms=2000)
+                if loc is None:
+                    continue
+                try:
+                    editable = bool(loc.evaluate(
+                        "el => !!el.isContentEditable || "
+                        "el.getAttribute('contenteditable') === 'true'"
+                    ))
+                except Exception:  # noqa: BLE001
+                    pass
+                self._human_click(page, loc)
+                time.sleep(random.uniform(0.2, 0.6))
+                if editable:
+                    page.keyboard.press("Control+A")
+                    page.keyboard.press("Backspace")
+                    self._type_chunks(page, text)
+                else:
+                    loc.fill("")
+                    self._type_chunks(page, text, locator=loc)
+                # 少数富文本编辑器不吃合成键盘事件：输入为空/明显缺失时退回整段插入
+                current = self._read_input(loc, editable)
+                if len((current or "").strip()) < max(1, len((text or "").strip()) // 2):
+                    if editable:
+                        page.keyboard.press("Control+A")
+                        page.keyboard.press("Backspace")
+                        page.keyboard.insert_text(text)
+                    else:
+                        loc.fill(text)
+                    self.log("逐字输入未完全生效，已改用整段输入")
+                return
+            except Exception:  # noqa: BLE001
+                continue
+        raise RuntimeError(
+            f"未找到输入框（试过 {', '.join(tried)}），请在平台配置的 selectors.input 里补齐"
+        )
+
+    @staticmethod
+    def _read_input(loc, editable: bool) -> str:
+        try:
+            return loc.inner_text(timeout=2000) if editable else loc.input_value(timeout=2000)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _type_chunks(self, page, text: str, locator=None) -> None:
+        """逐字输入 + 分段停顿，比 insert_text 的瞬时粘贴更像真人。"""
+        text = text or ""
+        chunks = [text]
+        if len(text) > 60:
+            parts = [p for p in re.split(r"(?<=[，。！？；,.!?;])", text) if p]
+            chunks, buf = [], ""
+            for part in parts:
+                buf += part
+                if len(buf) >= max(18, len(text) // 3):
+                    chunks.append(buf)
+                    buf = ""
+            if buf:
+                chunks.append(buf)
+            if not chunks:
+                chunks = [text]
+        for idx, chunk in enumerate(chunks):
+            delay = random.randint(35, 95)
+            try:
+                if locator is not None:
+                    locator.press_sequentially(chunk, delay=delay)
+                else:
+                    page.keyboard.type(chunk, delay=delay)
+            except Exception:  # noqa: BLE001
+                page.keyboard.insert_text(chunk)
+            if idx < len(chunks) - 1:
+                time.sleep(random.uniform(0.5, 1.5))
+
+    def _send(self, page, sel: dict) -> None:
+        target = (sel.get("send") or "").strip()
+        if target:
+            try:
+                loc = page.locator(target).first
+                loc.wait_for(state="visible", timeout=5000)
+                self._human_click(page, loc)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(random.uniform(0.2, 0.6))
+        page.keyboard.press("Enter")
+
+    # ---- 风控 / 登录态检测 ----
+    def _check_captcha(self, page, where: str) -> None:
+        try:
+            srcs = page.evaluate(VISIBLE_IFRAMES_JS) or []
+        except Exception:  # noqa: BLE001
+            srcs = []
+        for src in srcs:
+            low = (src or "").lower()
+            if any(h in low for h in CAPTCHA_URL_HINTS):
+                raise CaptchaError(f"{where}触发了平台风控（检测到可见的验证弹窗）")
+        seen = set()
+        for frame in page.frames:
+            try:
+                url = frame.url or ""
+            except Exception:  # noqa: BLE001
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            try:
+                body = frame.inner_text("body", timeout=1500)
+            except Exception:  # noqa: BLE001
+                continue
+            hit = next((kw for kw in CAPTCHA_KEYWORDS if kw in body), None)
+            if hit:
+                raise CaptchaError(f"{where}触发了平台风控（检测到「{hit}」）")
+
+    def _check_login(self, page, sel: dict) -> None:
+        indicator = (sel.get("login_indicator") or "").strip()
+        if not indicator:
+            return
+        try:
+            loc = page.locator(indicator)
+            for idx in range(min(max(loc.count(), 0), 8)):
+                try:
+                    if loc.nth(idx).is_visible():
+                        raise LoginExpiredError(
+                            "登录态已失效（页面处于未登录状态），请先在小组件里重新登录该平台"
+                        )
+                except LoginExpiredError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    continue
+        except LoginExpiredError:
+            raise
+        except Exception:  # noqa: BLE001
+            return
+
+    def _input_available(self, page, sel: dict) -> bool:
+        for target in dict.fromkeys([sel.get("input") or "", "textarea", '[contenteditable="true"]']):
+            if not target:
+                continue
+            if self._visible_input_locator(page, target) is not None:
+                return True
+        return False
+
+    def verify_login(self, page, cfg: dict, where: str = "采集前") -> dict:
+        """真实登录态校验：未登录标记 + 输入框可用性，flag 文件不作为证明。"""
+        sel = self.selectors_for(cfg)
+        self._check_captcha(page, where)
+        self._check_login(page, sel)
+        if not self._input_available(page, sel):
+            raise LoginExpiredError(
+                f"{where}未检测到可用输入框，登录态可能已失效，请在小组件里重新登录"
+            )
+        return sel
+
+    # ---- 页面就绪（千问骨架屏） ----
+    @staticmethod
+    def _ready_input_targets(sel: dict) -> list[str]:
+        return [
+            s for s in dict.fromkeys(
+                [sel.get("input") or "", "textarea", '[contenteditable="true"]']
+            ) if s
+        ]
+
+    @staticmethod
+    def _qwen_prompt_hit(page, input_targets: list[str]) -> bool:
+        """“向千问提问”是千问 SPA 完成渲染的辅助锚点；仅用于诊断，不作为硬条件。"""
+        try:
+            if page.get_by_text("向千问提问", exact=False).count() > 0:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        for target in input_targets:
+            try:
+                loc = page.locator(target)
+                for idx in range(min(loc.count(), 6)):
+                    node = loc.nth(idx)
+                    if not node.is_visible():
+                        continue
+                    for attr in ("placeholder", "aria-label", "data-placeholder"):
+                        value = node.get_attribute(attr) or ""
+                        if "向千问提问" in value:
+                            return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    def wait_ready(self, page, cfg: dict, timeout: int = 20) -> dict:
+        """等待页面真正可交互（输入框可见），不再依赖固定 sleep。
+
+        千问额外检查“向千问提问”渲染锚点，仅记录是否命中，不因缺失而失败。
+        超时抛 PageReadyTimeout，调用方决定是否刷新重试。
+        """
+        started = time.time()
+        code = (cfg.get("code") or "").strip()
+        chat_url = self.chat_url_for(cfg)
+        is_qwen = (
+            code == "qwen"
+            or "qianwen.com" in chat_url.lower()
+            or "tongyi.com" in chat_url.lower()
+        )
+        sel = self.selectors_for(cfg)
+        input_targets = self._ready_input_targets(sel)
+        deadline = started + max(1, int(timeout))
+        last_url = ""
+        while time.time() < deadline:
+            try:
+                if page.is_closed():
+                    raise PageReadyTimeout("页面已关闭，无法等待输入框")
+                last_url = page.url
+            except PageReadyTimeout:
+                raise
+            except Exception:  # noqa: BLE001
+                last_url = ""
+            for scope in self._answer_scopes(page):
+                for target in input_targets:
+                    if self._visible_input_locator(scope, target) is not None:
+                        prompt_hit = (
+                            self._qwen_prompt_hit(page, input_targets)
+                            if is_qwen else False
+                        )
+                        return {
+                            "initial_url": "",
+                            "final_url": last_url,
+                            "dom_ms": None,
+                            "input_wait_ms": int((time.time() - started) * 1000),
+                            "prompt_hit": prompt_hit,
+                            "retries": 0,
+                        }
+            time.sleep(0.25)
+        raise PageReadyTimeout(
+            f"{code or '平台'} 页面初始化超时（{int(timeout)} 秒）："
+            f"输入框未出现，当前 URL：{last_url or '-'}"
+        )
+
+    @staticmethod
+    def _ready_log_line(code: str, info: dict) -> str:
+        parts = [
+            f"[{code}] 页面就绪",
+            f"最终 URL：{info.get('final_url') or '-'}",
+            f"DOMContentLoaded：{info.get('dom_ms') if info.get('dom_ms') is not None else '-'}ms",
+            f"输入框等待：{info.get('input_wait_ms', 0)}ms",
+            f"命中“向千问提问”：{'是' if info.get('prompt_hit') else '否'}",
+            f"重试次数：{info.get('retries', 0)}",
+        ]
+        return "；".join(parts)
+
+    def ensure_page_ready(self, page, cfg: dict, timeout: int = 20,
+                          initial_url: str = "", dom_ms: int | None = None) -> dict:
+        """等待页面就绪；千问骨架屏超时后最多导航重试 2 次，仍失败则保存诊断包。"""
+        code = (cfg.get("code") or "").strip()
+        chat_url = self.chat_url_for(cfg)
+        is_qwen = (
+            code == "qwen"
+            or "qianwen.com" in chat_url.lower()
+            or "tongyi.com" in chat_url.lower()
+        )
+        started = time.time()
+        self.log(
+            f"[{code}] 初始 URL：{initial_url or 'about:blank'}；"
+            f"DOMContentLoaded：{dom_ms if dom_ms is not None else '-'}ms"
+        )
+        try:
+            info = self.wait_ready(page, cfg, timeout=timeout)
+        except PageReadyTimeout as first:
+            self.log(f"[{code}] 页面未就绪：{first}")
+            try:
+                self._last_selector_counts = self._count_selectors(page)
+            except Exception:  # noqa: BLE001
+                pass
+            if not is_qwen:
+                diag = self._save_failure_bundle(
+                    page, cfg, self.selectors_for(cfg), "", first, started, "page_ready"
+                )
+                if diag:
+                    try:
+                        first.diagnostic_dir = diag  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.log(f"[{code}] 页面就绪失败诊断包：{diag}")
+                raise
+            max_retries = 2
+            last_nav_ms = 0
+            info = None
+            for attempt in range(1, max_retries + 1):
+                self.log(
+                    f"[{code}] 千问疑似骨架屏，导航到 {QWEN_CHAT_URL}后重试"
+                    f"（{attempt}/{max_retries}，每次最多 {timeout} 秒）…"
+                )
+                nav_started = time.time()
+                try:
+                    page.goto(QWEN_CHAT_URL, wait_until="domcontentloaded", timeout=30000)
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"[{code}] 导航失败：{exc}")
+                    try:
+                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                    except Exception as reload_exc:  # noqa: BLE001
+                        self.log(f"[{code}] 刷新失败：{reload_exc}")
+                last_nav_ms = int((time.time() - nav_started) * 1000)
+                try:
+                    info = self.wait_ready(page, cfg, timeout=timeout)
+                    info["retries"] = attempt
+                    info["dom_ms"] = last_nav_ms
+                    info["initial_url"] = initial_url
+                    self.log(self._ready_log_line(code, info))
+                    return info
+                except PageReadyTimeout as retry_err:
+                    self.log(f"[{code}] 第 {attempt} 次重试仍未就绪：{retry_err}")
+            final_url = ""
+            try:
+                final_url = page.url
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._last_selector_counts = self._count_selectors(page)
+            except Exception:  # noqa: BLE001
+                pass
+            diag = self._save_failure_bundle(
+                page, cfg, self.selectors_for(cfg), "", PageInitTimeout("千问页面初始化超时"),
+                started, "page_ready",
+            )
+            shot = os.path.join(diag, "screenshot.png") if diag else ""
+            if shot and not os.path.isfile(shot):
+                shot = ""
+            msg = f"千问页面初始化超时（已导航重试 {max_retries} 次，当前 URL：{final_url or '-'}）"
+            if diag:
+                msg += f"；诊断包：{diag}"
+            exc = PageInitTimeout(msg)
+            if diag:
+                try:
+                    exc.diagnostic_dir = diag  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pass
+            self.log(
+                f"[{code}] 千问页面初始化超时；最终 URL：{final_url or '-'}；"
+                f"截图：{shot or '未生成'}；诊断包：{diag or '保存失败'}"
+            )
+            raise exc
+        info["initial_url"] = initial_url
+        info["dom_ms"] = dom_ms
+        info["retries"] = 0
+        self.log(self._ready_log_line(code, info))
+        return info
+
+    # ---- 回答等待与提取 ----
+    def _answer_scopes(self, page):
+        scopes = [page]
+        try:
+            frames = list(page.frames)
+        except Exception:  # noqa: BLE001
+            return scopes
+        for frame in frames:
+            try:
+                if frame == page.main_frame:
+                    continue
+                url = frame.url or ""
+            except Exception:  # noqa: BLE001
+                continue
+            if "/chat/" in url or "/chat" in url.rstrip("/"):
+                scopes.append(frame)
+        return scopes
+
+    def _scope_list(self, page):
+        return list(enumerate(self._answer_scopes(page)))
+
+    @staticmethod
+    def _count(scope, target: str) -> int:
+        try:
+            return scope.locator(target).count()
+        except Exception:  # noqa: BLE001
+            return 0
+
+    @staticmethod
+    def _node_text(scope, target: str, idx: int, timeout: int = 2500) -> str:
+        try:
+            return scope.locator(target).nth(idx).inner_text(timeout=timeout) or ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _snapshot(self, page, sel: dict) -> dict:
+        """发送前快照：回答节点数量/最后一条文本 + 新消息锚点数量。
+
+        之后只认“数量增加”或“最后一条文本变化”的节点，避免把上一轮回答
+        当成这一轮结果。
+        """
+        snap = {"answers": {}, "activity": {}, "stop": 0}
+        scopes = self._scope_list(page)
+        answer_targets = self.specific_answer_selectors(sel)
+        for si, scope in scopes:
+            for target in answer_targets:
+                n = self._count(scope, target)
+                snap["answers"][(si, target)] = {
+                    "count": n,
+                    "last": self._node_text(scope, target, n - 1) if n else "",
+                }
+            for target in ACTIVITY_SELECTORS:
+                snap["activity"][(si, target)] = self._count(scope, target)
+        stop = (sel.get("stop") or "").strip()
+        if stop:
+            snap["stop"] = sum(self._count(scope, stop) for _, scope in scopes)
+        return snap
+
+    def _stop_generating(self, page, sel: dict, snap: dict) -> bool:
+        stop = (sel.get("stop") or "").strip()
+        if not stop:
+            return False
+        total = sum(self._count(scope, stop) for _, scope in self._scope_list(page))
+        return total > int(snap.get("stop") or 0)
+
+    def _activity_seen(self, page, sel: dict, snap: dict) -> bool:
+        scopes = self._scope_list(page)
+        for (si, target), info in snap["answers"].items():
+            if si >= len(scopes):
+                continue
+            scope = scopes[si][1]
+            total = self._count(scope, target)
+            if total > info["count"]:
+                return True
+            if total and total == info["count"]:
+                text = self._node_text(scope, target, total - 1)
+                # 单容器原地刷新时数量不变，但文本会变化（新旧回答长度不定）
+                if text and text != info["last"]:
+                    return True
+        for (si, target), before in snap["activity"].items():
+            if si >= len(scopes):
+                continue
+            if self._count(scopes[si][1], target) > before:
+                return True
+        return self._stop_generating(page, sel, snap)
+
+    @staticmethod
+    def _last_new_only(target: str) -> bool:
+        """通用消息容器（conv-item 等）同时包含提问和回答，只看最后一条。"""
+        low = (target or "").lower()
+        return (
+            ("conv-item" in low or "message-item" in low or "chat-item" in low)
+            and "markdown" not in low
+        )
+
+    @staticmethod
+    def _is_echo(text: str, query: str) -> bool:
+        q = re.sub(r"\s+", "", query or "")
+        t = re.sub(r"\s+", "", text or "")
+        if not q or not t:
+            return False
+        return t == q or (t.startswith(q) and len(t) <= len(q) + 8)
+
+    @staticmethod
+    def _is_user_node(scope, target: str, idx: int) -> bool:
+        """尽量排除用户提问节点，避免把提问当回答。
+
+        同时看自身和最多两层父节点的 class，覆盖 `.user-message > .markdown`
+        这类“用户消息内部才是回答选择器”的结构；只认 message/content/item
+        等消息语义，避免把 `user-logged-in` 这类页面状态误判为提问。
+        """
+        try:
+            classes = scope.locator(target).nth(idx).evaluate(
+                """el => {
+                  const out = [];
+                  let n = el;
+                  for (let i = 0; i < 3 && n; i++, n = n.parentElement) {
+                    out.push(String(n.className || ''));
+                  }
+                  return out.join(' ').toLowerCase();
+                }"""
+            ) or ""
+        except Exception:  # noqa: BLE001
+            return False
+        tokens = [t for t in re.split(r"[^a-z0-9]+", classes) if t]
+        if not tokens:
+            return False
+        if "human" in tokens:
+            return True
+        has_user = any(t in ("user", "question") for t in tokens)
+        has_msg = any(
+            ("message" in t) or ("content" in t) or ("item" in t) or ("question" in t)
+            for t in tokens
+        )
+        return has_user and has_msg
+
+    def _new_answer_len(self, page, sel: dict, snap: dict, query: str) -> int:
+        """只看本轮新增/变化的正文长度，用于判断流式输出是否稳定。"""
+        scopes = self._scope_list(page)
+        best = 0
+        for (si, target), info in snap["answers"].items():
+            if si >= len(scopes):
+                continue
+            scope = scopes[si][1]
+            total = self._count(scope, target)
+            if not total:
+                continue
+            before = int(info["count"])
+            if total > before:
+                indices = [total - 1] if self._last_new_only(target) else range(before, total)
+            elif total == before:
+                if self._node_text(scope, target, total - 1) == info["last"]:
+                    continue
+                indices = [total - 1]
+            else:
+                continue
+            for idx in indices:
+                if self._is_user_node(scope, target, idx):
+                    continue
+                cleaned = self._clean_answer(self._node_text(scope, target, idx), query)
+                if self._is_echo(cleaned, query):
+                    continue
+                best = max(best, len(cleaned))
+        if best:
+            return best
+        # 没有明确的回答区选择器时，退到“新增消息节点”（最后一条通常是回答）
+        for (si, target), before in snap["activity"].items():
+            if si >= len(scopes):
+                continue
+            scope = scopes[si][1]
+            total = self._count(scope, target)
+            if total <= before:
+                continue
+            # 新增消息里只有最后一条是当前回答，前面的通常是刚发出的提问
+            for idx in range(max(before, total - 1), total):
+                if self._is_user_node(scope, target, idx):
+                    continue
+                cleaned = self._clean_answer(self._node_text(scope, target, idx), query)
+                if self._is_echo(cleaned, query):
+                    continue
+                best = max(best, len(cleaned))
+        return best
+
+    def _wait_answer(self, page, sel: dict, timeout: int, snap: dict, query: str) -> None:
+        """等待本轮新回答：先 10–15 秒内必须看到新消息，再等停止按钮消失/文本稳定。"""
+        deadline = time.time() + max(20, timeout)
+        try:
+            activity_timeout = float(sel.get("activity_timeout") or 12)
+        except (TypeError, ValueError):
+            activity_timeout = 12.0
+        activity_timeout = min(15.0, max(5.0, activity_timeout))
+        activity_deadline = time.time() + activity_timeout
+        seen = False
+        last_len, stable_since = -1, time.time()
+        tick = 0
+        while time.time() < deadline:
+            time.sleep(1.0)
+            tick += 1
+            if tick % 3 == 0:
+                self._check_captcha(page, "发送提问后")
+            if not seen:
+                if self._stop_generating(page, sel, snap) or self._activity_seen(page, sel, snap):
+                    seen = True
+                elif time.time() >= activity_deadline:
+                    # 再查一次登录态：有未登录标记就报登录失效，否则报发送可疑
+                    self._check_login(page, sel)
+                    raise SendNotDetectedError(
+                        f"发送后 {int(activity_timeout)} 秒内未检测到新消息/新回答："
+                        "问题可能未发送，或登录态已失效，请重新登录后再试"
+                    )
+                if not seen:
+                    continue
+            if self._stop_generating(page, sel, snap):
+                last_len, stable_since = -1, time.time()
+                continue
+            cur = self._new_answer_len(page, sel, snap, query)
+            if cur > 0 and cur == last_len:
+                if time.time() - stable_since >= 2.5:
+                    return
+            else:
+                last_len, stable_since = cur, time.time()
+        cur = self._new_answer_len(page, sel, snap, query)
+        if cur > 0:
+            self.log(f"等待回答超过 {int(timeout)} 秒，已检测到新正文，按当前内容继续（可能不完整）")
+            return
+        raise AnswerTimeoutError(f"等待回答超时（{int(timeout)} 秒），未检测到本轮新回答正文")
+
+    def _clean_answer(self, text: str, query: str = "") -> str:
+        query = (query or "").strip()
+        kept = []
+        for raw in (text or "").splitlines():
+            line = raw.strip()
+            if not line or line in UI_CHROME_LABELS:
+                continue
+            if any(r.match(line) for r in UI_CHROME_RES):
+                continue
+            if query and line == query:
+                continue
+            kept.append(line)
+        return "\n".join(kept).strip()
+
+    def _extract_answer(self, page, sel: dict, query: str = "", snap: dict | None = None) -> str:
+        """提取本轮新回答；有快照时绝不回退读上一轮内容。"""
+        scopes = self._scope_list(page)
+        # 有发送前快照时只认明确回答区；main/body 这类泛容器会把整页导航当回答
+        selectors = self.specific_answer_selectors(sel) if snap is not None else self.answer_selectors(sel)
+        specific = [s for s in selectors if s not in GENERIC_CONTAINERS]
+        generic = [s for s in selectors if s in GENERIC_CONTAINERS]
+        best, best_score = "", -1.0
+        for si, scope in scopes:
+            for target in specific + generic:
+                info = (snap or {}).get("answers", {}).get((si, target))
+                try:
+                    loc = scope.locator(target)
+                    total = loc.count()
+                except Exception:  # noqa: BLE001
+                    continue
+                if not total:
+                    continue
+                before = int(info["count"]) if info else 0
+                if total > before:
+                    indices = [total - 1] if self._last_new_only(target) else range(before, total)
+                elif info is not None and total == before:
+                    if not total:
+                        continue
+                    if self._node_text(scope, target, total - 1) == info.get("last"):
+                        continue  # 还是发送前那条，跳过
+                    indices = [total - 1]
+                elif info is None:
+                    indices = range(max(0, total - 3), total)
+                else:
+                    continue
+                for idx in indices:
+                    if self._is_user_node(scope, target, idx):
+                        continue
+                    raw = self._node_text(scope, target, idx, timeout=6000)
+                    cleaned = self._clean_answer(raw, query)
+                    if len(cleaned) < 20 or self._is_echo(cleaned, query):
+                        continue
+                    dropped = max(0, len(raw.splitlines()) - len(cleaned.splitlines()))
+                    score = len(cleaned) / (1 + dropped * 0.8) + max(0, idx - before) * 0.5
+                    if score > best_score:
+                        best, best_score = cleaned, score
+        if best:
+            return best
+        # 最后兜底：新增消息节点（比 main 更精确，但仍排在回答区之后）
+        if snap:
+            for (si, target), before in snap.get("activity", {}).items():
+                if si >= len(scopes):
+                    continue
+                scope = scopes[si][1]
+                try:
+                    loc = scope.locator(target)
+                    total = loc.count()
+                except Exception:  # noqa: BLE001
+                    continue
+                if total <= before:
+                    continue
+                for idx in range(max(before, total - 1), total):
+                    if self._is_user_node(scope, target, idx):
+                        continue
+                    raw = self._node_text(scope, target, idx, timeout=6000)
+                    cleaned = self._clean_answer(raw, query)
+                    if len(cleaned) < 20 or self._is_echo(cleaned, query):
+                        continue
+                    score = len(cleaned) - 100  # 低于明确回答区
+                    if score > best_score:
+                        best, best_score = cleaned, score
+        return best
+
+    # ---- 失败诊断包 ----
+    def _selector_counts(self, page, sel: dict) -> dict:
+        targets = []
+        for key in ("new_chat", "input", "send", "login_indicator", "answer", "cite", "stop"):
+            value = sel.get(key)
+            if value:
+                targets.append((key, value))
+        for i, value in enumerate(sel.get("answer_candidates") or []):
+            if value:
+                targets.append((f"answer_candidates[{i}]", value))
+        scopes = self._answer_scopes(page)
+        out = {}
+        for label, target in targets:
+            out[label] = {
+                "selector": target,
+                "counts": [self._count(scope, target) for scope in scopes],
+            }
+        return {
+            "selectors": out,
+            "activity": {
+                target: [self._count(scope, target) for scope in scopes]
+                for target in ACTIVITY_SELECTORS
+            },
+        }
+
+    def _save_failure_bundle(self, page, cfg: dict, sel: dict, query: str,
+                             exc: Exception, started: float, phase: str) -> str:
+        """失败现场：截图 + HTML + meta.json + body 文本，便于远程定位。"""
+        try:
+            code = re.sub(r"[^A-Za-z0-9_-]", "_", cfg.get("code") or "platform") or "platform"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            base = f"{stamp}-{code}"
+            folder = os.path.join(self.failures_root, base)
+            suffix = 1
+            while os.path.exists(folder):
+                suffix += 1
+                folder = os.path.join(self.failures_root, f"{base}-{suffix}")
+            os.makedirs(folder, exist_ok=False)
+
+            meta = {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "platform": code,
+                "platform_name": cfg.get("name") or code,
+                "chat_url": cfg.get("chat_url") or "",
+                "url": "",
+                "query": query,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:2000],
+                "phase": phase,
+                "elapsed_seconds": round(time.time() - started, 2),
+                "browser_version": "",
+                "user_agent": "",
+                "selector_counts": {},
+            }
+            try:
+                meta["url"] = page.url
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                meta["user_agent"] = page.evaluate("() => navigator.userAgent") or ""
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                meta["browser_version"] = getattr(page.context.browser, "version", "") or ""
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                meta["selector_counts"] = self._selector_counts(page, sel)
+            except Exception as err:  # noqa: BLE001
+                meta["selector_counts"] = {"error": str(err)[:200]}
+            try:
+                page.screenshot(path=os.path.join(folder, "screenshot.png"), timeout=10000)
+            except Exception as err:  # noqa: BLE001
+                meta["screenshot_error"] = str(err)[:200]
+            try:
+                with open(os.path.join(folder, "page.html"), "w", encoding="utf-8") as f:
+                    f.write(page.content())
+            except Exception as err:  # noqa: BLE001
+                meta["html_error"] = str(err)[:200]
+            try:
+                body = page.inner_text("body", timeout=5000)
+                with open(os.path.join(folder, "body.txt"), "w", encoding="utf-8") as f:
+                    f.write(body[:300_000])
+            except Exception as err:  # noqa: BLE001
+                meta["body_error"] = str(err)[:200]
+            with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+
+            self.last_diagnostic = folder
+            return folder
+        except Exception as err:  # noqa: BLE001
+            try:
+                self.log(f"保存失败诊断包失败：{err}")
+            except Exception:  # noqa: BLE001
+                pass
+            return ""
+
+    def _harvest_links(self, page, sel: dict) -> list[str]:
+        links: list[str] = []
+        cite = (sel.get("cite") or "").strip()
+        if cite:
+            try:
+                links += page.eval_on_selector_all(
+                    cite, "els => els.map(e => e.href).filter(Boolean)"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        if sel.get("cite_expand"):
+            links += self._expand_citations(page)
+        try:
+            links += page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]'))
+                    .map(a => a.href).filter(h => h.startsWith('http'))"""
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        out, seen = [], set()
+        for url in links:
+            key = url.split("#")[0]
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(url)
+        return out[:200]
+
+    def _expand_citations(self, page) -> list[str]:
+        """展开「共参考 N 篇资料」面板并 hover 来源卡，触发引用链接渲染（千问）。"""
+        try:
+            trig = page.locator('span.cursor-pointer:has-text("篇资料")')
+            if trig.count():
+                trig.last.click(timeout=3000)
+                page.wait_for_timeout(1500)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cards = page.locator('[class*="link-title"]')
+            for i in range(min(cards.count(), 6)):
+                try:
+                    cards.nth(i).hover(timeout=1500)
+                    page.wait_for_timeout(300)
+                except Exception:  # noqa: BLE001
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            return page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]'))
+                    .map(a => a.href).filter(h => h.startsWith('http'))"""
+            )
+        except Exception:  # noqa: BLE001
+            return []

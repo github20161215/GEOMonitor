@@ -1,34 +1,52 @@
-__pycache__/
-*.py[cod]
-*.pyc
+# Local environment and secrets
 .env
 .env.*
 !.env.example
-*.db
-mysql-data*/
-crawl/api/*.json
-backend/sql/*dump*.sql
-
-# 密钥不入库
+backend/.env
+backend/.env.*
+!backend/.env.example
 .keys/
+*.pem
+*.key
+*.p12
+*.pfx
 
-# 本机运行数据与浏览器登录态
-backend/data/
+# Runtime data and logs
 data/
-crawl/qidian_profile_backup/
-crawl/screenshots/
-crawl/html/
-crawl/*.json
-crawl/*.png
-
-# 日志与导出
+backend/data/
+backend/*.log
 *.log
-exports/
+*.pid
 
-# 验收截图与生成证据
+# Database dumps contain production data and credentials.
+*.sql
+!backend/sql/schema.sql
+
+# Build products
+desktop/build/
+desktop/dist/
+desktop/_*/
+*.exe
+*.pkg
+*.spec.bak
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+node_modules/
+
+# Backups and temporary recovery copies
+*.bak
+*.bak-*
+_recovery/
+Ai-answerbit-from-server/
+RESTORE_NOTE_*
+
+# Local screenshots and imported snapshots
 _shot/
 _shots/
 screenshots/
-
-# 含运行数据/密钥快照的文档备份
-文档/备份/
+文档/
+crawl/
+tasks.md

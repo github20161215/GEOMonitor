@@ -21,6 +21,14 @@ LINK_PLATFORMS = [
 PLATFORM_LABEL: dict = {code: name for _, code, name in LINK_PLATFORMS}
 PLATFORM_LABEL["guanwang"] = "官网"
 
+# 内置 AI 采集平台：可在品牌下编辑配置，但平台代码不允许修改/删除。
+# 与 seed.py 的 seed_catalog 以及前端「分配采集设置」的来源判断保持一致。
+BUILTIN_AI_PLATFORM_CODES = (
+    "chatgpt", "claude", "deepseek", "doubao", "gemini",
+    "kimi", "perplexity", "qwen", "wenxin", "yuanbao",
+)
+BUILTIN_AI_PLATFORM_SET = set(BUILTIN_AI_PLATFORM_CODES)
+
 
 def platform_label(code_or_name: str) -> str:
     """code 或自由文本 → 展示名。已知 code 翻译成中文，其余原样返回（自定义平台名）。"""

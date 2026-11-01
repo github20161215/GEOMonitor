@@ -55,6 +55,13 @@
   .modal h3 { font-size: 15px; margin-bottom: 10px; }
   .modal p { font-size: 13px; color: #475569; line-height: 1.9; }
   .modal .ops { display: flex; gap: 10px; margin-top: 16px; justify-content: flex-end; }
+  .desk { border: 1px solid #dbeafe; background: linear-gradient(135deg, #eff6ff 0%, #f5f3ff 100%); }
+  .desk h2 { color: #1d4ed8; }
+  .desk p { font-size: 12.5px; color: #475569; line-height: 1.8; }
+  .desk .row { margin-top: 12px; flex-wrap: wrap; }
+  .desk .row .btn { flex: 1; min-width: 130px; }
+  .btn.ghost { background: transparent; border: 1px solid #cbd5e1; color: #475569; }
+  .dl-note { font-size: 11.5px; color: #64748b; margin-top: 10px; word-break: break-all; line-height: 1.7; }
 </style>
 </head>
 <body>
@@ -80,22 +87,142 @@ function getFingerprint() {
 }
 const TOKEN = new URLSearchParams(location.search).get("token");
 const FP = getFingerprint();
+const APP_ROOT_PATH = (() => {
+  const parts = location.pathname.split("/").filter(Boolean);
+  const appIndex = parts.lastIndexOf("app");
+  return appIndex > 0 ? "/" + parts.slice(0, appIndex).join("/") : "";
+})();
+const appUrl = url => url.startsWith("/") ? `${APP_ROOT_PATH}${url}` : url;
 let PLATFORMS = [];
 let LOGIN_POLL = null;
 let POLL = null;
 let COOLDOWN = { until: 0, allOk: false, timer: null };   // 风控冷却：按钮倒计时锁定
 let LAST_STATUS = null;  // 最近一次采集状态（弹窗收起后重新打开时回放）
+/* 部署能力：Docker 默认不带 Playwright/Patchright，服务器浏览器采集会不可用。
+   默认按可用处理，兼容没有 /capabilities 接口的旧版后端。 */
+let CAPABILITIES = { server_browser: { available: true, reason: "" }, desktop: { available: true } };
+const webAvailable = () => CAPABILITIES.server_browser?.available !== false;
+const desktopAvailable = () => CAPABILITIES.desktop?.available !== false;
+
+/* ---------- 桌面采集小组件入口（本机采集，降低平台风控） ---------- */
+const DESK_SEEN = "ab_desktop_prompt_seen";
+const PAGE_URL = location.href;
+
+function _copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  return new Promise((resolve, reject) => {
+    const t = document.createElement("textarea");
+    t.value = text; t.style.position = "fixed"; t.style.opacity = "0";
+    document.body.appendChild(t); t.select();
+    try { document.execCommand("copy"); resolve(); } catch (e) { reject(e); } finally { t.remove(); }
+  });
+}
+
+function copyPageLink() {
+  _copyText(PAGE_URL)
+    .then(() => alert("链接已复制，打开桌面小组件后粘贴即可"))
+    .catch(() => prompt("复制下面的链接：", PAGE_URL));
+}
+
+function showDeskPrompt() {
+  document.getElementById("deskMask")?.remove();
+  const mainBox = document.getElementById("main");
+  if (mainBox) mainBox.innerHTML = '<div class="card"><div class="err">请选择采集方式…</div></div>';
+  const web = webAvailable(), desk = desktopAvailable();
+  const reason = esc(CAPABILITIES.server_browser?.reason || "服务器未安装浏览器运行时");
+  const mask = document.createElement("div");
+  mask.className = "mask";
+  mask.id = "deskMask";
+  mask.innerHTML = `
+    <div class="modal wide" id="deskModal">
+      <h3>${web
+        ? '推荐使用「桌面采集小组件」 <span class="tag green">本机采集 · 更稳</span>'
+        : '请使用「桌面采集小组件」 <span class="tag green">本机采集</span>'}</h3>
+      ${web
+        ? '<p>网页版由<b>服务器浏览器</b>执行采集；桌面组件用<b>你自己的电脑、网络和账号</b>在本地执行，更接近真实用户，触发平台风控的概率更低。</p>'
+        : `<p>当前部署未启用服务器浏览器采集：<b>${reason}</b>，因此无法「继续用网页版」。请下载桌面组件，用你自己的电脑、网络和账号在本机完成本批任务。</p>`}
+      <p style="margin-top:8px">${desk
+        ? "下载后打开小组件，把本页链接粘贴进去，即可领取同一批采集任务。"
+        : `桌面组件安装包尚未发布，${web ? "当前可以继续用网页版。" : "请联系管理员发布安装包或启用服务器采集。"}`}</p>
+      <div class="ops">
+        ${desk
+          ? '<button class="btn primary" id="dlBtn">下载桌面组件</button>'
+          : '<button class="btn" disabled>安装包暂未发布</button>'}
+        ${web ? '<button class="btn ghost" id="webBtn">继续用网页版</button>' : ""}
+        ${!web && !desk ? '<button class="btn ghost" id="closeBtn">关闭</button>' : ""}
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector("#webBtn")?.addEventListener("click", chooseWeb);
+  mask.querySelector("#dlBtn")?.addEventListener("click", downloadDesktop);
+  mask.querySelector("#closeBtn")?.addEventListener("click", () => mask.remove());
+}
+
+function deskDownloaded() {
+  const box = document.getElementById("deskModal");
+  if (!box) return;
+  box.innerHTML = `
+    <h3>安装包已开始下载</h3>
+    <p>安装并打开「AnswerBit 采集小组件」，把下面的链接粘贴进去即可领取任务。如果下载被浏览器拦截，请允许本次下载后重试。</p>
+    <div class="dl-note">${esc(PAGE_URL)}</div>
+    <div class="ops">
+      <button class="btn ghost" id="copy2">复制本页链接</button>
+      ${webAvailable() ? '<button class="btn primary" id="web2">继续用网页版</button>' : ""}
+    </div>`;
+  box.querySelector("#copy2").onclick = copyPageLink;
+  box.querySelector("#web2")?.addEventListener("click", chooseWeb);
+}
+
+async function downloadDesktop() {
+  try {
+    const info = await jget("/api/collect-share/download/collector/info");
+    if (!info.available) {
+      alert("桌面组件安装包还没发布（管理员运行 desktop/build.ps1 生成后即可下载）。"
+        + (webAvailable() ? "当前可以继续用网页版。" : "请联系管理员发布安装包，或部署带浏览器运行时的采集服务。"));
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = appUrl("/api/collect-share/download/collector");
+    a.download = info.filename || "AnswerBit采集小组件.exe";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    deskDownloaded();
+  } catch (e) { alert("下载失败：" + e.message); }
+}
+
+function chooseWeb() {
+  if (!webAvailable()) {
+    alert("当前部署未启用服务器浏览器采集，请使用桌面小组件完成本批任务。");
+    return;
+  }
+  localStorage.setItem(DESK_SEEN, "1");
+  document.getElementById("deskMask")?.remove();
+  load();
+}
+
+async function boot() {
+  // 只保留任务领取与查看页；实际采集统一交给桌面小组件。
+  try {
+    const caps = await jget("/api/collect-share/capabilities");
+    CAPABILITIES = {
+      server_browser: caps.server_browser || CAPABILITIES.server_browser,
+      desktop: caps.desktop || CAPABILITIES.desktop,
+    };
+  } catch (e) { /* 旧版后端无该接口：按默认能力展示 */ }
+  await load();
+}
 
 function esc(v) { return String(v ?? "").replace(/[&<>"]/g, s => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[s])); }
 
 async function jget(url) {
-  const r = await fetch(url);
+  const r = await fetch(appUrl(url));
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.detail || r.statusText);
   return d;
 }
 async function jpost(url, body) {
-  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const r = await fetch(appUrl(url), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.detail || r.statusText);
   return d;
@@ -140,29 +267,51 @@ function renderWorkbench(d) {
   }).join("");
 
   document.getElementById("main").innerHTML = `
-    ${d.share.note ? `<div class="card"><div style="font-size:13px;color:#475569">📋 任务说明：${esc(d.share.note)}</div></div>` : ""}
+    <div class="card desk">
+      <h2>桌面小组件 · 本机采集 <span class="tag green">更稳</span></h2>
+      <p>用你自己的电脑浏览器、网络和账号采集，比服务器浏览器更不容易触发平台风控。</p>
+      <div class="row">
+        ${desktopAvailable()
+          ? '<button class="btn primary" onclick="downloadDesktop()">下载桌面组件</button>'
+          : '<button class="btn" disabled>安装包暂未发布</button>'}
+        <button class="btn ghost" onclick="copyPageLink()">复制本页链接</button>
+      </div>
+      <div class="hint">下载后打开小组件，粘贴本页链接即可领取同一批任务；${webAvailable() ? "网页版仍可继续使用。" : "服务器浏览器采集未启用，请全程使用桌面组件。"}</div>
+    </div>
     <div class="card">
       <h2>你分到的采集提问 <span class="tag">${(b.prompt_ids || []).length} 条</span></h2>
       ${items}
       <div class="hint">每人每批分配 3 条提问；由采集服务统一执行，采集完成的回答会自动进入品牌监控数据。</div>
     </div>
-    ${b.status === "running" ? renderRunning(b) : (b.status === "assigned" || b.status === "failed" || b.status === "incomplete") ? renderStart(b.status === "failed", b.done_at, b) : renderDone(b)}
+    ${renderBatchNotice(b)}
   `;
+}
 
-  const go = document.getElementById("goBtn");
-  if (go) go.onclick = startCollect;
-  // 风控冷却：失败批次以结束时间起算 10 分钟，期间锁定开始按钮
-  const abortAt = (b.status === "failed" && b.done_at) ? new Date(b.done_at).getTime() : 0;
-  COOLDOWN.until = abortAt ? abortAt + 10 * 60 * 1000 : 0;
-  if (COOLDOWN.timer) { clearInterval(COOLDOWN.timer); COOLDOWN.timer = null; }
-  if (b.status === "running") {
-    // 打开页面时批次已在跑：自动弹出日志窗 + 恢复进度轮询
-    openRunModal();
-    pollOnce(true);
-    if (POLL) clearInterval(POLL);
-    POLL = setInterval(() => pollOnce(false), 3000);
+function renderBatchNotice(b) {
+  const results = b.prompt_results || {};
+  const pending = (b.prompt_ids || []).filter(pid => results[pid] !== "success").length;
+  if (!pending && b.status === "done") return "";
+  if (b.status === "failed") {
+    return `<div class="card" style="border-left:4px solid #dc2626"><div style="font-size:13px;color:#b91c1c">本批还有 <b>${pending}</b> 个勾选项未完成，上一轮采集中止。请使用桌面小组件重新采集；全部成功后才释放并允许领取下一批。</div></div>`;
   }
-  loadPlatforms();
+  return `<div class="card" style="border-left:4px solid #f59e0b"><div style="font-size:13px;color:#b45309">本批还有 <b>${pending}</b> 个勾选项未完成，系统已停止推进下一批。再次开始只会补采未完成项；全部成功后才释放并允许领取下一批。</div></div>`;
+}
+
+function renderWebUnavailable(b) {
+  const pending = (b.prompt_ids || []).filter(pid => (b.prompt_results || {})[pid] !== "success").length;
+  const reason = esc(CAPABILITIES.server_browser?.reason || "服务器未安装浏览器运行时");
+  return `
+    <div class="card">
+      <h2>网页版采集未启用 <span class="tag amber">请用桌面组件</span></h2>
+      <p style="font-size:13px;color:#475569;line-height:1.9">服务器浏览器采集不可用：${reason}。本批还有 <b>${pending}</b> 个提问待采集，请下载桌面小组件，粘贴本页链接后在本机完成。</p>
+      <div class="row" style="margin-top:12px">
+        ${desktopAvailable()
+          ? '<button class="btn primary" onclick="downloadDesktop()">下载桌面组件</button>'
+          : '<button class="btn" disabled>安装包暂未发布</button>'}
+        <button class="btn ghost" onclick="copyPageLink()">复制本页链接</button>
+      </div>
+      ${desktopAvailable() ? "" : '<div class="hint" style="color:#b45309">桌面组件安装包尚未发布，请联系管理员。</div>'}
+    </div>`;
 }
 
 function renderStart(wasAborted, doneAt, b) {
@@ -474,6 +623,10 @@ async function stopCollect(force) {
 
 /* ---------- 开始采集 + 轮询 ---------- */
 async function startCollect() {
+  if (!webAvailable()) {
+    alert("当前部署未启用服务器浏览器采集，请使用桌面小组件完成采集。");
+    return;
+  }
   const btn = document.getElementById("goBtn");
   const headless = !!document.getElementById("headlessChk")?.checked;
   btn.disabled = true; btn.textContent = "启动中…";
@@ -551,7 +704,7 @@ function renderDoneShared() {
     <div class="card"><button class="btn primary blk" onclick="location.reload()">看看还有没有剩余任务</button></div>`;
 }
 
-load();
+boot();
 </script>
 </body>
 </html>

@@ -13,3 +13,4 @@ DATABASE_URL = os.getenv(
 APP_NAME = os.getenv("APP_NAME", "AnswerBit GEO Admin")
 APP_HOST = os.getenv("APP_HOST", "0.0.0.0")
 APP_PORT = int(os.getenv("APP_PORT", "8088"))
+APP_ROOT_PATH = os.getenv("APP_ROOT_PATH", "").rstrip("/")

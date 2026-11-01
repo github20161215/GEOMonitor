@@ -1,0 +1,28 @@
+FROM python:3.10-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+COPY backend/requirements.txt /app/backend/requirements.txt
+RUN pip install --no-cache-dir \
+    --index-url https://mirrors.aliyun.com/pypi/simple/ \
+    --trusted-host mirrors.aliyun.com \
+    -r /app/backend/requirements.txt
+
+# 一键试采需要服务器端无头 Chromium。使用国内镜像安装 Playwright 所需的
+# 系统依赖，浏览器文件保存在镜像的 /root/.cache/ms-playwright，容器重建后仍可用。
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' \
+        /etc/apt/sources.list.d/debian.sources 2>/dev/null || true \
+    && python -m playwright install --with-deps chromium
+
+COPY backend /app/backend
+COPY frontend /app/frontend
+COPY admin /app/admin
+
+WORKDIR /app/backend
+EXPOSE 8088
+
+CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8088", "--proxy-headers", "--forwarded-allow-ips=*"]

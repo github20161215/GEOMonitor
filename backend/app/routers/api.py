@@ -449,11 +449,11 @@ def _keyword_stats(answers: list, cache_key: tuple, protect_names=()) -> list[di
     try:
         import jieba.analyse
     except Exception:
-        jieba.analyse = None
+        jieba = None
     sen_map = {"positive": "正面", "negative": "负面", "mixed": "褒贬不一"}
     for a in answers:
         text = (a.answer_text or "").strip()
-        if len(text) < 20 or jieba.analyse is None:
+        if len(text) < 20 or jieba is None:
             continue
         sen = sen_map.get(a.sentiment, "中性")
         try:
@@ -1437,6 +1437,7 @@ def prompts(
         tags_map.setdefault(pid, []).append(row(t))
     # 真实采集记录数（剔除 demo 回填）：提问明细据此判断"从未成功采集过"，默认勾选可分配
     real_map: dict[str, int] = {}
+    success_plat_map: dict[str, set[str]] = {}
     if ids:
         real_rows = (
             db.query(m.AnswerRecord.prompt_id, func.count(m.AnswerRecord.id))
@@ -1449,6 +1450,22 @@ def prompts(
             .all()
         )
         real_map = {pid: int(cnt) for pid, cnt in real_rows}
+        # 每提问已成功的平台（非 demo）：模型配置标红 / 补采跳过用
+        plat_rows = (
+            db.query(m.AnswerRecord.prompt_id, m.AnswerRecord.platform_code)
+            .filter(
+                m.AnswerRecord.brand_id == brand_id,
+                m.AnswerRecord.prompt_id.in_(ids),
+                func.coalesce(m.AnswerRecord.surface, "") != "demo",
+                m.AnswerRecord.platform_code.isnot(None),
+                m.AnswerRecord.platform_code != "",
+            )
+            .distinct()
+            .all()
+        )
+        for pid, code in plat_rows:
+            if pid and code:
+                success_plat_map.setdefault(pid, set()).add(code)
     # 最近一次真实采集尝试是否失败（看采集批次明细，近 3 天）：失败 → 前端默认勾选
     last_failed: set[str] = set()
     if ids:
@@ -1492,6 +1509,11 @@ def prompts(
                 "platform_labels": [_platform_label(c) for c in (p.platforms or [])] or brand_plats,
                 # 原始平台 code（与 platform_labels 一一对应；前端多选筛选用）
                 "platform_codes": list(p.platforms or []) or list(brand.collect_platforms or []),
+                # 各平台采集结果：success=已有真实回答；failed=尚未成功（后台模型配置标红）
+                "platform_collect_status": {
+                    c: ("success" if c in success_plat_map.get(p.id, set()) else "failed")
+                    for c in (list(p.platforms or []) or list(brand.collect_platforms or []))
+                },
             }
         )
         result.append(data)

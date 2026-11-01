@@ -7,7 +7,7 @@
 
 配置（写在 brand_platform_configs.execution_config）
 ----------------------------------------------------
-    chat_url      https://chat.qwen.ai/            对话页地址（必填）
+    chat_url      https://www.qianwen.com/         对话页地址（必填）
     profile_dir   D:/data/profiles/qwen             持久化登录态目录（推荐，9.28 已接入）：
                                                     launch_persistent_context，登录态/IndexedDB/
                                                     设备缓存跨重启保留；与 storage_state 二选一，
@@ -46,6 +46,7 @@ import time
 from datetime import datetime
 
 from . import models as m
+from .browser_runtime import chromium_sandbox_enabled
 from .collector import (
     MAX_CITATIONS,
     PARSER_VERSION,
@@ -58,15 +59,19 @@ from .collector import (
 
 log = logging.getLogger("collector.browser")
 
-SHOT_DIR = os.environ.get("GEO_SHOT_DIR") or os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "shots"
+DATA_DIR = os.environ.get("GEO_DATA_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
 )
+SHOT_DIR = os.environ.get("GEO_SHOT_DIR") or os.path.join(DATA_DIR, "shots")
+# 失败诊断包放 backend/data/diagnostics，与 Docker 挂载的 ./data:/app/backend/data 一致
+DIAG_DIR = os.environ.get("GEO_DIAG_DIR") or os.path.join(DATA_DIR, "diagnostics")
 
 DEFAULT_SELECTORS = {
     "new_chat": "",
     "input": "textarea",
     "send": "button[type=submit]",
     "answer": "main",
+    "answer_candidates": [],
     "cite": "a[href]",
     "stop": "",
 }
@@ -90,12 +95,54 @@ PLATFORM_SELECTORS = {
         "send": "",
         "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
     },
+    # 元宝（2026-10 实测类名）：answer 用明确回答区，answer_candidates 供提取兜底；
+    # 类名漂移时仍保留文本锚点（登录/新建对话）与结构选择器
+    "yuanbao": {
+        "new_chat": 'text="新建对话"',
+        "input": '[contenteditable="true"], textarea',
+        "send": "#yuanbao-send-btn",
+        "login_indicator": ".agent-dialogue__tool__login, .hyc-login__dialog",
+        "answer": (
+            ".agent-chat__list__content-wrapper [class*='markdown'], "
+            ".agent-dialogue__content-wrapper [class*='markdown'], "
+            "[class*='hyc-common-markdown']"
+        ),
+        "answer_candidates": [
+            ".agent-chat__list__content-wrapper [class*='markdown']",
+            ".agent-dialogue__content-wrapper [class*='markdown']",
+            "[class*='hyc-common-markdown']",
+            ".agent-chat__list__content-wrapper [class*='conv-item']",
+        ],
+        "cite": (
+            ".hyc-common-markdown__ref_card a[href], "
+            ".agent-chat__list__content-wrapper a[href]"
+        ),
+    },
 }
+
+# 新消息锚点：试采诊断时统计命中数，也用于判断页面是否真的出现了新消息
+ACTIVITY_SELECTORS = [
+    '[data-testid*="message"]',
+    '[data-testid*="chat-item"]',
+    '[class*="conv-item"]',
+    '[class*="message-item"]',
+    '[class*="chat-item"]',
+    '[class*="user-message"]',
+    '[class*="user_message"]',
+    '[class*="question-item"]',
+    '[class*="receive-message"]',
+    "article",
+]
 
 # 回答正文提取兜底链：配置选择器失败后依次尝试（不放 body——页面框架文本会当垃圾入库）
 # 顺序＝精确到宽泛：消息节点 → 回答卡 → markdown 正文 → 最容易误伤的 main
 ANSWER_FALLBACKS = [
     ".answer-common-card",
+    ".agent-chat__list__content-wrapper [class*='markdown']",
+    ".agent-dialogue__content-wrapper [class*='markdown']",
+    "[class*='hyc-common-markdown']",
+    ".agent-chat__list__content-wrapper [class*='conv-item']",
+    ".agent-dialogue__content-wrapper [class*='content']",
     '[data-testid*="receive_message"]',
     '[data-testid*="assistant"]',
     '[data-testid*="message"]',
@@ -115,6 +162,7 @@ UI_CHROME_LABELS = {
     "联网搜索", "发送", "停止生成", "复制", "重新生成", "分享", "点赞", "点踩", "编辑",
     "展开", "收起", "登录", "注册", "首页", "发现", "我的", "文档", "翻译", "学习", "工作",
     "回到顶部", "上传", "附件", "语音", "清空对话",
+    "相关视频", "参考来源", "参考资料", "为你推荐", "猜你想问",
 }
 UI_CHROME_RES = (
     re.compile(r"^(今天|昨天|前天|刚刚|上午|下午|晚上)\s*\d{0,2}:?\d{0,2}$"),
@@ -142,13 +190,18 @@ class BrowserAdapter(PlatformAdapter):
         self._ctx_key = None     # 当前上下文对应的 (平台, profile, storage_state) 键
         self._pw_flavor = ""     # patchright / playwright
         self._last_shot = ""     # 最近一次截图路径（写入 answer_records.screenshot_path）
+        self._last_selector_counts: dict = {}
+        self._last_diagnostic = ""
+        self.selector_counts_enabled = False  # 试采时打开，常规采集不额外统计
 
     # ---- 配置注入 ----
     def prepare(self, db, brand: m.Brand, platform_code: str, profile_dir: str | None = None,
-                headless: bool | None = None) -> None:
+                headless: bool | None = None,
+                storage_state: str | None = None) -> None:
         """profile_dir：外部覆盖的浏览器档案目录（分配采集按访客指纹隔离登录态）。
         传入后强制走持久化档案路径并清掉 storage_state，验证也按覆盖后的值做。
-        headless：外部覆盖是否无头运行（分配采集工作台勾选框），None = 用平台配置值。"""
+        headless：外部覆盖是否无头运行（分配采集工作台勾选框），None = 用平台配置值。
+        storage_state：外部覆盖登录态文件，用于服务器端忽略客户端本机绝对路径。"""
         self.platform_code = platform_code
         c = (
             db.query(m.BrandPlatformConfig)
@@ -163,6 +216,8 @@ class BrowserAdapter(PlatformAdapter):
             raise RuntimeError(f"平台 {platform_code} 未配置对话页地址 chat_url")
         if profile_dir:
             ec = {**ec, "profile_dir": profile_dir, "storage_state": ""}
+        elif storage_state is not None:
+            ec = {**ec, "storage_state": storage_state}
         if headless is not None:
             ec = {**ec, "headless": bool(headless)}
         # 提前校验登录态，避免 Playwright 内部抛难懂的 JSONDecodeError
@@ -241,6 +296,7 @@ class BrowserAdapter(PlatformAdapter):
                 self._ctx = p.chromium.launch_persistent_context(
                     user_data_dir=profile, channel=channel, headless=headless,
                     no_viewport=True, locale="zh-CN", args=args,
+                    chromium_sandbox=chromium_sandbox_enabled(),
                 )
             except Exception:  # noqa: BLE001
                 if channel == "chromium":
@@ -250,12 +306,16 @@ class BrowserAdapter(PlatformAdapter):
                 self._ctx = p.chromium.launch_persistent_context(
                     user_data_dir=profile, headless=headless,
                     no_viewport=True, locale="zh-CN", args=args,
+                    chromium_sandbox=chromium_sandbox_enabled(),
                 )
             self._ctx_key = key
             return self._ctx
         # 兼容旧路径：storage_state + 经典 launch
         try:
-            self._browser = p.chromium.launch(headless=headless)
+            self._browser = p.chromium.launch(
+                headless=headless,
+                chromium_sandbox=chromium_sandbox_enabled(),
+            )
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"Chromium 启动失败：{str(exc)[:200]}") from exc
         try:
@@ -306,16 +366,20 @@ class BrowserAdapter(PlatformAdapter):
     def fetch_answer(self, prompt: m.Prompt, brand: m.Brand, competitors: list[m.Competitor]) -> RawAnswer:
         timeout = int(self.cfg.get("timeout") or 90) * 1000
         text, links, shot_path = "", [], None
+        started = time.time()
+        self._last_selector_counts = {}
+        self._last_diagnostic = ""
 
         ctx = self._ensure_ctx()
         page = ctx.new_page()
         try:
-            page.set_default_timeout(timeout)
-            page.goto(self.cfg["chat_url"], wait_until="domcontentloaded")
-            self._check_captcha(page, "打开对话页时")
-            self._check_login(page)
-
+            # 诊断包覆盖从 goto 开始的所有失败（页面已创建，可截图/存 DOM）
             try:
+                page.set_default_timeout(timeout)
+                page.goto(self.cfg["chat_url"], wait_until="domcontentloaded")
+                self._check_captcha(page, "打开对话页时")
+                self._check_login(page)
+
                 # 1) 新建会话，保证独立样本
                 if self.selectors.get("new_chat"):
                     try:
@@ -334,10 +398,22 @@ class BrowserAdapter(PlatformAdapter):
                 text = self._extract_answer(page, prompt.query_str)
                 links = self._harvest_links(page)
                 shot_path = self._screenshot(page, brand, prompt)
-            except Exception:
-                # 失败现场截图留档，便于排查选择器/登录态问题
+                if self.selector_counts_enabled:
+                    self._last_selector_counts = self._count_selectors(page)
+            except Exception as exc:
+                # 失败现场：截图 + 选择器命中数 + DOM/meta 诊断包，便于排查
                 try:
-                    self._screenshot(page, brand, prompt)
+                    self._last_shot = self._screenshot(page, brand, prompt) or self._last_shot
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self._last_selector_counts = self._count_selectors(page)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self._last_diagnostic = self._save_failure_bundle(
+                        page, brand, prompt, exc, started
+                    )
                 except Exception:  # noqa: BLE001
                     pass
                 raise
@@ -473,15 +549,25 @@ class BrowserAdapter(PlatformAdapter):
             kept.append(line)
         return "\n".join(kept).strip(), dropped
 
+    def _answer_selectors(self) -> list[str]:
+        configured = (self.selectors.get("answer") or "").strip()
+        candidates = self.selectors.get("answer_candidates") or []
+        if isinstance(candidates, str):
+            candidates = [candidates]
+        return [
+            s for s in dict.fromkeys([configured, *candidates, *ANSWER_FALLBACKS])
+            if s and s.strip()
+        ]
+
     def _extract_answer(self, page, query: str = "") -> str:
         """抓回答正文：多选择器 × 末几个节点候选，清洗后按「信息量−噪声」打分取最高。
 
         泛容器（main/div 等）排在最后，且必须通过清洗打分才可能胜出，
         避免再把整站导航当回答。
         """
-        configured = (self.selectors.get("answer") or "").strip()
-        specific = [s for s in dict.fromkeys([configured, *ANSWER_FALLBACKS]) if s and s not in GENERIC_CONTAINERS]
-        generic = [s for s in dict.fromkeys([configured, *ANSWER_FALLBACKS]) if s in GENERIC_CONTAINERS]
+        merged = self._answer_selectors()
+        specific = [s for s in merged if s not in GENERIC_CONTAINERS]
+        generic = [s for s in merged if s in GENERIC_CONTAINERS]
         candidates = specific + generic
 
         best, best_score, tried = "", -1.0, []
@@ -496,10 +582,14 @@ class BrowserAdapter(PlatformAdapter):
                     continue
                 if not total:
                     continue
-                # 回答基本是页面最后一段消息：取末尾 3 个节点，越靠后给小加权
+                # 回答基本是页面最后一段消息：取末尾 3 个节点，越靠后给小加权；
+                # 隐藏节点直接跳过，避免每个选择器都空等一个 inner_text 超时
                 for idx in range(max(0, total - 3), total):
                     try:
-                        raw = loc.nth(idx).inner_text(timeout=6000) or ""
+                        node = loc.nth(idx)
+                        if not node.is_visible():
+                            continue
+                        raw = node.inner_text(timeout=2000) or ""
                     except Exception:  # noqa: BLE001
                         continue
                     cleaned, dropped = self._clean_answer(raw, query)
@@ -556,13 +646,24 @@ class BrowserAdapter(PlatformAdapter):
         return "enter"
 
     def _answer_len(self, page) -> int:
-        """跨 frame 取回答区文本长度（豆包聊天区在 /chat/ iframe 里，外层只有侧边栏）。"""
+        """跨 frame 取回答区文本长度（豆包聊天区在 /chat/ iframe 里，外层只有侧边栏）。
+
+        只看最后一个可见节点：多个兜底选择器可能命中隐藏模板，直接 inner_text
+        会在每个选择器上等到超时，导致一次采样耗时几十秒。
+        """
         best = 0
-        sels = [self.selectors.get("answer") or "", *ANSWER_FALLBACKS]
+        sels = self._answer_selectors()
         for scope in self._answer_scopes(page):
-            for sel in dict.fromkeys([s for s in sels if s]):
+            for sel in sels:
                 try:
-                    n = len(scope.inner_text(sel, timeout=2500))
+                    loc = scope.locator(sel)
+                    total = loc.count()
+                    if not total:
+                        continue
+                    node = loc.nth(total - 1)
+                    if not node.is_visible():
+                        continue
+                    n = len(node.inner_text(timeout=1000) or "")
                 except Exception:  # noqa: BLE001
                     continue
                 if n > best:
@@ -594,6 +695,97 @@ class BrowserAdapter(PlatformAdapter):
             else:
                 last_len, stable_since = cur, time.time()
         log.warning("等待回答超时，按当前内容落库")
+
+    def _count_selectors(self, page) -> dict:
+        """统计每个配置选择器/兜底选择器在当前页面的命中数（试采与诊断用）。"""
+        targets: list[tuple[str, str]] = []
+        for key in ("new_chat", "input", "send", "answer", "cite", "stop", "login_indicator"):
+            value = (self.selectors.get(key) or "").strip()
+            if value:
+                targets.append((key, value))
+        candidates = self.selectors.get("answer_candidates") or []
+        if isinstance(candidates, str):
+            candidates = [candidates]
+        for i, value in enumerate(candidates):
+            if isinstance(value, str) and value.strip():
+                targets.append((f"answer_candidates[{i}]", value.strip()))
+        for i, value in enumerate(ANSWER_FALLBACKS):
+            targets.append((f"answer_fallback[{i}]", value))
+        for i, value in enumerate(ACTIVITY_SELECTORS):
+            targets.append((f"activity[{i}]", value))
+
+        scopes = self._answer_scopes(page)
+        out = {}
+        for label, target in targets:
+            counts = []
+            for scope in scopes:
+                try:
+                    counts.append(scope.locator(target).count())
+                except Exception:  # noqa: BLE001
+                    counts.append(-1)
+            out[label] = {"selector": target, "counts": counts}
+        return out
+
+    def _save_failure_bundle(self, page, brand: m.Brand, prompt: m.Prompt,
+                             exc: Exception, started: float) -> str:
+        """失败现场：截图 + HTML + body 文本 + meta.json（选择器命中数/耗时/版本）。"""
+        try:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            folder = os.path.join(DIAG_DIR, f"{stamp}-{self.platform_code}")
+            suffix = 1
+            while os.path.exists(folder):
+                suffix += 1
+                folder = os.path.join(DIAG_DIR, f"{stamp}-{self.platform_code}-{suffix}")
+            os.makedirs(folder, exist_ok=False)
+
+            meta = {
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "platform": self.platform_code,
+                "brand_id": brand.id,
+                "brand_name": brand.brand_name,
+                "chat_url": self.cfg.get("chat_url") or "",
+                "url": "",
+                "query": prompt.query_str,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:2000],
+                "elapsed_seconds": round(time.time() - started, 2),
+                "browser_version": "",
+                "user_agent": "",
+                "selector_counts": self._last_selector_counts or {},
+            }
+            try:
+                meta["url"] = page.url
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                meta["user_agent"] = page.evaluate("() => navigator.userAgent") or ""
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                meta["browser_version"] = getattr(page.context.browser, "version", "") or ""
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                page.screenshot(path=os.path.join(folder, "screenshot.png"), timeout=10000)
+            except Exception as err:  # noqa: BLE001
+                meta["screenshot_error"] = str(err)[:200]
+            try:
+                with open(os.path.join(folder, "page.html"), "w", encoding="utf-8") as f:
+                    f.write(page.content())
+            except Exception as err:  # noqa: BLE001
+                meta["html_error"] = str(err)[:200]
+            try:
+                body = page.inner_text("body", timeout=5000)
+                with open(os.path.join(folder, "body.txt"), "w", encoding="utf-8") as f:
+                    f.write(body[:300_000])
+            except Exception as err:  # noqa: BLE001
+                meta["body_error"] = str(err)[:200]
+            with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+            return folder
+        except Exception as err:  # noqa: BLE001
+            log.warning("保存浏览器失败诊断包失败：%s", err)
+            return ""
 
     def _screenshot(self, page, brand: m.Brand, prompt: m.Prompt) -> str | None:
         try:

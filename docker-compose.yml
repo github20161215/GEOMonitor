@@ -1,0 +1,64 @@
+services:
+  geomonitor-db:
+    image: mysql:8.0
+    container_name: geomonitor-db
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: answerbit_geo
+      MYSQL_USER: answerbit
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=128M
+    volumes:
+      - geomonitor-mysql:/var/lib/mysql
+      - ./sql/answerbit_geo.sql:/docker-entrypoint-initdb.d/01-answerbit.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - internal
+
+  geomonitor-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: geomonitor-api:latest
+    container_name: geomonitor-api
+    restart: unless-stopped
+    environment:
+      APP_ROOT_PATH: /geomonitor
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8088
+      DATABASE_URL: mysql+pymysql://answerbit:${DB_PASSWORD}@geomonitor-db:3306/answerbit_geo?charset=utf8mb4
+      GEO_DATA_DIR: /app/backend/data
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/app/backend/data
+    depends_on:
+      geomonitor-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/api/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+    networks:
+      - internal
+      - frontend
+
+networks:
+  internal:
+    name: geomonitor_internal
+  frontend:
+    name: cashregister_frontend
+    external: true
+
+volumes:
+  geomonitor-mysql:
+    name: geomonitor_mysql_data
