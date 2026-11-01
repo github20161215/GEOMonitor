@@ -11,6 +11,7 @@ const STATUS_TEXT = {
   connected: "已连接",
   exhausted: "已分配完",
   running: "采集中",
+  incomplete: "本批未完成",
   done: "已完成",
   failed: "风控中止",
   stopped: "已停止",
@@ -20,6 +21,7 @@ const STATUS_CLASS = {
   connected: "ok",
   done: "ok",
   running: "run",
+  incomplete: "bad",
   failed: "bad",
   error: "bad",
   exhausted: "bad",
@@ -136,6 +138,7 @@ function renderPlatforms(s) {
 
 function renderPrompts(s) {
   const results = s.prompt_results || {};
+  const channelStatuses = s.prompt_platform_statuses || {};
   const current = s.current_prompt_id || "";
   const phaseText = {
     typing: "输入中",
@@ -152,7 +155,25 @@ function renderPrompts(s) {
     else if (current && p.id === current) {
       tag = `<span class="tag blue">${phaseText[s.phase] || "采集中"}</span>`;
     }
-    return `<div class="prompt"><span class="no">${i + 1}</span><span class="txt">${esc(p.text)}</span>${tag}</div>`;
+    const rows = channelStatuses[p.id] || [];
+    const chip = row => {
+      const state = row.status === "success" ? "success"
+        : row.status === "failed" || row.status === "skipped" ? "failed" : "pending";
+      const title = row.error ? ` title="${esc(row.error)}"` : "";
+      return `<span class="prompt-chip ${state}"${title}>${esc(row.name || row.code)}</span>`;
+    };
+    const ok = rows.filter(row => row.status === "success");
+    const bad = rows.filter(row => row.status !== "success");
+    const channels = rows.length ? `<div class="prompt-channels">
+      <div class="prompt-chline"><span class="prompt-chlabel">成功渠道</span>${ok.length
+        ? ok.map(chip).join("") : '<span class="prompt-chip empty">暂无</span>'}</div>
+      <div class="prompt-chline"><span class="prompt-chlabel">未成功/待采</span>${bad.length
+        ? bad.map(chip).join("") : '<span class="prompt-chip empty">暂无</span>'}</div>
+    </div>` : "";
+    return `<div class="prompt">
+      <div class="prompt-main"><span class="no">${i + 1}</span><span class="txt">${esc(p.text)}</span>${tag}</div>
+      ${channels}
+    </div>`;
   }).join("");
 }
 
@@ -221,6 +242,7 @@ function renderButtons(s) {
     if (!s.connected) startBtn.textContent = "请先连接任务";
     else if (s.login_running) startBtn.textContent = "请先完成登录保存";
     else if (!s.all_configured) startBtn.textContent = "请先完成全部平台登录";
+    else if (s.status === "incomplete") startBtn.textContent = "补采未完成项";
     else startBtn.textContent = "开始采集";
   }
 }

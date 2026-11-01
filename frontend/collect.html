@@ -19,9 +19,18 @@
   .tag.green { background: #ecfdf5; color: #059669; }
   .tag.amber { background: #fffbeb; color: #b45309; }
   .tag.red { background: #fef2f2; color: #dc2626; }
-  .qitem { display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 8px; font-size: 13.5px; line-height: 1.55; }
+  .qitem { display: block; padding: 11px 12px; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 8px; font-size: 13.5px; line-height: 1.55; }
+  .qhead { display: flex; gap: 10px; align-items: flex-start; }
   .qitem .no { flex-shrink: 0; width: 22px; height: 22px; border-radius: 6px; background: #eff6ff; color: #2563eb; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: 1px; }
   .qitem .st { margin-left: auto; flex-shrink: 0; }
+  .channels { display: flex; flex-direction: column; gap: 5px; margin: 8px 0 0 32px; }
+  .chline { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; min-height: 22px; }
+  .chlabel { width: 76px; flex-shrink: 0; font-size: 11px; color: #94a3b8; }
+  .chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; line-height: 17px; }
+  .chip.success { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+  .chip.failed { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; }
+  .chip.pending { background: #f8fafc; color: #64748b; border: 1px solid #e2e8f0; }
+  .chip.empty { background: transparent; color: #cbd5e1; border: 1px dashed #e2e8f0; }
   .fp { font-family: Consolas, monospace; font-size: 12px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 8px 10px; word-break: break-all; color: #475569; }
   .fp b { color: #1e293b; }
   .hint { font-size: 12px; color: #94a3b8; line-height: 1.7; margin-top: 6px; }
@@ -157,27 +166,48 @@ function renderError(msg) {
 }
 
 /* ---------- 领取页 ---------- */
+let LOADING = false;
 async function load() {
   if (!TOKEN) { renderError("链接缺少 token，请让分享者重新复制完整链接"); return; }
-  let d;
+  if (LOADING) return;
+  LOADING = true;
   try {
-    d = await jget(`/api/collect-share/${encodeURIComponent(TOKEN)}?fp=${encodeURIComponent(FP)}`);
+    const d = await jget(`/api/collect-share/${encodeURIComponent(TOKEN)}?fp=${encodeURIComponent(FP)}`);
+    if (d.exhausted) {
+      document.getElementById("main").innerHTML = `
+        <div class="card"><div class="done-hero">
+          <div class="ic">🎉</div>
+          <p><b>本批任务已全部分配完毕</b><br>感谢参与！没有剩余待采集的提问了。</p>
+        </div></div>`;
+      return;
+    }
+    renderWorkbench(d);
   } catch (e) { renderError(e.message); return; }
-
-  if (d.exhausted) {
-    document.getElementById("main").innerHTML = `
-      <div class="card"><div class="done-hero">
-        <div class="ic">🎉</div>
-        <p><b>本批任务已全部分配完毕</b><br>感谢参与！没有剩余待采集的提问了。</p>
-      </div></div>`;
-    return;
-  }
-  renderWorkbench(d);
+  finally { LOADING = false; }
 }
 
 function renderWorkbench(d) {
   const b = d.batch;
   const results = b.prompt_results || {};
+  const platformStatuses = d.prompt_platform_statuses || {};
+  const channelLine = (pid) => {
+    const rows = platformStatuses[pid] || [];
+    if (!rows.length) return "";
+    const chip = row => {
+      const state = row.status === "success" ? "success"
+        : row.status === "failed" || row.status === "skipped" ? "failed" : "pending";
+      const title = row.error ? ` title="${esc(row.error)}"` : "";
+      return `<span class="chip ${state}"${title}>${esc(row.name || row.code)}</span>`;
+    };
+    const ok = rows.filter(row => row.status === "success");
+    const bad = rows.filter(row => row.status !== "success");
+    return `<div class="channels">
+      <div class="chline"><span class="chlabel">成功渠道</span>${ok.length
+        ? ok.map(chip).join("") : '<span class="chip empty">暂无</span>'}</div>
+      <div class="chline"><span class="chlabel">未成功/待采</span>${bad.length
+        ? bad.map(chip).join("") : '<span class="chip empty">暂无</span>'}</div>
+    </div>`;
+  };
   const items = (b.prompt_ids || []).map((pid, i) => {
     const q = (b.prompts || {})[pid] || "（提问已删除）";
     const result = results[pid];
@@ -186,7 +216,10 @@ function renderWorkbench(d) {
       : result === "skipped" ? '<span class="tag amber">⊘ 已跳过</span>'
       : b.status === "running" ? `<span class="tag gray" id="qst-${i}">采集中…</span>`
       : '<span class="tag amber">待开始</span>';
-    return `<div class="qitem"><span class="no">${i + 1}</span><span style="flex:1">${esc(q)}</span><span class="st">${st}</span></div>`;
+    return `<div class="qitem">
+      <div class="qhead"><span class="no">${i + 1}</span><span style="flex:1">${esc(q)}</span><span class="st">${st}</span></div>
+      ${channelLine(pid)}
+    </div>`;
   }).join("");
 
   document.getElementById("main").innerHTML = `
@@ -221,6 +254,9 @@ function renderBatchNotice(b) {
 }
 
 boot();
+setInterval(() => {
+  if (!document.hidden && TOKEN) load();
+}, 5000);
 </script>
 </body>
 </html>

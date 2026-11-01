@@ -187,6 +187,8 @@ class CollectShareBatch(Base):
     profile_dir = Column(String(500), default="")      # 指纹对应的浏览器档案目录（保留登录信息）
     status = Column(String(20), default="assigned")
     prompt_results = Column(JSON, default=dict)
+    # prompt_id -> platform_code -> {"status": success|failed|skipped, "error": ...}
+    platform_results = Column(JSON, default=dict)
     log = Column(JSON, default=list)
     created_at = Column(DateTime, default=now_cn)
     done_at = Column(DateTime, default=None)

@@ -270,6 +270,7 @@ const NAV_PERMS = [
 ];
 const NAV_ORDER = NAV_PERMS.map(x => x[0]);
 const IS_WINDOWS_CLIENT = /Windows NT/i.test(navigator.userAgent || "");
+const IS_LOCAL_CLIENT = /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i.test(location.hostname || "");
 let TOKEN = localStorage.getItem("ab_admin_token") || "";
 let ME = null;
 const APP_ROOT_PATH = (() => {
@@ -898,9 +899,12 @@ async function runPromptOnce(id, adapter) {
   const p = (state.prompts || []).find(x => x.id === id);
   const label = adapter === "browser" ? "浏览器抓取" : "AI抓取";
   openCollectLogModal(`${label}日志 · ${esc(p ? p.query_str.slice(0, 14) : id)}`);
-  appendTryLog(`正在启动${label} ...`);
+  appendTryLog(`正在启动${label}单条测试（不受既有批次锁限制）...`);
   try {
-    await adminApi("/collector/prompt/run", { method: "POST", body: JSON.stringify({ prompt_id: id, adapter }) });
+    await adminApi("/collector/prompt/run", {
+      method: "POST",
+      body: JSON.stringify({ prompt_id: id, adapter, single_test: true }),
+    });
     pollPromptRun();
   } catch (e) {
     appendTryLog(`启动失败：${e.message}`);
@@ -1733,7 +1737,7 @@ async function renderPrompts() {
       rowBtn(p.status === 1 ? "停用" : "启用", `togglePrompt('${p.id}',${p.status})`) +
       rowBtn("删除", `delPrompt('${p.id}','${esc(p.query_str).replace(/'/g, "&#39;")}')`) +
       rowBtn("AI抓取", `runPromptOnce('${p.id}','http')`) +
-      (IS_WINDOWS_CLIENT ? rowBtn("浏览器抓取", `runPromptOnce('${p.id}','browser')`) : ""),
+      (IS_LOCAL_CLIENT ? rowBtn("浏览器抓取", `runPromptOnce('${p.id}','browser')`) : ""),
   ];
   });
   document.getElementById("navPrompt").textContent = prompts.total;

@@ -49,6 +49,13 @@ PLATFORM_SELECTORS = {
         "input": '[contenteditable="true"], textarea',
         "send": "#yuanbao-send-btn",
         "login_indicator": ".agent-dialogue__tool__login, .hyc-login__dialog",
+        "dismiss_overlay": (
+            'button[data-testid="unified-guide-cta"], '
+            ".unified-guide-content_closeBtn__OIkku, "
+            '.t-dialog:has-text("无水印保存功能") button[aria-label="关闭"]'
+        ),
+        "activity_timeout": 20,
+        "answer_start_timeout": 75,
         "answer": (
             ".agent-chat__list__content-wrapper [class*='markdown'], "
             ".agent-dialogue__content-wrapper [class*='markdown'], "
@@ -129,6 +136,10 @@ CAPTCHA_URL_HINTS = (
     "verifycenter/captcha", "verify.zijieapi.com", "captcha/v2",
     "captcha-delivery", "geetest", "nocaptcha",
 )
+QUOTA_TEXT_HINTS = (
+    "额度紧张", "额度不足", "余额不足", "额度已用完", "免费额度已用完",
+    "今日额度已用完", "账户余额不足", "服务额度已用尽", "开通豆包订阅",
+)
 VISIBLE_IFRAMES_JS = """
 () => Array.from(document.querySelectorAll('iframe')).filter(el => {
   const r = el.getBoundingClientRect();
@@ -136,6 +147,27 @@ VISIBLE_IFRAMES_JS = """
   return r.width > 60 && r.height > 60
     && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || 1) > 0.1;
 }).map(el => el.src || '')
+"""
+VISIBLE_TEXT_JS = """
+(keywords) => {
+  const out = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode()) && out.length < 6) {
+    const text = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+    if (!text || !keywords.some(k => text.includes(k))) continue;
+    const el = node.parentElement;
+    if (!el) continue;
+    const rect = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    if (rect.width > 0 && rect.height > 0
+        && cs.display !== 'none' && cs.visibility !== 'hidden'
+        && Number(cs.opacity || 1) > 0.05) {
+      out.push(text.slice(0, 240));
+    }
+  }
+  return out;
+}
 """
 
 
@@ -155,12 +187,16 @@ class PageInitTimeout(RuntimeError):
     """千问骨架屏刷新一次后仍未就绪。"""
 
 
-class SendNotDetectedError(LoginExpiredError):
+class SendNotDetectedError(RuntimeError):
     """发送后 10–15 秒内没有新消息/新回答：可能没发出去，也可能登录态失效。
 
-    继承 LoginExpiredError：引擎清登录标记并在本批跳过该平台，继续其他平台，
-    不再空等 120 秒。
+    这是页面交互错误，不等同于登录失效。引擎不得因此清除登录标记；只有页面
+    真正出现 login_indicator 时才抛 LoginExpiredError。
     """
+
+
+class QuotaExceededError(RuntimeError):
+    """平台账号余额/额度不足，需要充值、换号或改用 API 兜底。"""
 
 
 class AnswerTimeoutError(RuntimeError):
@@ -773,16 +809,20 @@ class LocalCollector:
 
             self._check_captcha(page, "打开对话页时")
             self.verify_login(page, cfg, "采集前")
+            self._check_quota(page, "采集前")
 
             # 发送前记录“旧回答”快照：后面只认新增节点/文本变化，
             # 避免把上一轮回答当成这一轮的结果。
             set_phase("typing")
             snap = self._snapshot(page, sel)
 
-            self._fill_input(page, sel, text)
+            self._dismiss_transient_overlays(page, sel)
+            input_ctx = self._fill_input(page, sel, text)
             time.sleep(random.uniform(0.8, 2.4))
-            self._send(page, sel)
+            self._send(page, sel, input_ctx=input_ctx,
+                       code=(cfg.get("code") or "").strip())
             set_phase("waiting_answer")
+            self._check_quota(page, "发送后")
             self._wait_answer(page, sel, int(cfg.get("timeout") or 120), snap, text)
             self._check_captcha(page, "抓取回答时")
 
@@ -836,8 +876,9 @@ class LocalCollector:
         else:
             loc.click()
 
-    def _fill_input(self, page, sel: dict, text: str) -> None:
+    def _fill_input(self, page, sel: dict, text: str) -> dict:
         tried = []
+        last_write_error = ""
         for target in dict.fromkeys([sel.get("input") or "", "textarea", '[contenteditable="true"]']):
             if not target:
                 continue
@@ -873,9 +914,17 @@ class LocalCollector:
                     else:
                         loc.fill(text)
                     self.log("逐字输入未完全生效，已改用整段输入")
-                return
+                    current = self._read_input(loc, editable)
+                    if len((current or "").strip()) < max(1, len((text or "").strip()) // 2):
+                        last_write_error = (
+                            "输入框仍未写入问题内容，可能被页面引导弹窗遮挡，请重试"
+                        )
+                        continue
+                return {"locator": loc, "editable": editable}
             except Exception:  # noqa: BLE001
                 continue
+        if last_write_error:
+            raise SendNotDetectedError(last_write_error)
         raise RuntimeError(
             f"未找到输入框（试过 {', '.join(tried)}），请在平台配置的 selectors.input 里补齐"
         )
@@ -915,18 +964,83 @@ class LocalCollector:
             if idx < len(chunks) - 1:
                 time.sleep(random.uniform(0.5, 1.5))
 
-    def _send(self, page, sel: dict) -> None:
+    def _send(self, page, sel: dict, input_ctx: dict | None = None,
+              code: str = "") -> None:
+        self._dismiss_transient_overlays(page, sel)
         target = (sel.get("send") or "").strip()
+        clicked = False
         if target:
             try:
                 loc = page.locator(target).first
                 loc.wait_for(state="visible", timeout=5000)
-                self._human_click(page, loc)
-                return
+                try:
+                    loc.click(timeout=3500)
+                except Exception:
+                    # 部分平台用 div 模拟发送按钮，坐标点击比 DOM click 更接近真人。
+                    self._human_click(page, loc)
+                clicked = True
             except Exception:  # noqa: BLE001
                 pass
-        time.sleep(random.uniform(0.2, 0.6))
+        if clicked:
+            time.sleep(random.uniform(0.7, 1.1))
+            if input_ctx is None:
+                return
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if not self._read_input(
+                    input_ctx["locator"], input_ctx["editable"]
+                ).strip():
+                    return
+                time.sleep(0.25)
+        if input_ctx is not None:
+            self.log("发送按钮未清空输入框，尝试关闭提示弹窗并使用 Enter 发送")
+            self._dismiss_transient_overlays(page, sel)
         page.keyboard.press("Enter")
+        time.sleep(random.uniform(0.9, 1.3))
+        if input_ctx is None:
+            return
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            if not self._read_input(
+                input_ctx["locator"], input_ctx["editable"]
+            ).strip():
+                return
+            time.sleep(0.25)
+        if code == "yuanbao":
+            raise SendNotDetectedError(
+                "发送未生效：输入框内容仍未清空，页面引导或广告弹窗可能遮挡了发送按钮。"
+                "系统已尝试关闭弹窗并用 Enter 重发，请重试当前条"
+            )
+
+    def _dismiss_transient_overlays(self, page, sel: dict) -> int:
+        """关闭不承载业务数据的引导/广告弹窗，避免遮罩拦截输入和发送。"""
+        raw = (sel.get("dismiss_overlay") or "").strip()
+        if not raw:
+            return 0
+        dismissed = 0
+        for target in [part.strip() for part in raw.split(",") if part.strip()]:
+            try:
+                loc = page.locator(target)
+                total = loc.count()
+            except Exception:  # noqa: BLE001
+                continue
+            for idx in range(min(total, 4)):
+                try:
+                    node = loc.nth(idx)
+                    if not node.is_visible():
+                        continue
+                    try:
+                        node.click(timeout=2500)
+                    except Exception:
+                        node.evaluate("el => el.click()")
+                    time.sleep(0.35)
+                    dismissed += 1
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+        if dismissed:
+            self.log("已关闭平台引导/广告弹窗，继续操作")
+        return dismissed
 
     # ---- 风控 / 登录态检测 ----
     def _check_captcha(self, page, where: str) -> None:
@@ -954,6 +1068,19 @@ class LocalCollector:
             hit = next((kw for kw in CAPTCHA_KEYWORDS if kw in body), None)
             if hit:
                 raise CaptchaError(f"{where}触发了平台风控（检测到「{hit}」）")
+
+    def _check_quota(self, page, where: str) -> None:
+        """只匹配当前可见的额度提示，避免历史会话或隐藏资源误报。"""
+        try:
+            hits = page.evaluate(VISIBLE_TEXT_JS, list(QUOTA_TEXT_HINTS)) or []
+        except Exception:  # noqa: BLE001
+            hits = []
+        if hits:
+            hint = str(hits[0])[:160]
+            raise QuotaExceededError(
+                f"{where}检测到账号额度不足：{hint}。"
+                "本批将跳过该平台，请充值、切换账号或使用 AI 接口兜底"
+            )
 
     def _check_login(self, page, sel: dict) -> None:
         indicator = (sel.get("login_indicator") or "").strip()
@@ -987,6 +1114,7 @@ class LocalCollector:
     def verify_login(self, page, cfg: dict, where: str = "采集前") -> dict:
         """真实登录态校验：未登录标记 + 输入框可用性，flag 文件不作为证明。"""
         sel = self.selectors_for(cfg)
+        self._dismiss_transient_overlays(page, sel)
         self._check_captcha(page, where)
         self._check_login(page, sel)
         if not self._input_available(page, sel):
@@ -1257,17 +1385,28 @@ class LocalCollector:
             scope = scopes[si][1]
             total = self._count(scope, target)
             if total > info["count"]:
-                return True
+                for idx in range(info["count"], total):
+                    if self._is_user_node(scope, target, idx):
+                        continue
+                    if self._node_text(scope, target, idx).strip():
+                        return True
             if total and total == info["count"]:
                 text = self._node_text(scope, target, total - 1)
                 # 单容器原地刷新时数量不变，但文本会变化（新旧回答长度不定）
-                if text and text != info["last"]:
+                if text.strip() and text != info["last"]:
                     return True
         for (si, target), before in snap["activity"].items():
             if si >= len(scopes):
                 continue
-            if self._count(scopes[si][1], target) > before:
-                return True
+            scope = scopes[si][1]
+            total = self._count(scope, target)
+            if total > before:
+                # 新增的用户提问不算回答开始；必须是带正文的非用户节点。
+                for idx in range(before, total):
+                    if self._is_user_node(scope, target, idx):
+                        continue
+                    if self._node_text(scope, target, idx).strip():
+                        return True
         return self._stop_generating(page, sel, snap)
 
     @staticmethod
@@ -1368,43 +1507,76 @@ class LocalCollector:
         return best
 
     def _wait_answer(self, page, sel: dict, timeout: int, snap: dict, query: str) -> None:
-        """等待本轮新回答：先 10–15 秒内必须看到新消息，再等停止按钮消失/文本稳定。"""
+        """等待本轮新回答；发送已确认时只判断平台是否在限定时间开始输出。"""
         deadline = time.time() + max(20, timeout)
         try:
-            activity_timeout = float(sel.get("activity_timeout") or 12)
+            answer_start_timeout = float(sel.get("answer_start_timeout") or 60)
         except (TypeError, ValueError):
-            activity_timeout = 12.0
-        activity_timeout = min(15.0, max(5.0, activity_timeout))
-        activity_deadline = time.time() + activity_timeout
+            answer_start_timeout = 60.0
+        answer_start_timeout = min(
+            float(max(20, timeout)), max(30.0, answer_start_timeout)
+        )
+        answer_start_deadline = time.time() + answer_start_timeout
         seen = False
         last_len, stable_since = -1, time.time()
         tick = 0
+        last_wait_log = 0
         while time.time() < deadline:
             time.sleep(1.0)
             tick += 1
             if tick % 3 == 0:
                 self._check_captcha(page, "发送提问后")
+                self._check_quota(page, "等待回答时")
             if not seen:
                 if self._stop_generating(page, sel, snap) or self._activity_seen(page, sel, snap):
                     seen = True
-                elif time.time() >= activity_deadline:
-                    # 再查一次登录态：有未登录标记就报登录失效，否则报发送可疑
+                elif time.time() >= answer_start_deadline:
+                    # 发送动作已由 _send 确认；这里只说明平台迟迟没有开始输出。
                     self._check_login(page, sel)
-                    raise SendNotDetectedError(
-                        f"发送后 {int(activity_timeout)} 秒内未检测到新消息/新回答："
-                        "问题可能未发送，或登录态已失效，请重新登录后再试"
+                    self._check_quota(page, "等待回答时")
+                    raise AnswerTimeoutError(
+                        f"提问已发出，但 {int(answer_start_timeout)} 秒内平台没有开始输出回答。"
+                        "本次未判定为登录失效，请重试当前条"
                     )
                 if not seen:
+                    waited = int(
+                        answer_start_timeout
+                        - max(0, answer_start_deadline - time.time())
+                    )
+                    if waited >= last_wait_log + 10:
+                        last_wait_log = waited
+                        self.log(
+                            f"已发送，等待平台开始输出（{waited}s/"
+                            f"{int(answer_start_timeout)}s）…"
+                        )
                     continue
             if self._stop_generating(page, sel, snap):
                 last_len, stable_since = -1, time.time()
                 continue
             cur = self._new_answer_len(page, sel, snap, query)
+            if cur <= 0 and time.time() >= answer_start_deadline:
+                self._check_login(page, sel)
+                self._check_quota(page, "等待回答时")
+                raise AnswerTimeoutError(
+                    f"检测到生成状态，但 {int(answer_start_timeout)} 秒内正文仍为空。"
+                    "本批将把当前平台标记为输出卡住，请重试当前条"
+                )
             if cur > 0 and cur == last_len:
                 if time.time() - stable_since >= 2.5:
                     return
             else:
                 last_len, stable_since = cur, time.time()
+            if cur <= 0:
+                waited = int(
+                    answer_start_timeout
+                    - max(0, answer_start_deadline - time.time())
+                )
+                if waited >= last_wait_log + 10:
+                    last_wait_log = waited
+                    self.log(
+                        f"平台已进入生成状态，正文尚未输出（{waited}s/"
+                        f"{int(answer_start_timeout)}s）…"
+                    )
         cur = self._new_answer_len(page, sel, snap, query)
         if cur > 0:
             self.log(f"等待回答超过 {int(timeout)} 秒，已检测到新正文，按当前内容继续（可能不完整）")
@@ -1497,7 +1669,8 @@ class LocalCollector:
     # ---- 失败诊断包 ----
     def _selector_counts(self, page, sel: dict) -> dict:
         targets = []
-        for key in ("new_chat", "input", "send", "login_indicator", "answer", "cite", "stop"):
+        for key in ("new_chat", "input", "send", "login_indicator",
+                    "dismiss_overlay", "answer", "cite", "stop"):
             value = sel.get(key)
             if value:
                 targets.append((key, value))

@@ -97,15 +97,24 @@ input:focus { border-color: #93c5fd; background: #fff; }
 
 .prompts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
 .prompt {
-  display: flex; align-items: flex-start; gap: 8px; padding: 8px 9px;
+  display: block; padding: 8px 9px;
   background: #f8fafc; border: 1px solid var(--line); border-radius: 9px; font-size: 12px; line-height: 1.5;
 }
+.prompt-main { display: flex; align-items: flex-start; gap: 8px; }
 .prompt .no {
   width: 18px; height: 18px; border-radius: 5px; background: #eff6ff; color: var(--blue);
   font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .prompt .txt { flex: 1; min-width: 0; color: #334155; }
 .prompt .tag { margin-top: 1px; }
+.prompt-channels { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0 26px; }
+.prompt-chline { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-height: 20px; }
+.prompt-chlabel { width: 68px; flex-shrink: 0; font-size: 10.5px; color: #94a3b8; }
+.prompt-chip { font-size: 10.5px; line-height: 16px; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
+.prompt-chip.success { color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; }
+.prompt-chip.failed { color: #dc2626; background: #fef2f2; border: 1px solid #fecaca; }
+.prompt-chip.pending { color: #64748b; background: #f1f5f9; border: 1px solid #e2e8f0; }
+.prompt-chip.empty { color: #cbd5e1; border: 1px dashed #e2e8f0; }
 .bar { height: 7px; background: #e2e8f0; border-radius: 6px; overflow: hidden; margin-top: 10px; }
 .bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--blue), var(--purple)); border-radius: 6px; transition: width .4s; }
 .log {

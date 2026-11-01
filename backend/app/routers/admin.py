@@ -2470,13 +2470,14 @@ class PromptCollectRequest(BaseModel):
     prompt_ids: list[str] = []  # 批量采集：勾选的提问逐条跑
     adapter: str = "http"    # http=AI 接口抓取，browser=浏览器抓取
     force: bool = False      # True=全量重采；默认跳过已有成功回答的平台
+    single_test: bool = False # 行内单条测试：不创建/修改 PromptCollectBatch
 
 
 PROMPT_RUN_JOB: dict = {
     "status": "idle", "log": [], "prompt_id": "", "prompt_ids": [], "adapter": "",
     "started_at": None, "finished_at": None, "error": "", "stats": None,
     "brand_id": "", "completed_prompt_ids": [], "pending_prompt_ids": [],
-    "incomplete_reason": "", "batch_id": "", "force": False,
+    "incomplete_reason": "", "batch_id": "", "force": False, "single_test": False,
 }
 
 # 手动停止信号：协作式中止——当前这条采完后停止，不在采集中途硬断（避免留脏数据）
@@ -2497,30 +2498,53 @@ def _prompt_batch_outstanding(batch: m.PromptCollectBatch) -> list[str]:
     return [pid for pid in (batch.prompt_ids or []) if pid not in completed]
 
 
-def _mark_assignment_prompt_complete(prompt_id: str, adapter: str) -> None:
-    """AI 兜底成功后，把包含该提问的未完成分配批次同步记账。"""
+def _sync_assignment_prompt_status(
+    prompt_id: str, adapter: str, successful_platforms: list[str],
+    complete: bool,
+) -> None:
+    """把单条 AI/浏览器采集的成功渠道同步到当前分配批次。"""
     with SessionLocal() as s:
         batches = (
             s.query(m.CollectShareBatch)
             .filter(m.CollectShareBatch.status != "done")
             .all()
         )
+        success_codes = [c for c in dict.fromkeys(successful_platforms or []) if c]
         changed = False
         for batch in batches:
             if prompt_id not in (batch.prompt_ids or []):
                 continue
             results = dict(batch.prompt_results or {})
-            results[prompt_id] = "success"
-            batch.prompt_results = results
-            batch.log = (batch.log or []) + [
-                f"[{now_cn().strftime('%H:%M:%S')}] "
-                f"{'AI' if adapter == 'http' else '本机浏览器'}兜底完成此提问"
-            ]
+            platform_results = dict(batch.platform_results or {})
+            prompt_platforms = dict(platform_results.get(prompt_id) or {})
+            for code in success_codes:
+                prompt_platforms[code] = {
+                    "status": "success",
+                    "error": "",
+                }
+            if prompt_platforms:
+                platform_results[prompt_id] = prompt_platforms
+                batch.platform_results = platform_results
+            label = "AI抓取" if adapter == "http" else "本机浏览器"
+            log_lines = []
+            if success_codes:
+                log_lines.append(
+                    f"{label}成功渠道：{', '.join(success_codes)}"
+                )
+            if complete:
+                results[prompt_id] = "success"
+                batch.prompt_results = results
+                log_lines.append(f"{label}完成此提问")
             pending = [pid for pid in (batch.prompt_ids or []) if results.get(pid) != "success"]
-            if not pending:
+            if complete and not pending:
                 batch.status = "done"
                 batch.done_at = now_cn()
-                batch.log = batch.log + ["本批全部勾选项已完成，分配数据已释放"]
+                log_lines.append("本批全部勾选项已完成，分配数据已释放")
+            if log_lines:
+                batch.log = (batch.log or [])[-200:] + [
+                    f"[{now_cn().strftime('%H:%M:%S')}] {line}"
+                    for line in log_lines
+                ]
             changed = True
         if changed:
             s.commit()
@@ -2543,9 +2567,41 @@ def _save_prompt_batch(
         s.commit()
 
 
+def _mark_ai_batch_prompt_complete(prompt_id: str) -> None:
+    """单条测试成功后，从包含该提问的未完成 AI 批次中移除待办。"""
+    with SessionLocal() as s:
+        batches = (
+            s.query(m.PromptCollectBatch)
+            .filter(m.PromptCollectBatch.status.in_(("running", "incomplete")))
+            .all()
+        )
+        changed = False
+        for batch in batches:
+            if prompt_id not in (batch.prompt_ids or []):
+                continue
+            completed = list(batch.completed_prompt_ids or [])
+            if prompt_id not in completed:
+                completed.append(prompt_id)
+            pending = [
+                pid for pid in (batch.prompt_ids or [])
+                if pid not in completed
+            ]
+            batch.completed_prompt_ids = completed
+            batch.pending_prompt_ids = pending
+            batch.incomplete_reason = ""
+            if not pending:
+                batch.status = "done"
+                batch.finished_at = now_cn()
+            changed = True
+        if changed:
+            s.commit()
+
+
 def _hydrate_prompt_run_from_db(db: Session, brand_id: str) -> None:
     """服务重启后恢复未完成批次，防止内存任务丢失后绕过批次闸门。"""
     if PROMPT_RUN_JOB.get("status") == "running":
+        return
+    if PROMPT_RUN_JOB.get("single_test"):
         return
     batch = (
         db.query(m.PromptCollectBatch)
@@ -2611,6 +2667,22 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
     if missing:
         raise HTTPException(404, f"提问不存在：{','.join(missing[:3])}")
     brand_id = prompts_brand = _brand_of_prompts(ids)
+    if payload.single_test:
+        if len(ids) != 1:
+            raise HTTPException(400, "单条测试一次只能选择 1 条提问")
+        PROMPT_RUN_STOP.clear()
+        PROMPT_RUN_JOB.update(
+            status="running", log=[], prompt_id=ids[0], prompt_ids=list(ids),
+            adapter=payload.adapter, started_at=now_cn().isoformat(),
+            finished_at=None, error="", stats=None, brand_id=brand_id,
+            completed_prompt_ids=[], pending_prompt_ids=list(ids),
+            incomplete_reason="", batch_id="",
+            force=bool(payload.force), single_test=True,
+        )
+        label = "浏览器单条测试" if payload.adapter == "browser" else "AI 单条测试"
+        _plog(f"启动{label}：不受 AI/分配批次锁限制，结果仍写入采集记录")
+        threading.Thread(target=_bg_prompt_run, daemon=True).start()
+        return {"ok": True, "status": "running", "total": 1, "single_test": True}
     active_batch = (
         db.query(m.PromptCollectBatch)
         .filter(
@@ -2671,6 +2743,7 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
         started_at=now_cn().isoformat(), finished_at=None, error="", stats=None,
         brand_id=brand_id, completed_prompt_ids=completed, pending_prompt_ids=pending,
         incomplete_reason="", batch_id=batch.id, force=bool(getattr(payload, "force", False)),
+        single_test=False,
     )
     label = "浏览器抓取" if payload.adapter == "browser" else "AI抓取"
     _plog(f"启动{label}任务（共 {len(ids)} 条提问）")
@@ -2848,6 +2921,7 @@ def _bg_prompt_run() -> None:
         pending: list[str] = list(job.get("pending_prompt_ids") or ids)
         totals["completed"] = len(completed)
         batch_id = job.get("batch_id") or ""
+        single_test = bool(job.get("single_test"))
         for idx, pid in enumerate(ids, 1):
             if pid in completed:
                 continue
@@ -2878,7 +2952,12 @@ def _bg_prompt_run() -> None:
                     )
                 _plog("本条未完成；继续处理本批剩余提问，结束后失败项重新进入待选择池")
                 continue
-            if not _prompt_collection_complete(stats):
+            run_complete = _prompt_collection_complete(stats)
+            _sync_assignment_prompt_status(
+                pid, job["adapter"], list(stats.get("platforms") or []),
+                complete=run_complete,
+            )
+            if not run_complete:
                 totals["failed"] += 1
                 job["incomplete_reason"] = (
                     stats.get("last_error")
@@ -2894,7 +2973,8 @@ def _bg_prompt_run() -> None:
                 _plog(f"本条未完成：{job['incomplete_reason']}；继续处理本批剩余提问")
                 continue
             completed.append(pid)
-            _mark_assignment_prompt_complete(pid, job["adapter"])
+            if job.get("single_test"):
+                _mark_ai_batch_prompt_complete(pid)
             totals["completed"] = len(completed)
             pending = [x for x in ids if x not in completed]
             job["completed_prompt_ids"] = list(completed)
@@ -2912,7 +2992,15 @@ def _bg_prompt_run() -> None:
                         totals["probe_questions"].append(probe["question"])
                 except Exception as exc:  # noqa: BLE001 探针失败不影响整批结果
                     _plog(f"探针跳过：{type(exc).__name__}: {str(exc)[:120]}")
-        if PROMPT_RUN_STOP.is_set():
+        if PROMPT_RUN_STOP.is_set() and single_test:
+            reason = job.get("incomplete_reason") or "单条测试被手动停止"
+            job.update(
+                status="stopped", finished_at=now_cn().isoformat(), stats=totals,
+                completed_prompt_ids=completed, pending_prompt_ids=pending,
+                incomplete_reason=reason,
+            )
+            _plog("单条测试已停止；未产生新的 AI 批次锁")
+        elif PROMPT_RUN_STOP.is_set():
             reason = job.get("incomplete_reason") or "存在尚未完成的勾选项"
             job.update(
                 status="incomplete", finished_at=now_cn().isoformat(), stats=totals,
@@ -2922,6 +3010,14 @@ def _bg_prompt_run() -> None:
             if batch_id:
                 _save_prompt_batch(batch_id, "incomplete", completed, pending, reason, finished=True)
             _plog(f"本批已停止：已完成 {len(completed)}/{len(ids)}；未完成项仍保留在本批")
+        elif pending and single_test:
+            reason = job.get("incomplete_reason") or "单条测试未通过"
+            job.update(
+                status="failed", finished_at=now_cn().isoformat(), stats=totals,
+                completed_prompt_ids=completed, pending_prompt_ids=pending,
+                incomplete_reason=reason, error=reason,
+            )
+            _plog(f"单条测试失败：{reason}；未产生新的 AI 批次锁")
         elif pending:
             reason = job.get("incomplete_reason") or "存在尚未完成的勾选项"
             job.update(
@@ -2953,7 +3049,8 @@ def _bg_prompt_run() -> None:
                 job["batch_id"], "incomplete", list(job.get("completed_prompt_ids") or []),
                 pending, str(exc), finished=True,
             )
-        job.update(status="incomplete", error=str(exc), finished_at=now_cn().isoformat(),
+        single_status = "failed" if job.get("single_test") else "incomplete"
+        job.update(status=single_status, error=str(exc), finished_at=now_cn().isoformat(),
                    incomplete_reason=str(exc),
                    pending_prompt_ids=pending)
     except Exception as exc:  # noqa: BLE001
@@ -2964,7 +3061,8 @@ def _bg_prompt_run() -> None:
                 job["batch_id"], "incomplete", list(job.get("completed_prompt_ids") or []),
                 pending, str(exc), finished=True,
             )
-        job.update(status="incomplete", error=str(exc), finished_at=now_cn().isoformat(),
+        single_status = "failed" if job.get("single_test") else "incomplete"
+        job.update(status=single_status, error=str(exc), finished_at=now_cn().isoformat(),
                    incomplete_reason=str(exc),
                    pending_prompt_ids=pending)
 

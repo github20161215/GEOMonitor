@@ -17,6 +17,7 @@ try:  # 支持 python -m desktop.main 与 PyInstaller 单文件两种运行方�
         LocalCollector,
         LoginExpiredError,
         PageInitTimeout,
+        QuotaExceededError,
         SendNotDetectedError,
         start_playwright,
     )
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover
         LocalCollector,
         LoginExpiredError,
         PageInitTimeout,
+        QuotaExceededError,
         SendNotDetectedError,
         start_playwright,
     )
@@ -53,7 +55,7 @@ class Engine:
             self._save_cfg()
 
         self._logs: deque[str] = deque(maxlen=500)
-        self._status = "idle"        # idle | connected | exhausted | running | done | failed | stopped | error
+        self._status = "idle"        # idle | connected | exhausted | running | incomplete | done | failed | stopped | error
         self._error = ""
         self._remote: RemoteClient | None = None
         self._share: dict = {}
@@ -61,6 +63,7 @@ class Engine:
         self._prompts: dict[str, str] = {}
         self._platforms: list[dict] = []
         self._needed_platforms: dict[str, list[str]] = {}
+        self._prompt_platform_statuses: dict[str, list[dict]] = {}
         self._progress = {"done": 0, "total": 0}
         self._countdown = 0
 
@@ -194,6 +197,9 @@ class Engine:
                 "batch_id": batch.get("id") or "",
                 "prompts": prompts,
                 "prompt_results": results,
+                "prompt_platform_statuses": json.loads(json.dumps(
+                    self._prompt_platform_statuses, ensure_ascii=False
+                )),
                 "platforms": platforms,
                 "all_configured": all(
                     p["configured"] for p in platforms if p.get("chat_url")
@@ -229,6 +235,7 @@ class Engine:
                 self._prompts = {}
                 self._platforms = []
                 self._needed_platforms = {}
+                self._prompt_platform_statuses = {}
                 self._status = "exhausted"
                 self._error = ""
                 self._last_diagnostic = ""
@@ -246,6 +253,13 @@ class Engine:
             self._batch = batch
             self._prompts = {k: (v or "") for k, v in (data.get("prompts") or {}).items()}
             self._platforms = list(data.get("platforms") or [])
+            raw_statuses = data.get("prompt_platform_statuses") or {}
+            self._prompt_platform_statuses = {
+                str(pid): [dict(row) for row in (rows or []) if isinstance(row, dict)]
+                for pid, rows in (
+                    raw_statuses.items() if isinstance(raw_statuses, dict) else []
+                )
+            }
             raw_needed = data.get("prompt_needed_platforms") or {}
             self._needed_platforms = {
                 str(pid): [str(c) for c in (codes or []) if c]
@@ -443,6 +457,28 @@ class Engine:
                 return
             self._phase = phase
 
+    def _set_channel_status(self, prompt_id: str, code: str, status: str,
+                            error: str = "") -> None:
+        with self._lock:
+            rows = [dict(x) for x in (self._prompt_platform_statuses.get(prompt_id) or [])]
+            names = {
+                p.get("code"): (p.get("name") or p.get("code") or "")
+                for p in self._platforms
+            }
+            found = False
+            for row in rows:
+                if row.get("code") == code:
+                    row["status"] = status
+                    row["error"] = (error or "")[:500]
+                    found = True
+                    break
+            if not found:
+                rows.append({
+                    "code": code, "name": names.get(code) or code,
+                    "status": status, "error": (error or "")[:500],
+                })
+            self._prompt_platform_statuses[prompt_id] = rows
+
     def _failure_text(self, exc: Exception) -> str:
         diag = (getattr(exc, "diagnostic_dir", "") or "").strip()
         if diag:
@@ -580,6 +616,22 @@ class Engine:
                                     pass
                                 contexts.pop(code, None)
                                 pages.pop(code, None)
+                        except QuotaExceededError as exc:
+                            results.append({"platform": code, "status": "failed",
+                                            "error": self._failure_text(exc)})
+                            skip_batch[code] = "账号额度不足：本批跳过该平台"
+                            self.log(f"  ⚠ {name} 额度不足：{exc}")
+                            self.log(
+                                f"  {name} 本批不再重试；请充值、切换账号，"
+                                "或在后台使用 AI 抓取兜底"
+                            )
+                            if code in contexts:
+                                try:
+                                    contexts[code].close()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                contexts.pop(code, None)
+                                pages.pop(code, None)
                         except LoginExpiredError as exc:
                             # flag 只是提示：真实页面校验失败时立即摘掉，UI 会显示“去登录”
                             self._collector.clear_login_flag(code)
@@ -614,6 +666,12 @@ class Engine:
                     # 每条提问无论成败都回传，服务端统一解析并记录
                     with self._lock:
                         self._phase = "reporting"
+                    for result in results:
+                        self._set_channel_status(
+                            pid, result.get("platform") or "",
+                            result.get("status") or "failed",
+                            result.get("error") or "",
+                        )
                     try:
                         resp = remote.report_prompt(run_id, pid, results)
                         self.log(f"  已回传：{resp.get('prompt_status')} · 入库 {resp.get('records', 0)} 条")
@@ -670,6 +728,11 @@ class Engine:
                 self._countdown = 0
                 self._current_prompt_id = ""
                 self._phase = ""
+                current_results = dict((self._batch or {}).get("prompt_results") or {})
+                current_ids = list((self._batch or {}).get("prompt_ids") or [])
+                has_pending = any(
+                    current_results.get(pid) != "success" for pid in current_ids
+                )
                 if self._status == "running":
                     if aborted:
                         self._status = "failed"
@@ -677,6 +740,8 @@ class Engine:
                         self._status = "stopped"
                     elif self._error:
                         self._status = "error"
+                    elif has_pending:
+                        self._status = "incomplete"
                     else:
                         self._status = "done"
                 self._login_platform = ""
@@ -686,6 +751,8 @@ class Engine:
                 self.log("已停止；未完成项保留，可再次开始补采")
             elif self._error:
                 self.log(f"采集结束但有错误：{self._error}")
+            elif self._status == "incomplete":
+                self.log("本批执行结束但仍有未完成项；重新开始只补采失败渠道")
             else:
                 self.log("采集完成")
             # finish() 前把最终日志（含诊断包路径）推到服务端

@@ -82,6 +82,7 @@ def _batch_row(b: m.CollectShareBatch, prompts: dict[str, str] | None = None) ->
         "id": b.id, "status": b.status, "adapter": b.adapter,
         "fingerprint": b.fingerprint, "prompt_ids": prompt_ids,
         "prompt_results": results,
+        "platform_results": dict(b.platform_results or {}),
         "pending_prompt_ids": [pid for pid in prompt_ids if results.get(pid) != "success"],
         "log": (b.log or [])[-60:],
         "created_at": (b.created_at.isoformat() if b.created_at else None),
@@ -96,6 +97,52 @@ def _success_ids(batch: m.CollectShareBatch) -> set[str]:
         return prompt_ids
     results = batch.prompt_results or {}
     return {pid for pid in prompt_ids if results.get(pid) == "success"}
+
+
+def _reconcile_batch_completion(
+    db: Session, share: m.CollectShare, batch: m.CollectShareBatch,
+) -> bool:
+    """按当前启用平台范围重新结算未完成批次。
+
+    平台从品牌/提问配置中移除后，不应继续因为该平台的历史失败而锁住 query。
+    """
+    if not batch or batch.status not in ACTIVE_BATCH_STATUSES:
+        return False
+    from ..collector import successful_platforms, resolve_prompt_platforms
+
+    brand = db.get(m.Brand, share.brand_id)
+    prompt_ids = list(batch.prompt_ids or [])
+    prompts = {
+        p.id: p
+        for p in db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()
+    }
+    visible = {p["code"] for p in _required_platforms(db, share, prompt_ids)}
+    done_map = successful_platforms(db, share.brand_id, prompt_ids)
+    results = dict(batch.prompt_results or {})
+    changed = False
+    for pid in prompt_ids:
+        prompt = prompts.get(pid)
+        if not prompt or not brand:
+            continue
+        allowed = [
+            code for code in resolve_prompt_platforms(db, brand, prompt)
+            if code in visible
+        ]
+        if allowed and set(allowed) <= done_map.get(pid, set()):
+            if results.get(pid) != "success":
+                results[pid] = "success"
+                changed = True
+    if changed:
+        batch.prompt_results = results
+    if prompt_ids and all(results.get(pid) == "success" for pid in prompt_ids):
+        batch.status = "done"
+        batch.done_at = now_cn()
+        batch.log = (batch.log or [])[-200:] + [
+            f"[{now_cn().strftime('%H:%M:%S')}] "
+            "按当前启用平台重新结算：所有 query 均已成功，分配数据已释放"
+        ]
+        changed = True
+    return changed
 
 
 def _prompt_result(stats: dict | None) -> str:
@@ -200,6 +247,11 @@ def list_shares(db: Session = Depends(get_db)):
     out = []
     for s in shares:
         batches = db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == s.id).all()
+        reconciled = False
+        for b in batches:
+            reconciled = _reconcile_batch_completion(db, s, b) or reconciled
+        if reconciled:
+            db.commit()
         done_pids: set[str] = set()
         active_pids: set[str] = set()
         for b in batches:
@@ -323,13 +375,24 @@ def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Opti
         raise HTTPException(404, "分享链接无效或已删除")
     total = s.prompt_ids or []
 
+    all_batches = (
+        db.query(m.CollectShareBatch)
+        .filter(m.CollectShareBatch.share_id == s.id)
+        .order_by(m.CollectShareBatch.created_at.desc())
+        .all()
+    )
+    reconciled = False
+    for b in all_batches:
+        reconciled = _reconcile_batch_completion(db, s, b) or reconciled
+    if reconciled:
+        db.commit()
+
     # 已有未完成批次 → 直接返回（指纹绑定，刷新/重开都在）
-    batch = (db.query(m.CollectShareBatch)
-             .filter(m.CollectShareBatch.share_id == s.id,
-                     m.CollectShareBatch.fingerprint == fp,
-                     m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES))
-             .order_by(m.CollectShareBatch.created_at.desc())
-             .first())
+    batch = next(
+        (b for b in all_batches
+         if b.fingerprint == fp and b.status in ACTIVE_BATCH_STATUSES),
+        None,
+    )
     if batch:
         return s, batch, False
 
@@ -338,7 +401,7 @@ def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Opti
     # 已完成批次采过的提问视为已交付，绝不重复分配（否则采完刷新又能领到同样的提问）
     taken: set[str] = set()
     done_pids: set[str] = set()
-    for b in db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == s.id).all():
+    for b in all_batches:
         succeeded = _success_ids(b)
         done_pids.update(succeeded)
         if b.status in ACTIVE_BATCH_STATUSES:
@@ -394,6 +457,7 @@ def open_share(token: str, fp: str, db: Session = Depends(get_db)):
     assert batch is not None
     return {"share": {"note": s.note, "created_at": s.created_at.isoformat() if s.created_at else None},
             "batch": _batch_row(batch, _load_prompt_texts(db, batch.prompt_ids or [])),
+            "prompt_platform_statuses": _prompt_platform_statuses(db, s, batch),
             "exhausted": False, "batch_size": BATCH_SIZE}
 
 
@@ -470,6 +534,7 @@ def desktop_config(token: str, fp: str, db: Session = Depends(get_db)):
         "prompts": prompts,
         "platforms": _desktop_platforms(db, s, pids),
         "prompt_needed_platforms": _prompt_needed_platforms(db, s, pids),
+        "prompt_platform_statuses": _prompt_platform_statuses(db, s, batch),
         "exhausted": False,
     }
 
@@ -571,6 +636,7 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
     new_ids: list[tuple[str, str]] = []
     successes: set[str] = set(already)
     failures: list[tuple[str, str, str]] = []
+    reported_statuses: dict[str, dict] = {}
     for pr in payload.platforms:
         code = (pr.platform or "").strip()
         if code not in allowed:
@@ -578,6 +644,7 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
         # 补采回传「已有成功 / skipped」：计入成功，不再重复入库
         if code in already or (pr.status == "skipped" and "已有成功回答" in (pr.error or "")):
             successes.add(code)
+            reported_statuses[code] = {"status": "success", "error": ""}
             continue
         text = (pr.answer_text or "").strip()[:100_000]
         if pr.status == "success" and text:
@@ -595,10 +662,19 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
             )
             new_ids.append((brand.id, rec.id))
             successes.add(code)
+            reported_statuses[code] = {"status": "success", "error": ""}
         elif pr.status == "skipped":
             failures.append((code, "skipped", pr.error or "平台未配置对话页地址"))
+            reported_statuses[code] = {
+                "status": "skipped",
+                "error": (pr.error or "平台未配置对话页地址")[:500],
+            }
         else:
             failures.append((code, "failed", pr.error or "未抓到回答"))
+            reported_statuses[code] = {
+                "status": "failed",
+                "error": (pr.error or "未抓到回答")[:500],
+            }
 
     if any(kind == "failed" for _, kind, _ in failures):
         prompt_status = "failed"
@@ -612,6 +688,11 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
     results = dict(batch.prompt_results or {})
     results[payload.prompt_id] = prompt_status
     batch.prompt_results = results
+    platform_results = dict(batch.platform_results or {})
+    prompt_platforms = dict(platform_results.get(payload.prompt_id) or {})
+    prompt_platforms.update(reported_statuses)
+    platform_results[payload.prompt_id] = prompt_platforms
+    batch.platform_results = platform_results
     line = (
         f"[{now_cn().strftime('%H:%M:%S')}] 提问 {payload.prompt_id[-8:]}："
         f"{prompt_status}（成功平台 {len(successes)} 个"
@@ -669,9 +750,12 @@ def desktop_finish(token: str, payload: DesktopFinishBody, db: Session = Depends
         batch.done_at = None
         tail = "已手动停止；未完成项保留，可再次开始补采"
     elif pending:
-        batch.status = "released"
-        batch.done_at = now_cn()
-        tail = f"本批执行完毕：{len(pending)} 个失败项已回到待分配池"
+        batch.status = "incomplete"
+        batch.done_at = None
+        tail = (
+            f"本批执行结束但仍有 {len(pending)} 个未完成项；"
+            "指纹锁和原 query 保留，必须补采成功后才能进入下一批"
+        )
     else:
         batch.status = "done"
         batch.done_at = now_cn()
@@ -755,7 +839,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.11",
+        "version": "0.1.15",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""
@@ -944,10 +1028,11 @@ def _run_batch(batch_id: str, headless: bool = False, stop_evt: threading.Event 
                         "本批因平台风控中止；未完成项保留，全部成功前不能进入下一批"
                     ]
                 elif pending:
-                    b.status = "released"
-                    b.done_at = now_cn()
+                    b.status = "incomplete"
+                    b.done_at = None
                     b.log = (b.log or []) + [
-                        f"本批已执行完毕：成功项已释放；{len(pending)} 个失败项已回到待分配池"
+                        f"本批执行结束但仍有 {len(pending)} 个未完成项；"
+                        "指纹锁和原 query 保留，补采成功前不能进入下一批"
                     ]
                 else:
                     b.status = "done"
@@ -1133,6 +1218,52 @@ def _prompt_needed_platforms(db: Session, s: m.CollectShare, prompt_ids: list[st
         allowed = [c for c in resolve_prompt_platforms(db, brand, p) if c in visible]
         done = done_map.get(pid, set())
         out[pid] = [c for c in allowed if c not in done]
+    return out
+
+
+def _prompt_platform_statuses(
+    db: Session, s: m.CollectShare, batch: m.CollectShareBatch,
+) -> dict[str, list[dict]]:
+    """每条提问的渠道状态：成功以库内回答为准，失败/跳过以本批回传为准。"""
+    from ..collector import successful_platforms, resolve_prompt_platforms
+
+    prompt_ids = list(batch.prompt_ids or [])
+    brand = db.get(m.Brand, s.brand_id)
+    prompts = {
+        p.id: p
+        for p in db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()
+    }
+    visible = {p["code"]: p.get("name") or p["code"]
+               for p in _required_platforms(db, s, prompt_ids)}
+    done_map = successful_platforms(db, s.brand_id, prompt_ids)
+    stored_all = dict(batch.platform_results or {})
+    out: dict[str, list[dict]] = {}
+    for pid in prompt_ids:
+        prompt = prompts.get(pid)
+        allowed = (
+            [c for c in resolve_prompt_platforms(db, brand, prompt) if c in visible]
+            if prompt and brand else list(visible)
+        )
+        done = done_map.get(pid, set())
+        stored = dict(stored_all.get(pid) or {})
+        rows = []
+        for code in allowed:
+            detail = dict(stored.get(code) or {})
+            if code in done:
+                status = "success"
+                error = ""
+            else:
+                status = detail.get("status") or "pending"
+                if status not in {"failed", "skipped"}:
+                    status = "pending"
+                error = str(detail.get("error") or "")[:500]
+            rows.append({
+                "code": code,
+                "name": visible.get(code) or code,
+                "status": status,
+                "error": error,
+            })
+        out[pid] = rows
     return out
 
 

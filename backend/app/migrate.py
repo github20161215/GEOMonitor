@@ -72,6 +72,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("collection_runs", "details", "JSON NULL"),
     # collect_share_batches：逐 query 结果，重试时只补未完成项（2026-10-30 批次完成闸门）
     ("collect_share_batches", "prompt_results", "JSON NULL"),
+    # collect_share_batches：逐 query × 平台状态，用于分享页/桌面端渠道配色
+    ("collect_share_batches", "platform_results", "JSON NULL"),
 ]
 
 INDEXES: list[tuple[str, str, str]] = [

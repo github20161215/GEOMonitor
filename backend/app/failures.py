@@ -24,7 +24,7 @@ from app.timeutil import now_cn
 # 分类 code（顺序即匹配优先级：先具体后宽泛）
 CATEGORIES = (
     "captcha", "login_expired", "http_403", "http_auth", "http_5xx",
-    "selector", "timeout", "network", "empty", "unknown",
+    "quota", "selector", "timeout", "network", "empty", "unknown",
 )
 
 LABELS = {
@@ -33,6 +33,7 @@ LABELS = {
     "http_403": "HTTP 403",
     "http_auth": "HTTP 鉴权失败",
     "http_5xx": "HTTP 服务端错误",
+    "quota": "账号额度不足",
     "selector": "选择器/页面结构",
     "timeout": "超时",
     "network": "网络/代理",
@@ -41,7 +42,7 @@ LABELS = {
 }
 
 # 出现即停止本轮采集、等人工介入的类型
-HARD_STOP = ("captcha", "login_expired")
+HARD_STOP = ("captcha", "login_expired", "quota")
 
 # 注意顺序：captcha/login 最优先（风控文案里常带"超时/等待"字样，宽泛规则放后面）；
 # selector 先于 timeout（"Timeout 30000ms exceeded waiting for locator" 应归为选择器问题）
@@ -55,6 +56,10 @@ _RULES: tuple[tuple[str, re.Pattern], ...] = (
     ("http_403", re.compile(r"HTTP 403|403 Forbidden", re.I)),
     ("http_auth", re.compile(r"HTTP 40[12]|invalid api key|unauthorized|authentication", re.I)),
     ("http_5xx", re.compile(r"HTTP 5\d\d")),
+    ("quota", re.compile(
+        r"额度紧张|额度不足|余额不足|额度已用完|免费额度已用完|今日额度已用完|"
+        r"账户余额不足|服务额度已用尽|开通豆包订阅|quota exceeded|insufficient credit",
+        re.I)),
     ("selector", re.compile(
         r"选择器|未找到输入框|未抓到回答正文|waiting for|locator|selector|element not found", re.I)),
     ("timeout", re.compile(r"超时|timeout|timed out", re.I)),
@@ -81,6 +86,11 @@ def record_issue(db, brand, platform: str, code: str, detail: str = "") -> None:
 
     from . import models as m
 
+    impact = (
+        "本批已跳过该平台；请充值、切换账号或使用 AI 接口兜底后重试"
+        if code == "quota"
+        else "本轮采集已中止（未盲目重试）；请处理风控/登录态后重新触发采集"
+    )
     iid = f"iss{int(now_cn().timestamp() * 1000)}{uuid.uuid4().int % 10000:04d}"[:32]
     db.add(m.Issue(
         id=iid,
@@ -88,6 +98,6 @@ def record_issue(db, brand, platform: str, code: str, detail: str = "") -> None:
         title=f"采集受阻：{platform} {LABELS.get(code, code)}（需人工介入）",
         severity="critical",
         issue_type="collection",
-        impact="本轮采集已中止（未盲目重试）；请处理风控/登录态后重新触发采集",
+        impact=impact,
         evidence=[{"platform": platform, "category": code, "detail": (detail or "")[:500]}],
     ))
