@@ -266,8 +266,8 @@ def list_shares(db: Session = Depends(get_db)):
             "done": len(done_pids & set(total)),
             "active": len(active_pids & set(total)),
             "remaining": len([p for p in total if p not in done_pids and p not in active_pids]),
-            # 整批锁：生成分享时选中的全部提问，成功后才逐条移出勾选。
-            "locked_pids": sorted(set(total) - done_pids),
+            # 只有活动批次中的未完成提问需要锁定；未分配的剩余池不能被误标为锁定。
+            "locked_pids": sorted(active_pids & set(total)),
             "batches": len(batches),
             "done_batches": sum(1 for b in batches if b.status == "done"),
             # 已完成提问明细：管理端据此把"上批未完成、待采集"的提问默认勾选
