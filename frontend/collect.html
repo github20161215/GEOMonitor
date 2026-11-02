@@ -77,25 +77,13 @@
 <div class="wrap">
   <div class="head">
     <div class="logo">AB</div>
-    <div><h1>分配采集工作台</h1><span>领取属于你的采集任务，本页数据采集完成后自动释放</span></div>
+    <div><h1>分配采集工作台</h1><span>下载本机采集组件，任务仅在桌面端连接时领取</span></div>
   </div>
   <div id="main"><div class="card"><div class="err">加载中…</div></div></div>
 </div>
 
 <script>
-/* ---------- 浏览器指纹：唯一标识本机浏览器，服务端据此保留登录档案 ---------- */
-function getFingerprint() {
-  let fp = localStorage.getItem("ab_collect_fp");
-  if (!fp) {
-    const buf = new Uint8Array(16);
-    crypto.getRandomValues(buf);
-    fp = [...buf].map(b => b.toString(16).padStart(2, "0")).join("");
-    localStorage.setItem("ab_collect_fp", fp);
-  }
-  return fp;
-}
 const TOKEN = new URLSearchParams(location.search).get("token");
-const FP = getFingerprint();
 const APP_ROOT_PATH = (() => {
   const parts = location.pathname.split("/").filter(Boolean);
   const appIndex = parts.lastIndexOf("app");
@@ -143,14 +131,18 @@ async function downloadDesktop() {
 }
 
 async function boot() {
-  // 只保留任务领取与查看页；实际采集统一交给桌面小组件。
+  if (!TOKEN) {
+    renderError("链接缺少 token，请让分享者重新复制完整链接");
+    return;
+  }
+  // 公开链接页只提供桌面端入口，不在这里领取或锁定任务。
   try {
     const caps = await jget("/api/collect-share/capabilities");
     CAPABILITIES = {
       desktop: caps.desktop || CAPABILITIES.desktop,
     };
   } catch (e) { /* 旧版后端无该接口：按默认能力展示 */ }
-  await load();
+  renderEntry();
 }
 
 function esc(v) { return String(v ?? "").replace(/[&<>"]/g, s => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[s])); }
@@ -165,63 +157,8 @@ function renderError(msg) {
   document.getElementById("main").innerHTML = `<div class="card"><div class="err">😢 ${esc(msg)}</div></div>`;
 }
 
-/* ---------- 领取页 ---------- */
-let LOADING = false;
-async function load() {
-  if (!TOKEN) { renderError("链接缺少 token，请让分享者重新复制完整链接"); return; }
-  if (LOADING) return;
-  LOADING = true;
-  try {
-    const d = await jget(`/api/collect-share/${encodeURIComponent(TOKEN)}?fp=${encodeURIComponent(FP)}`);
-    if (d.exhausted) {
-      document.getElementById("main").innerHTML = `
-        <div class="card"><div class="done-hero">
-          <div class="ic">🎉</div>
-          <p><b>本批任务已全部分配完毕</b><br>感谢参与！没有剩余待采集的提问了。</p>
-        </div></div>`;
-      return;
-    }
-    renderWorkbench(d);
-  } catch (e) { renderError(e.message); return; }
-  finally { LOADING = false; }
-}
-
-function renderWorkbench(d) {
-  const b = d.batch;
-  const results = b.prompt_results || {};
-  const platformStatuses = d.prompt_platform_statuses || {};
-  const channelLine = (pid) => {
-    const rows = platformStatuses[pid] || [];
-    if (!rows.length) return "";
-    const chip = row => {
-      const state = row.status === "success" ? "success"
-        : row.status === "failed" || row.status === "skipped" ? "failed" : "pending";
-      const title = row.error ? ` title="${esc(row.error)}"` : "";
-      return `<span class="chip ${state}"${title}>${esc(row.name || row.code)}</span>`;
-    };
-    const ok = rows.filter(row => row.status === "success");
-    const bad = rows.filter(row => row.status !== "success");
-    return `<div class="channels">
-      <div class="chline"><span class="chlabel">成功渠道</span>${ok.length
-        ? ok.map(chip).join("") : '<span class="chip empty">暂无</span>'}</div>
-      <div class="chline"><span class="chlabel">未成功/待采</span>${bad.length
-        ? bad.map(chip).join("") : '<span class="chip empty">暂无</span>'}</div>
-    </div>`;
-  };
-  const items = (b.prompt_ids || []).map((pid, i) => {
-    const q = (b.prompts || {})[pid] || "（提问已删除）";
-    const result = results[pid];
-    const st = result === "success" || b.status === "done" ? '<span class="tag green">✔ 已完成</span>'
-      : result === "failed" ? '<span class="tag red">✕ 未完成</span>'
-      : result === "skipped" ? '<span class="tag amber">⊘ 已跳过</span>'
-      : b.status === "running" ? `<span class="tag gray" id="qst-${i}">采集中…</span>`
-      : '<span class="tag amber">待开始</span>';
-    return `<div class="qitem">
-      <div class="qhead"><span class="no">${i + 1}</span><span style="flex:1">${esc(q)}</span><span class="st">${st}</span></div>
-      ${channelLine(pid)}
-    </div>`;
-  }).join("");
-
+/* ---------- 公开入口页 ---------- */
+function renderEntry() {
   document.getElementById("main").innerHTML = `
     <div class="card desk">
       <h2>桌面小组件 · 本机采集 <span class="tag green">更稳</span></h2>
@@ -232,31 +169,19 @@ function renderWorkbench(d) {
           : '<button class="btn" disabled>安装包暂未发布</button>'}
         <button class="btn ghost" onclick="copyPageLink()">复制本页链接</button>
       </div>
-      <div class="hint">下载后打开小组件，粘贴本页链接即可领取同一批任务。</div>
+      <div class="hint">本页面只提供下载和链接，不会领取或锁定任务；在桌面小组件中点击“连接任务”后才会领取。</div>
     </div>
     <div class="card">
-      <h2>你分到的采集提问 <span class="tag">${(b.prompt_ids || []).length} 条</span></h2>
-      ${items}
-      <div class="hint">每人每批分配 3 条提问；由采集服务统一执行，采集完成的回答会自动进入品牌监控数据。</div>
+      <h2>使用步骤</h2>
+      <div class="qitem"><b>1.</b> 下载并打开 AnswerBit 采集小组件。</div>
+      <div class="qitem"><b>2.</b> 复制本页链接，粘贴到小组件的“连接任务”输入框。</div>
+      <div class="qitem"><b>3.</b> 配置平台登录后开始采集；采集成功的提问会自动释放。</div>
+      <div class="hint">关闭本网页不会影响任务。任务由桌面小组件按设备领取并持续保留。</div>
     </div>
-    ${renderBatchNotice(b)}
   `;
 }
 
-function renderBatchNotice(b) {
-  const results = b.prompt_results || {};
-  const pending = (b.prompt_ids || []).filter(pid => results[pid] !== "success").length;
-  if (!pending && b.status === "done") return "";
-  if (b.status === "failed") {
-    return `<div class="card" style="border-left:4px solid #dc2626"><div style="font-size:13px;color:#b91c1c">本批还有 <b>${pending}</b> 个勾选项未完成，上一轮采集中止。请使用桌面小组件重新采集；全部成功后才释放并允许领取下一批。</div></div>`;
-  }
-  return `<div class="card" style="border-left:4px solid #f59e0b"><div style="font-size:13px;color:#b45309">本批还有 <b>${pending}</b> 个勾选项未完成，系统已停止推进下一批。再次开始只会补采未完成项；全部成功后才释放并允许领取下一批。</div></div>`;
-}
-
 boot();
-setInterval(() => {
-  if (!document.hidden && TOKEN) load();
-}, 5000);
 </script>
 </body>
 </html>

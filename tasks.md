@@ -765,3 +765,81 @@ data/                  # 运行时数据：states/（登录态）、profiles/、
 - 背景：9.82 独立验收发现，同一分享第一批 incomplete 时，第二个指纹仍能领取 p4–p6；原 open_share 只检查“同一指纹”的未完成批次。
 - 修复（collect_share.py open_share）：领取前对 collect_shares 主记录 with_for_update() 加行锁；同指纹优先返回当前批，否则只要 share_id 下存在任一 status != done 的批次即返回 409，禁止领取下一批。全部成功 done 后才正常分配下一组 3 条。
 - 复验：`python _shot/accept_982/accept_982.py` → 51/51 PASS；额外两指纹并发领取测试得到一个 200、一个 409，DB 只创建 1 个批次。验收报告已更新为 PASS。
+
+### 9.84 新增「统计指标定义」管理页 + 发布上线服务器（2026-11-02）
+- 需求（截图）：侧栏「采集批次」上方增加「统计指标定义」，列出 提及率/正面率/信息准确率/提及·正面·准确达标天数/执行亮点 等，可增可改。
+- 后端（models.py + routers/admin.py）：新增 MetricDef 表（brand_id/name/definition/target/sort_order/时间戳，按品牌隔离）；新增 /api/admin/metric-defs 五接口（list/create/get/put/delete），同品牌同名查重 + audit_log，写法对齐 style-profiles。新表由 create_all 启动自动建。
+- 前端（admin/index.html）：导航项置于「采集批次」上方；views 注册 renderMetricDefs；列表/新增/编辑/删除复用 viewHead/table/rowBtn/uiConfirm；空库自动幂等载入 7 项默认指标（提及达标天数按去重保留 1 条）。
+- **部署（geo.zs-sy.com）**：代码打进镜像（无代码卷挂载），流程 = 备份服务器旧文件至 /root/geo_bak_20261102_metricdefs → scp 上传 3 个改动文件 → `docker compose build geomonitor-api && up -d`。验收：容器 healthy、容器内与公网 https://geo.zs-sy.com/geomonitor/api/health 均 ok、metric_defs 表已建、/api/admin/metric-defs 未带鉴权返回 401（路由已挂、鉴权正常）。
+- 环境备注：本地 backend/.env 缺失，回退占位密码连不上本地 MySQL（1045），本地跑后端需补真实 DATABASE_URL；线上为容器 geomonitor-db，不受影响。
+
+### 9.85 修复顶栏刷新闪现已删除品牌「蒙牛」（2026-11-02）
+- 反馈（截图）：蒙牛已删除，每次刷新后台顶栏先显示「蒙牛」。
+- 排查：DB 与 /api/meta 均正常（软删 deleted_at 置位、接口只返回存活品牌 新华三/KEEP）；根因是前端静态模板硬编码——admin/index.html 顶栏 `<span id="brandName">蒙牛</span>`、frontend/index.html 侧栏 `蒙/蒙牛`、app.js 数据摘要「品牌 蒙牛」与 AI 快捷问答回复「当前蒙牛品牌提及率」均写死。
+- 修复：admin 顶栏与前台侧栏占位改为「…」（meta 加载后由 JS 动态替换）；app.js 数据摘要与问答回复改为动态取 `state.meta.brand.brand_name`。admin 中其余「蒙牛」为输入框示例 placeholder，保留。app.js 语法检查通过。
+- 部署：备份至 /root/geo_bak_20261102_brandfix → scp 3 文件 → build + up -d → 线上 grep 验证顶栏已是「…」、app.js 零残留。
+
+### 9.86 解除分配采集「至少 4 条」限制（1 条即可）+ 修复 root_path 导致的权限越权（2026-11-02）
+- 需求：生成分享链接最低 1 条即可；0 条时提示「最少选择一个query」。先出技术方案 v1→v2 两轮评审后实施。
+- 后端（collect_share.py）：MIN_SHARE 4→1；400 文案统一「最少选择一个query」；`GET /collect-assign` 响应增加 `min_share`（含既有 brand_id 参数，未覆盖丢失）。
+- 前端（admin/index.html）：`openAssignModal(ids, minShare=1)` / `renderAssignShare(body, ids, minShare=1)` 参数贯通；生成校验 `ids.length < minShare`（阈值来自接口，兜底 1）；0 条提示与说明文案改写为「每位协作者最多领取 3 条；不足 3 条时按实际剩余数量分配」。
+- **实施中发现既有越权漏洞（与本次需求无因果）**：`auth_admin.guard()` 用 `request.url.path` 比对 PERM_MAP，线上 root_path=/geomonitor 使路径恒带前缀 → 所有栏目权限校验被跳过。实测非超管可无 prompts 权限创建分享（200）、无 audit 权限读日志（200）。修复：guard 先剥离 root_path 前缀再比对（+4 行）。回滚点 /root/geo_bak_20261102_minshare/backend/auth_admin.py。
+- 验收（线上隔离数据，KEEP 品牌，测后清理）：**16/16 PASS** —— P1-P5 权限回归（两种 URL 形态 GET/POST/audit 全 403、403 不产生记录）+ M0-M9 主链路（min_share=1 契约、空数组 400 且无记录、重复 ID 去重 total=1、1 条可领取、第二指纹 exhausted=true 非 409、统计 total=1 无负数、数据清理干净）。
+- 备注：测试中一次越权 POST 残留的空说明分享会触发「上一个分享未完成」拦截，验证时需先清理；已在验收脚本中处理。
+
+### 9.87 平台列表排序：国内渠道置顶（2026-11-02）
+- 需求：采集设置等处的平台列表把国内渠道排在海外渠道前面。
+- 实现（platforms.py）：新增 `PLATFORM_DISPLAY_ORDER`（国内 deepseek/doubao/yuanbao/kimi/qwen/wenxin → 海外 chatgpt/gemini/claude/perplexity → 未知平台最后）与 `platform_sort_key()`。
+- 应用：`/api/meta`（api.py）与 `/collector/adapters`（admin.py）两处列表按该键排序——采集设置、分配采集、提问渠道勾选、前台监测表全部统一生效。
+- 验证：本地 py_compile + 排序单测通过；发布后线上 `/api/meta` 实测顺序为 deepseek, doubao, yuanbao, kimi, qwen, wenxin, chatgpt, gemini, claude, perplexity。备份 /root/geo_bak_20261102_platformorder。
+
+### 9.88 引用标题抓取修复（采集侧 + 显示兜底 + 存量回填）（2026-11-02）
+- 现象：引用文章排行出现「文章 #2048057191324819853」「play.google.com」这类坏标题。
+- 根因：①浏览器通道 `_harvest_links` 只取 href，`_citations` 直接 `title=host`，从不抓页面/链接标题；②显示层 `_article_label` 的可读段分支被 `not looks_like_domain` 门控（该场景恒为 False），实际永远走不到，只能落到域名或「文章 #ID」。
+- 采集侧（collector_browser.py）：`_harvest_links` / `_expand_citations` 改为返回 `{href, text}`（链接可见文本）；新增 `_clean_link_text()` 过滤空/纯域名/「链接」「查看」等按钮文案；`_citations` 兼容字符串与 dict，标题优先用链接文本、失败回退域名。
+- 显示层（api.py `_article_label`）：重写兜底顺序 —— 商店 `?id=` 应用包名（Google Play · com.xxx）→ 末段可读 slug → 次末段 slug（仅当含连字符/中文/较长，避免 aibrief 这类栏目名）→ 「域名 · #ID」；新增 `_GENERIC_SEGMENTS` 与 `_readable_segment()`，过滤 details/article/answer 等通用段与 A2026…、1363571_961592_0 这类 ID 串。
+- 存量回填（新增 backend/scripts/fix_cite_titles.py）：对 title 为空/等于域名的引用，先实测抓 og:title/<title>（含验证页文案过滤），失败再用 URL 兜底；`trim_site_suffix()` 去掉「| 站点名」后缀。线上 20/20 条全部改善，复跑 0 条残留。例：`文章 #952694580` → `Keep - AI 运动教练`；`play.google.com` → `Google Play · com.bpmhealth.boostcamp`。
+- 验证：本地 py_compile + 10 类真实 URL 单测；线上 `/api/dashboard/overview` 排行 8 条全部可读。备份 /root/geo_bak_20261102_citationtitle。
+
+### 9.89 清空「新华三」今天之前的业务数据（2026-11-02）
+- 需求：把新华三今天以前的数据全部清空，只保留设置里的东西。
+- 盘点（brand_id=1792710969272073230，全部 519 条回答都在 2026-11-02 之前，今天 0 条）：answer_records 519 / answer_mentions 775 / citations 81 / metric_daily 180 / collection_runs 84 / issues 17 / reports 2 / articles 4 / article_links 6 / materials 3 / prompt_collect_batches 1 / collect_shares 1 / collect_share_batches 8（无 brand_id，按 share_id 关联）= **1701 行**。
+- 顺序：先整库备份 `mysqldump → /root/geo_dump_before_purge_20261102.sql`（1.4M，34 段 INSERT，dump completed 校验）→ 临时表标记待删 answer/articles → 动态扫 information_schema 找所有 answer_id / article_id 子表先删 → 再删父表 → 按 brand_id+时间删其余 → 最后重置聚合字段。
+- 保留（设置类）：brands、prompts 20 条、prompt_groups 2、metric_defs 7、brand_platform_configs 10、ai_gen_configs 2、sentiment_configs 1、competitors 2、style_profiles 1、platforms 10，以及全局 audit_logs。
+- 关键点：光删明细不够——`prompts` 的 exposure/score/sample_count/daily_avg_score/fluctuation/trace_article_cnt 是冗余聚合，不归零前端仍显示旧指标；`brands.task_count` 同理。两者已一并重置。
+- 脚本（新增，可复用）：`backend/scripts/purge_brand_data.py`（默认 dry-run，`--apply` 才写库，单事务）、`verify_purge.py`（清零/保留/聚合/跨品牌隔离四项校验）、`inspect_purge_scope.py`（品牌盘点）。
+- 复验：12 项清零 **ALL PASS**、9 项设置保留完好、prompts 聚合全 0、KEEP 品牌 5 条回答未受影响、`/api/meta` 200 正常。
+- 回滚：`docker exec -i geomonitor-db mysql -uanswerbit -p*** answerbit_geo < /root/geo_dump_before_purge_20261102.sql`。
+
+### 9.90 删除「新华三」全部用户提问（2026-11-02）
+- 需求：把新华三的用户提问也删除（9.89 保留了 prompts，本次一并清）。
+- 删除：prompts **20 条** + prompt_groups **2 个**（场景类 3 条 / AI基础设施选型 17 条）。子表 prompt_tag_rel、article_prompts 经动态扫描 prompt_id 列确认无关联残留（0 行）。
+- 说明：分组一并删除——提问清空后空分组只剩空壳；分组名已记入本文件，需要可原样重建。
+- 脚本（新增，可复用）：`backend/scripts/purge_prompts.py`（默认 dry-run，`--apply` 写库，`--keep-groups` 可只删提问保留分组）。
+- 复验：12 项业务数据仍全 0，prompts/prompt_groups 归 0，metric_defs 7、平台配置 10、竞品 2、AI 生文 2、情感 1 全部保留，KEEP 品牌 5 条回答未受影响，`/api/meta` 200。
+- 回滚：`/root/geo_dump_before_purge_20261102.sql`（17:07 全库备份，含这 20 条提问与 2 个分组）。
+
+### 9.91 输入框示例默认跟品牌名走（2026-11-02）
+- 需求（截图）：新增分组弹窗的分组名称示例写死「如：蒙牛GEO、蒙牛吃的」，要默认跟当前品牌。
+- 修改（admin/index.html）：openGroupModal / openMaterialModal 内取 `state.meta?.brand?.brand_name`，两处 placeholder 动态化——分组名称「如：新华三GEO、新华三相关的提问」、素材标题「如：新华三2026年中报道」。品牌新建表单的两处蒙牛示例保留（新建场景没有当前品牌可引用）。
+- 部署：备份 /root/geo_bak_20261102_brandname → scp admin/index.html → build + up -d，容器 healthy、线上 /admin/ 200，镜像内确认 2 处已动态化、残留「蒙牛」仅剩品牌表单 2 处。
+
+### 9.92 文章编辑：来源可编辑（2026-11-02）
+- 需求（截图）：文章管理编辑弹窗的「来源」是只读文本，要能改。
+- 后端（admin.py）：ArticleStateUpdate 增加 origin 字段，PATCH /articles/{id}/meta 校验取值 ai/local/published（非法值 400），改动计入 audit changed。
+- 前端（admin/index.html）：编辑弹窗「来源」只读 div 改为下拉（AI 生成 / 本地导入 / 外部发布，选项由 ART_ORIGIN_MAP 生成），保存时随 meta PATCH 提交；保存后列表刷新。
+- 提醒：origin 变更会影响内容管理页 Tab 归类（user Tab 过滤 origin!=ai），属编辑预期行为。
+- 验证：py_compile + 内嵌 JS node --check 通过；部署后容器 healthy、线上 /admin/ 200、镜像内确认新代码生效。备份 /root/geo_bak_20261102_artorigin。
+
+### 9.93 修复概览「引用文章排行」状态列恒显示「待发布」（2026-11-02）
+- 反馈（截图）：排行里知乎、Google Play 等站外引用全挂「待发布」徽章。
+- 根因：`_article_rank_rows` 返回的行根本没有 status 字段，前端 `x.status === 3 ? "已追踪" : "待发布"` 恒走 else → 所有行永远「待发布」；站外引用本无状态可言，系统内已发布文章也被错标。
+- 修复：①后端（api.py）文章反查时同时取 `article_state`，命中登记文章的行回填 article_id + article_state，未命中为 null；②前端（admin/index.html）状态列改为——命中文章按 ART_STATE_MAP 显示真实状态（待发布/生成中/已发布/已调整…），未命中显示灰色「站外内容」。
+- 验证：py_compile + 内嵌 JS node --check 通过；容器内直连 `_article_rank_rows`（KEEP 品牌）8 条全部正确输出 article_state=None（均为站外引用）；部署后容器 healthy。备份 /root/geo_bak_20261102_rankstatus。
+- 备注：前台 frontend/assets/app.js 的状态逻辑基于文章自身字段，无此 bug，未改。
+
+### 9.94 概览「引用文章排行」默认只看自家文章 + 自家/全部信源切换（2026-11-02）
+- 讨论：站外信源该不该出现在这个榜。结论——站外是 GEO 的核心观察对象（AI 提到你时引用了谁），但原形态全是应用商店下载页、且域名排行已覆盖域名维度，属于重复且不可行动。
+- 改法（admin/index.html）：卡片抽出 `artRankCardInner()`；右上角两个 chip「自家 / 全部信源」，默认 `ovArtScope="own"` 只列 `article_id` 非空的系统内登记文章（带真实状态、可点进详情）；切「全部信源」才混入站外 URL（灰色「站外内容」tag）。空态文案区分两种范围。
+- 实现：`ovArticles` 缓存当前概览数据，`setOverviewArtScope()` 只重绘该卡 `#cardArtRank` 的 innerHTML，不重新请求接口。
+- 验证：内嵌 JS node --check 通过；部署后容器 healthy、线上 /admin/ 200、镜像内确认函数已生效。备份 /root/geo_bak_20261102_artscope。

@@ -110,16 +110,26 @@ function render() {
 }
 
 function renderPlatforms(s) {
-  const sig = JSON.stringify(s.platforms.map((p) => [p.code, p.configured, !!p.chat_url]));
+  const sig = JSON.stringify(s.platforms.map((p) => [
+    p.code, p.configured, p.verified, !!p.chat_url, p.risk_cooldown,
+  ]));
   if (sig === PLATFORM_SIG) return;
   PLATFORM_SIG = sig;
   const box = $("platformList");
+  const duration = (seconds) => {
+    const min = Math.max(1, Math.ceil(Number(seconds || 0) / 60));
+    return min >= 60 ? `${Math.ceil(min / 60)} 小时` : `${min} 分钟`;
+  };
   box.innerHTML = s.platforms.map((p) => {
     let act;
     if (!p.chat_url) {
       act = '<span class="tag amber">未配置对话页</span>';
+    } else if (Number(p.risk_cooldown || 0) > 0) {
+      act = `<span class="tag red">风控冷却 ${duration(p.risk_cooldown)}</span><button class="mini" data-reset="${esc(p.code)}">重新登录</button>`;
+    } else if (p.configured && p.verified) {
+      act = `<span class="tag green">✔ 登录有效</span><button class="mini" data-reset="${esc(p.code)}">重新登录</button>`;
     } else if (p.configured) {
-      act = `<span class="tag green">✔ 已登录</span><button class="mini" data-reset="${esc(p.code)}">重新登录</button>`;
+      act = `<span class="tag amber">登录已保存 · 待校验</span><button class="mini" data-reset="${esc(p.code)}">重新登录</button>`;
     } else {
       act = `<button class="mini primary" data-login="${esc(p.code)}">去登录</button>`;
     }
@@ -237,11 +247,13 @@ function renderButtons(s) {
   } else {
     startBtn.classList.remove("hidden");
     stopBtn.classList.add("hidden");
-    const can = s.connected && s.all_configured && !s.login_running;
+    const cooling = (s.platforms || []).some((p) => p.chat_url && Number(p.risk_cooldown || 0) > 0);
+    const can = s.connected && s.all_configured && !s.login_running && !cooling;
     startBtn.disabled = !can;
     if (!s.connected) startBtn.textContent = "请先连接任务";
     else if (s.login_running) startBtn.textContent = "请先完成登录保存";
     else if (!s.all_configured) startBtn.textContent = "请先完成全部平台登录";
+    else if (cooling) startBtn.textContent = "有平台风控冷却，请重新登录或稍后再试";
     else if (s.status === "incomplete") startBtn.textContent = "补采未完成项";
     else startBtn.textContent = "开始采集";
   }

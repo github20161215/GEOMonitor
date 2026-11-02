@@ -108,6 +108,12 @@ async def guard(request: Request, db: Session = Depends(get_db)) -> None:
     if admin.is_super:
         return
     path = request.url.path
+    # 线上以 root_path（如 /geomonitor）部署，request.url.path 会带上前缀，
+    # 直接 startswith("/api/admin…") 永远不匹配 → 权限校验被整体跳过（越权）。
+    # 这里先剥掉 root_path 再比对，保证带前缀/不带前缀两种访问方式校验一致。
+    root = (request.scope.get("root_path") or "").rstrip("/")
+    if root and path.startswith(root + "/"):
+        path = path[len(root):]
     perms = set(admin.perms or [])
     if path == "/api/audit":
         if "audit" not in perms:

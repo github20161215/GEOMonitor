@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api/collect-share", tags=["collect-share"])
 admin_router = APIRouter(prefix="/api/admin", dependencies=[Depends(guard)], tags=["collect-share"])
 
 BATCH_SIZE = 3          # 每人每批分配的提问数
-MIN_SHARE = 4           # 创建分享要求的最少勾选数
+MIN_SHARE = 1           # 创建分享要求的最少勾选数（1 条即可）
 COOLDOWN = timedelta(minutes=10)   # 风控中止后的重试冷却时间
 ACTIVE_BATCH_STATUSES = ("assigned", "running", "incomplete", "failed")
 
@@ -180,7 +180,7 @@ class ShareCreateBody(BaseModel):
 def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
     ids = [i for i in dict.fromkeys(payload.prompt_ids) if i]
     if len(ids) < MIN_SHARE:
-        raise HTTPException(400, f"分配采集至少勾选 {MIN_SHARE} 条提问（当前 {len(ids)} 条），少量本机采集即可")
+        raise HTTPException(400, "最少选择一个query")
     prompts = db.query(m.Prompt).filter(m.Prompt.id.in_(ids)).all()
     if len(prompts) != len(ids):
         raise HTTPException(400, "部分提问不存在，请刷新后重试")
@@ -242,8 +242,17 @@ def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
 
 
 @admin_router.get("/collect-assign")
-def list_shares(db: Session = Depends(get_db)):
-    shares = db.query(m.CollectShare).order_by(m.CollectShare.created_at.desc()).all()
+def list_shares(brand_id: str | None = None, db: Session = Depends(get_db)):
+    # 品牌隔离：必须带 brand_id 才能按品牌过滤；不带 brand_id 的全量查询仅超级管理员可用，
+    # 避免普通管理员绕过前端直接拿到跨品牌数据（含分享 token）。
+    q = db.query(m.CollectShare)
+    if brand_id:
+        q = q.filter(m.CollectShare.brand_id == brand_id)
+    else:
+        admin = get_current_admin()
+        if not (admin and admin.is_super):
+            raise HTTPException(403, "普通管理员查询分配采集必须指定 brand_id")
+    shares = q.order_by(m.CollectShare.created_at.desc()).all()
     out = []
     for s in shares:
         batches = db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == s.id).all()
@@ -288,14 +297,27 @@ def list_shares(db: Session = Depends(get_db)):
                 for b in batches
             ],
         })
-    return {"list": out, "batch_size": BATCH_SIZE}
+    return {"list": out, "min_share": MIN_SHARE, "batch_size": BATCH_SIZE}
+
+
+def _assert_brand_scope(share: "m.CollectShare | None", brand_id: str | None) -> None:
+    """品牌隔离守卫：带 brand_id 时必须与对象所属品牌一致（否则 403）；
+    不带 brand_id 时仅超级管理员可跨品牌操作，普通管理员必须显式指定品牌。"""
+    if brand_id:
+        if share is None or share.brand_id != brand_id:
+            raise HTTPException(403, "该对象不属于当前品牌，已拒绝操作")
+        return
+    admin = get_current_admin()
+    if not (admin and admin.is_super):
+        raise HTTPException(403, "普通管理员操作分配采集必须指定 brand_id")
 
 
 @admin_router.post("/collect-assign/batches/{batch_id}/release")
-def release_share_batch(batch_id: str, db: Session = Depends(get_db)):
+def release_share_batch(batch_id: str, brand_id: str | None = None, db: Session = Depends(get_db)):
     batch = db.get(m.CollectShareBatch, batch_id)
     if not batch:
         raise HTTPException(404, "批次不存在")
+    _assert_brand_scope(db.get(m.CollectShare, batch.share_id), brand_id)
     if batch.status == "done":
         raise HTTPException(400, "该批次已全部完成，无需释放")
     if batch.status == "running":
@@ -325,10 +347,11 @@ def release_share_batch(batch_id: str, db: Session = Depends(get_db)):
 
 
 @admin_router.delete("/collect-assign/{share_id}")
-def delete_share(share_id: str, db: Session = Depends(get_db)):
+def delete_share(share_id: str, brand_id: str | None = None, db: Session = Depends(get_db)):
     s = db.get(m.CollectShare, share_id)
     if not s:
         raise HTTPException(404, "share not found")
+    _assert_brand_scope(s, brand_id)
     db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == share_id).delete(synchronize_session=False)
     admin = get_current_admin()
     db.add(m.AuditLog(team_id="", user_name=admin.username if admin else "system",
@@ -839,7 +862,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.15",
+        "version": "0.1.16",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

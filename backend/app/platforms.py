@@ -29,6 +29,24 @@ BUILTIN_AI_PLATFORM_CODES = (
 )
 BUILTIN_AI_PLATFORM_SET = set(BUILTIN_AI_PLATFORM_CODES)
 
+# 列表展示排序：国内平台在前、海外平台在后（/api/meta、采集设置、分配采集等共用）。
+# 未列出的平台（含自定义）排在已列出平台之后，按 code 字母序。
+PLATFORM_DISPLAY_ORDER = (
+    # 国内
+    "deepseek", "doubao", "yuanbao", "kimi", "qwen", "wenxin",
+    # 海外
+    "chatgpt", "gemini", "claude", "perplexity",
+)
+
+
+def platform_sort_key(code: str) -> tuple:
+    """平台 code → 排序键：国内在前，海外在后，未知平台最后。"""
+    c = (code or "").strip()
+    try:
+        return (0, PLATFORM_DISPLAY_ORDER.index(c), c)
+    except ValueError:
+        return (1, 0, c)
+
 
 def platform_label(code_or_name: str) -> str:
     """code 或自由文本 → 展示名。已知 code 翻译成中文，其余原样返回（自定义平台名）。"""

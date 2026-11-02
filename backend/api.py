@@ -1501,6 +1501,30 @@ def prompts(
 # --------------------------------------------------------------------------
 # 回答记录
 # --------------------------------------------------------------------------
+def _brand_mention_keywords(db: Session, brand_id: str) -> list[str]:
+    """品牌提及判定关键词：品牌名 + 别名（逗号/分号/斜杠分隔），小写。"""
+    brand = db.get(m.Brand, brand_id)
+    if not brand:
+        return []
+    kws = [(brand.brand_name or "").strip().lower()]
+    alias = (brand.alias or "").strip()
+    if alias:
+        kws += [x.strip().lower() for x in re.split(r"[,，;；/|]", alias) if x.strip()]
+    return [k for k in kws if k]
+
+
+def _citation_mention_flag(cite: dict, keywords: list[str]) -> bool:
+    """单条信源是否提及品牌：品牌名/别名出现在信源标题或链接里（大小写不敏感）。
+
+    口径说明：信源表没有独立的提及字段，这里用标题+URL 文本匹配近似判定，
+    例如标题「Keep - AI 运动教练」含品牌名 Keep → 已提及。
+    """
+    if not keywords:
+        return False
+    hay = f"{cite.get('title') or ''} {cite.get('url') or ''}".lower()
+    return any(k in hay for k in keywords)
+
+
 @router.get("/records")
 def records(
     brand_id: str,
@@ -1567,14 +1591,17 @@ def records(
         .all()
     )
     result = []
+    _mkw = _brand_mention_keywords(db, brand_id)
     for rec in items:
         data = row(rec)
         data["mentions"] = [
             row(x) for x in db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == rec.id).all()
         ]
-        data["citations"] = [
-            row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all()
-        ]
+        data["citations"] = []
+        for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all():
+            d = row(x)
+            d["mention"] = _citation_mention_flag(d, _mkw)
+            data["citations"].append(d)
         result.append(data)
     return {"list": result, "total": total, "page": page, "page_size": page_size}
 
@@ -1588,9 +1615,12 @@ def record_detail(answer_id: str, db: Session = Depends(get_db)):
     data["mentions"] = [
         row(x) for x in db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == answer_id).all()
     ]
-    data["citations"] = [
-        row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == answer_id).all()
-    ]
+    _mkw = _brand_mention_keywords(db, rec.brand_id)
+    data["citations"] = []
+    for x in db.query(m.Citation).filter(m.Citation.answer_id == answer_id).all():
+        d = row(x)
+        d["mention"] = _citation_mention_flag(d, _mkw)
+        data["citations"].append(d)
     prompt = db.get(m.Prompt, rec.prompt_id) if rec.prompt_id else None
     data["prompt"] = row(prompt) if prompt else None
     cards = db.query(m.ProductCard).filter(m.ProductCard.answer_id == answer_id).all()

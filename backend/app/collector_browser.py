@@ -799,13 +799,21 @@ class BrowserAdapter(PlatformAdapter):
             log.warning("截图失败: %s", exc)
             return None
 
-    def _harvest_links(self, page) -> list[str]:
-        """收集引用外链：常规 cite 选择器 + 引用面板展开增强（qwen 实测链路）。"""
-        links: list[str] = []
+    def _harvest_links(self, page) -> list[dict]:
+        """收集引用外链（带上链接可见文本，作为标题的第一来源）。
+
+        返回 [{href, text}]：text 是链接自身可见文字（如知乎标题、Google Play 应用名），
+        拿不到真实标题时由 _citations 回退到域名。
+        """
+        links: list[dict] = []
         if self.selectors.get("cite"):
             try:
                 links += page.eval_on_selector_all(
-                    self.selectors["cite"], "els => els.map(e => e.href).filter(Boolean)"
+                    self.selectors["cite"],
+                    """els => els.map(e => ({
+                        href: e.href,
+                        text: (e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim(),
+                    })).filter(x => x.href)""",
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -813,7 +821,7 @@ class BrowserAdapter(PlatformAdapter):
             links += self._expand_citations(page)
         return links
 
-    def _expand_citations(self, page) -> list[str]:
+    def _expand_citations(self, page) -> list[dict]:
         """展开「共参考 N 篇资料」面板，hover 来源卡触发渲染后抓全页外链。"""
         try:
             trig = page.locator('span.cursor-pointer:has-text("篇资料")')
@@ -834,14 +842,34 @@ class BrowserAdapter(PlatformAdapter):
             pass
         try:
             return page.evaluate(
-                """() => Array.from(document.querySelectorAll('a[href]')).map(a => a.href)
-                    .filter(h => h.startsWith('http')
-                        && !/qianwen\\.com|tongyi\\.com|mmstat\\.com|aliapp\\.org|\\.aliyun\\.com/.test(h))"""
+                """() => Array.from(document.querySelectorAll('a[href]'))
+                    .map(a => ({
+                        href: a.href,
+                        text: (a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim(),
+                    }))
+                    .filter(x => x.href.startsWith('http')
+                        && !/qianwen\\.com|tongyi\\.com|mmstat\\.com|aliapp\\.org|\\.aliyun\\.com/.test(x.href))"""
             )
         except Exception:  # noqa: BLE001
             return []
 
-    def _citations(self, links: list[str]) -> list[Citation]:
+    @staticmethod
+    def _clean_link_text(text: str) -> str:
+        """链接可见文本 → 可用标题；明显不是标题的（空、纯域名、按钮文案）返回空。"""
+        t = re.sub(r"\s+", " ", (text or "")).strip()
+        if len(t) < 2 or len(t) > 120:
+            return ""
+        low = t.lower()
+        if low in {"链接", "查看", "详情", "网页", "原文", "来源", "link", "source", "here"}:
+            return ""
+        # 纯域名/裸 URL 不算标题
+        if t.startswith("http") or "/" in t:
+            return ""
+        if "." in t and " " not in t and all(ch.isascii() for ch in t):
+            return ""
+        return t
+
+    def _citations(self, links) -> list[Citation]:
         # 平台自身域名（chat_url 的 host）不算引用信源
         own = set()
         m = re.match(r"https?://([^/]+)", self.cfg.get("chat_url") or "")
@@ -850,7 +878,13 @@ class BrowserAdapter(PlatformAdapter):
             own.add(h[4:] if h.startswith("www.") else h)
         seen: set[str] = set()
         out: list[Citation] = []
-        for url in links or []:
+        for it in links or []:
+            # 兼容旧调用：元素可能是 URL 字符串，也可能是 {href, text}
+            if isinstance(it, dict):
+                url = it.get("href") or ""
+                text = it.get("text") or ""
+            else:
+                url, text = it or "", ""
             if not url.startswith("http"):
                 continue
             host = url.split("/")[2].lower()
@@ -858,7 +892,9 @@ class BrowserAdapter(PlatformAdapter):
             if host in seen or host in own:
                 continue
             seen.add(host)
-            out.append(Citation(domain=host, url=url, title=host))
+            # 标题优先用链接可见文本（真实文章名/应用名），取不到才回退域名
+            title = self._clean_link_text(text) or host
+            out.append(Citation(domain=host, url=url, title=title))
             if len(out) >= MAX_CITATIONS:
                 break
         return out

@@ -75,6 +75,8 @@ class Brand(Base):
     verification_standard = Column(Text, default="")   # 品牌级核验标准（生文注入，满分100 目标90+）
     # 品牌级默认采集平台（平台 code 列表；空 = 跟随「AI 采集设置」启用的全部平台）
     collect_platforms = Column(JSON, default=list)
+    # 品牌级默认生文渠道（provider_code；空 = 无默认，回退「已启用且填好 Key」的渠道）
+    default_gen_platform = Column(String(50), default="")
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
     deleted_at = Column(DateTime, nullable=True)
@@ -153,6 +155,8 @@ class SentimentConfig(Base):
     endpoint = Column(String(500), default="")
     model = Column(String(200), default="")
     api_key = Column(String(500), default="")
+    provider_code = Column(String(50), default="")  # 当前打标渠道（GEN_PROVIDERS code，空=自定义）
+    keys = Column("sen_keys", JSON, default=dict)  # 渠道 -> API Key，按渠道分别保存；api_key 始终同步为当前渠道的 Key
     params = Column(JSON, default=dict)
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
@@ -464,6 +468,24 @@ class StyleProfile(Base):
     sample_excerpt = Column(Text, default="")          # 范文片段
     status = Column(String(32), default="active")      # active 启用 / archived 归档
     remark = Column(Text, default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class MetricDef(Base):
+    """统计指标定义：品牌 GEO 监测的指标口径与达标标准（按品牌隔离）。
+
+    与 metrics.py 计算的真实指标解耦——这里存的是「定义 / 口径 / 达标线」，
+    供运营在后台沉淀口径、统一对外的指标说明，可新增、编辑、删除。
+    """
+    __tablename__ = "metric_defs"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    name = Column(String(128), nullable=False)
+    definition = Column(Text, default="")        # 指标定义 / 口径
+    target = Column(String(255), default="")     # 达标标准（如 ≥ 60% / ≥ 20 天）
+    sort_order = Column(Integer, default=0)
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
 

@@ -11,7 +11,8 @@
 
 from datetime import date, datetime, timedelta
 from app.timeutil import now_cn
-from urllib.parse import unquote, urlparse
+from app.platforms import platform_sort_key
+from urllib.parse import parse_qs, unquote, urlparse
 import html as _html
 import re
 import threading
@@ -191,7 +192,10 @@ def meta(db: Session = Depends(get_db)):
             .order_by(m.Brand.created_at.asc())
             .all()
         ],
-        "platforms": [row(p) for p in db.query(m.Platform).filter(m.Platform.enabled.is_(True)).all()],
+        "platforms": sorted(
+            (row(p) for p in db.query(m.Platform).filter(m.Platform.enabled.is_(True)).all()),
+            key=lambda p: platform_sort_key(p["code"]),
+        ),
         "plans": [row(p) for p in db.query(m.BillingPlan).all()],
         "article_status": ARTICLE_STATUS,
         "prompt_status": PROMPT_STATUS,
@@ -271,11 +275,39 @@ def _own_markers(db: Session, brand_id: str) -> tuple[set[str], set[str]]:
     return hosts, urls
 
 
+# 详情页路径里的通用段，不能当标题用（.../article/details/12345 之类）
+_GENERIC_SEGMENTS = {
+    "details", "detail", "index", "default", "article", "articles", "post", "posts",
+    "news", "content", "view", "item", "items", "story", "page", "p", "a", "s",
+    "question", "answer", "info", "html", "main", "web", "m", "mp", "share",
+}
+
+
+def _readable_segment(seg: str) -> str:
+    """URL 路径段 → 可读标题片段；ID 型/通用词/过短的一律不要。"""
+    s = (seg or "").strip()
+    s = re.sub(r"\.(s?htm|html|php|aspx?|jsp)$", "", s, flags=re.I)
+    s = unquote(s).strip()
+    if len(s) < 4 or s.isdigit() or s.lower() in _GENERIC_SEGMENTS:
+        return ""
+    # A202609141277267、3944962806873478、1363571_961592_0 这类 ID 型串不是标题
+    if re.fullmatch(r"[A-Za-z]{0,6}\d{6,}", s):
+        return ""
+    if all(ch.isascii() for ch in s) and sum(ch.isdigit() for ch in s) >= 5 and not re.search(r"[A-Za-z]{4,}", s):
+        return ""
+    # slug 形式（keep-ai-yun-dong-jiao-lian）转成可读词
+    if s.count("-") >= 2 and all(ch.isascii() for ch in s):
+        s = s.replace("-", " ")
+    if "." in s and " " not in s and all(ch.isascii() for ch in s):
+        return ""
+    return s[:80]
+
+
 def _article_label(url: str, title: str, domain: str) -> str:
     """引用文章的显示标题。
 
-    采集链路早期没抓到页面标题时，title 里存的是域名本身；
-    这种情况回退到 URL 最后一段路径（去扩展名、URL 解码），再不行给「未命名文章」。
+    采集链路没抓到页面标题时，title 里存的是域名本身；这种情况依次回退：
+    商店类 URL 的应用 ID（?id=com.xxx）→ 路径里可读的 slug → 「域名 · #数字ID」。
     """
     t = (title or "").strip()
     d = (domain or "").lower()
@@ -287,15 +319,35 @@ def _article_label(url: str, title: str, domain: str) -> str:
     )
     if t and not looks_like_domain:
         return t
-    path = (urlparse(url or "").path or "").strip("/")
-    seg = path.rsplit("/", 1)[-1] if path else ""
-    if seg:
-        seg = re.sub(r"\.(s?htm|html|php|aspx?|jsp)$", "", seg, flags=re.I)
-        seg = unquote(seg)
-        if seg and not seg.isdigit() and len(seg) >= 4 and not looks_like_domain:
-            return seg[:80]
-        if seg.isdigit():
-            return f"文章 #{seg}"
+
+    parsed = urlparse(url or "")
+    # 应用商店详情页：Google Play 等用 ?id=com.xxx（或 appId/package），包名比域名可辨识
+    qs = parse_qs(parsed.query or "")
+    for key in ("id", "appId", "app_id", "package"):
+        app_id = (qs.get(key) or [""])[0].strip()
+        if app_id and re.fullmatch(r"[A-Za-z0-9_.\-]{3,80}", app_id) and "." in app_id:
+            store = "Google Play" if "play.google" in d else "应用商店"
+            return f"{store} · {app_id}"[:80]
+
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    # 1) 末段本身可读就直接用
+    if segs:
+        tail = _readable_segment(segs[-1])
+        if tail:
+            return tail
+    # 2) 末段是 ID、次末段像 slug（含连字符 / 中文 / 足够长）时才用次末段
+    #    仅此一档，避免把 aibrief、article 这类栏目名当标题
+    if len(segs) >= 2:
+        prev_raw = segs[-2]
+        prev = _readable_segment(prev_raw)
+        if prev and (re.search(r"[\u4e00-\u9fff]", prev) or "-" in prev_raw or len(prev) >= 10):
+            return prev
+
+    # 3) 只剩 ID 型路径段：带上域名，至少能看出是哪个站点
+    for seg in reversed(segs):
+        ident = re.sub(r"\.(s?htm|html|php|aspx?|jsp)$", "", unquote(seg), flags=re.I).strip()
+        if re.fullmatch(r"[A-Za-z]{0,6}\d{5,}", ident):
+            return f"{d} · #{ident}" if d else f"文章 #{ident}"
     return t or "未命名文章"
 
 
@@ -747,29 +799,30 @@ def _article_rank_rows(db: Session, brand_id: str, days: int = 30, limit: int | 
     - limit=None 返回全部（供完整榜单弹框）
     """
     own_hosts, own_urls = _own_markers(db, brand_id)
-    # 自有文章反查：引用的 URL 或标题命中系统内登记的文章 → 带出 article_id，
-    # 前端点自有文章可直接跳内容管理的文章详情。匹配源：发布追踪链接 + 文章发布链接，标题兜底。
-    url2art: dict[str, str] = {}
-    title2art: dict[str, str] = {}
-    for aid, atitle, purl in (
-        db.query(m.Article.id, m.Article.title, m.Article.publish_url)
+    # 自有文章反查：引用的 URL 或标题命中系统内登记的文章 → 带出 article_id + article_state，
+    # 前端点自有文章可直接跳内容管理的文章详情、状态列显示真实状态。匹配源：发布追踪链接 + 文章发布链接，标题兜底。
+    url2art: dict[str, tuple[str, str]] = {}
+    title2art: dict[str, tuple[str, str]] = {}
+    for aid, atitle, purl, astate in (
+        db.query(m.Article.id, m.Article.title, m.Article.publish_url, m.Article.article_state)
         .filter(m.Article.brand_id == brand_id)
         .all()
     ):
         t_n = (atitle or "").strip().lower()
         if t_n and t_n not in title2art:
-            title2art[t_n] = aid
+            title2art[t_n] = (aid, astate or "draft")
         u_n = (purl or "").strip().rstrip("/")
         if u_n and u_n not in url2art:
-            url2art[u_n] = aid
-    for aid, lurl in (
-        db.query(m.ArticleLink.article_id, m.ArticleLink.url)
+            url2art[u_n] = (aid, astate or "draft")
+    for aid, lurl, astate in (
+        db.query(m.ArticleLink.article_id, m.ArticleLink.url, m.Article.article_state)
+        .join(m.Article, m.Article.id == m.ArticleLink.article_id)
         .filter(m.ArticleLink.brand_id == brand_id)
         .all()
     ):
         u_n = (lurl or "").strip().rstrip("/")
         if u_n and aid and u_n not in url2art:
-            url2art[u_n] = aid
+            url2art[u_n] = (aid, astate or "draft")
     now = now_cn()
     rows = (
         db.query(m.Citation.url, m.Citation.title, m.Citation.domain)
@@ -795,6 +848,7 @@ def _article_rank_rows(db: Session, brand_id: str, days: int = 30, limit: int | 
                 "count": 0,
                 "own": False,
                 "article_id": None,
+                "article_state": None,   # 命中系统内文章时回填；None = 站外内容
             },
         )
         item["count"] += 1
@@ -806,13 +860,13 @@ def _article_rank_rows(db: Session, brand_id: str, days: int = 30, limit: int | 
             item["own"] = True
         if not item.get("article_id"):
             if u and u in url2art:
-                item["article_id"] = url2art[u]
+                item["article_id"], item["article_state"] = url2art[u]
             else:
                 t1 = (title or "").strip().lower()
                 t2 = (item["title"] or "").strip().lower()
                 hit = title2art.get(t1) or title2art.get(t2)
                 if hit:
-                    item["article_id"] = hit
+                    item["article_id"], item["article_state"] = hit
     out = sorted(art_map.values(), key=lambda x: (-x["count"], x["title"]))
     if limit is not None:
         out = out[:limit]
@@ -1523,6 +1577,30 @@ def prompts(
 # --------------------------------------------------------------------------
 # 回答记录
 # --------------------------------------------------------------------------
+def _brand_mention_keywords(db: Session, brand_id: str) -> list[str]:
+    """品牌提及判定关键词：品牌名 + 别名（逗号/分号/斜杠分隔），小写。"""
+    brand = db.get(m.Brand, brand_id)
+    if not brand:
+        return []
+    kws = [(brand.brand_name or "").strip().lower()]
+    alias = (brand.alias or "").strip()
+    if alias:
+        kws += [x.strip().lower() for x in re.split(r"[,，;；/|]", alias) if x.strip()]
+    return [k for k in kws if k]
+
+
+def _citation_mention_flag(cite: dict, keywords: list[str]) -> bool:
+    """单条信源是否提及品牌：品牌名/别名出现在信源标题或链接里（大小写不敏感）。
+
+    口径说明：信源表没有独立的提及字段，这里用标题+URL 文本匹配近似判定，
+    例如标题「Keep - AI 运动教练」含品牌名 Keep → 已提及。
+    """
+    if not keywords:
+        return False
+    hay = f"{cite.get('title') or ''} {cite.get('url') or ''}".lower()
+    return any(k in hay for k in keywords)
+
+
 @router.get("/records")
 def records(
     brand_id: str,
@@ -1589,14 +1667,17 @@ def records(
         .all()
     )
     result = []
+    _mkw = _brand_mention_keywords(db, brand_id)
     for rec in items:
         data = row(rec)
         data["mentions"] = [
             row(x) for x in db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == rec.id).all()
         ]
-        data["citations"] = [
-            row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all()
-        ]
+        data["citations"] = []
+        for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all():
+            d = row(x)
+            d["mention"] = _citation_mention_flag(d, _mkw)
+            data["citations"].append(d)
         result.append(data)
     return {"list": result, "total": total, "page": page, "page_size": page_size}
 
@@ -1610,9 +1691,12 @@ def record_detail(answer_id: str, db: Session = Depends(get_db)):
     data["mentions"] = [
         row(x) for x in db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == answer_id).all()
     ]
-    data["citations"] = [
-        row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == answer_id).all()
-    ]
+    _mkw = _brand_mention_keywords(db, rec.brand_id)
+    data["citations"] = []
+    for x in db.query(m.Citation).filter(m.Citation.answer_id == answer_id).all():
+        d = row(x)
+        d["mention"] = _citation_mention_flag(d, _mkw)
+        data["citations"].append(d)
     prompt = db.get(m.Prompt, rec.prompt_id) if rec.prompt_id else None
     data["prompt"] = row(prompt) if prompt else None
     cards = db.query(m.ProductCard).filter(m.ProductCard.answer_id == answer_id).all()

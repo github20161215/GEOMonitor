@@ -33,6 +33,11 @@ PLATFORM_SELECTORS = {
         "new_chat": "text=新对话",
         "input": '[contenteditable="true"]',
         "send": "",
+        "login_indicator": (
+            '[role="dialog"][class*="login"], '
+            '[class*="login-modal"][class*="mask"], '
+            '[class*="login-dialog"]'
+        ),
         "answer": ".answer-common-card",
         "cite": ".answer-common-card a[href]",
         "cite_expand": True,
@@ -42,6 +47,19 @@ PLATFORM_SELECTORS = {
         "input": '[contenteditable="true"]',
         "send": "",
         "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
+        "login_trigger": '[data-testid="to_login_button"]',
+    },
+    "kimi": {
+        "new_chat": 'text=新建会话',
+        "input": '[contenteditable="true"]',
+        "send": "",
+        "login_indicator": (
+            ".login-modal-next-mask, .login-desktop-cn, "
+            '[data-testid="login-phone-input"], '
+            '[data-testid="login-code-input"], '
+            '[data-testid="login-submit"]'
+        ),
+        "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
     },
     # 元宝（2026-10 实测类名；类名漂移时仍保留文本锚点和结构兜底）
     "yuanbao": {
@@ -76,6 +94,22 @@ PLATFORM_SELECTORS = {
 
 # 千问统一入口：避免经过 tongyi.com/qianwen 或 /qianwen/ 中间重定向后卡骨架屏
 QWEN_CHAT_URL = "https://www.qianwen.com/"
+KIMI_CHAT_URL = "https://www.kimi.com/"
+
+# 浏览器级直连：国内 AI 平台和风控校验资源不经过用户本机代理。
+DOMESTIC_DIRECT_BYPASS = ";".join((
+    "localhost", "127.0.0.1", "<local>",
+    "deepseek.com", "*.deepseek.com",
+    "doubao.com", "*.doubao.com", "*.bytedance.com", "*.zijieapi.com",
+    "*.byteimg.com", "*.volccdn.com",
+    "kimi.com", "*.kimi.com", "moonshot.cn", "*.moonshot.cn",
+    "qianwen.com", "*.qianwen.com",
+    "aliyun.com", "*.aliyun.com", "aliyuncs.com", "*.aliyuncs.com",
+    "alicdn.com", "*.alicdn.com", "*.tbcdn.cn",
+    "tencent.com", "*.tencent.com", "qq.com", "*.qq.com",
+))
+
+RISK_COOLDOWN_STEPS = (10 * 60, 60 * 60, 4 * 60 * 60)
 
 # 与 backend/app/collector_browser.py 保持一致的回答区兜底链
 ANSWER_FALLBACKS = [
@@ -129,12 +163,13 @@ GENERIC_CONTAINERS = ("main", "body", "#app", "#root", "div")
 CAPTCHA_KEYWORDS = (
     "请拖动下方滑块", "拖动滑块", "完成验证", "安全验证", "请完成以下操作",
     "通过验证以确保正常访问", "请选择所有符合", "拖拽到下方", "请按住滑块",
-    "请完成下列验证", "点击此处完成验证", "验证码", "请拖拽", "语义推理",
+    "请完成下列验证", "点击此处完成验证", "请拖拽", "语义推理",
     "请求过于频繁", "操作过于频繁", "访问过于频繁",
 )
 CAPTCHA_URL_HINTS = (
     "verifycenter/captcha", "verify.zijieapi.com", "captcha/v2",
-    "captcha-delivery", "geetest", "nocaptcha",
+    "captcha-delivery", "geetest", "nocaptcha", "action=captcha",
+    "baxia-dialog-content", "punish?x5secdata",
 )
 QUOTA_TEXT_HINTS = (
     "额度紧张", "额度不足", "余额不足", "额度已用完", "免费额度已用完",
@@ -274,6 +309,7 @@ class LocalCollector:
         )
         self.log = log
         self.last_diagnostic = ""
+        self._verified_logins: set[str] = set()
 
     # ---- 档案与登录态 ----
     def profile_dir(self, platform: str) -> str:
@@ -287,12 +323,22 @@ class LocalCollector:
     def is_logged_in(self, platform: str) -> bool:
         return os.path.isfile(self.login_flag(platform))
 
+    def is_login_verified(self, platform: str) -> bool:
+        """本次进程内是否已通过真实页面校验；存档标记本身不算已验证。"""
+        return platform in self._verified_logins
+
+    def mark_login_verified(self, platform: str) -> None:
+        self._verified_logins.add(platform)
+
     def mark_logged_in(self, platform: str) -> None:
         with open(self.login_flag(platform), "w", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+        self.mark_login_verified(platform)
+        self.clear_risk_state(platform)
 
     def clear_login_flag(self, platform: str) -> None:
         """登录态失效时只摘标记，保留 profile 方便用户重新登录。"""
+        self._verified_logins.discard(platform)
         try:
             os.remove(self.login_flag(platform))
         except FileNotFoundError:
@@ -305,6 +351,61 @@ class LocalCollector:
 
         path = self.profile_dir(platform)
         shutil.rmtree(path, ignore_errors=True)
+        self._verified_logins.discard(platform)
+
+    # ---- 风控冷却：只阻止频繁重试，不尝试绕过验证码 ----
+    def risk_state_path(self, platform: str) -> str:
+        return os.path.join(self.profile_dir(platform), "risk_state.json")
+
+    def _read_risk_state(self, platform: str) -> dict:
+        try:
+            with open(self.risk_state_path(platform), "r", encoding="utf-8") as f:
+                state = json.load(f)
+            return state if isinstance(state, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def risk_cooldown_remaining(self, platform: str) -> int:
+        state = self._read_risk_state(platform)
+        try:
+            remaining = int(float(state.get("blocked_until") or 0) - time.time())
+        except (TypeError, ValueError):
+            return 0
+        return max(0, remaining)
+
+    def record_risk_hit(self, platform: str) -> int:
+        """记录验证码/风控，返回本次冷却秒数。连续命中逐步延长。"""
+        now = time.time()
+        state = self._read_risk_state(platform)
+        try:
+            last_hit = float(state.get("last_hit") or 0)
+        except (TypeError, ValueError):
+            last_hit = 0
+        try:
+            strikes = int(state.get("strikes") or 0)
+        except (TypeError, ValueError):
+            strikes = 0
+        if now - last_hit > 24 * 60 * 60:
+            strikes = 0
+        strikes = min(len(RISK_COOLDOWN_STEPS), max(1, strikes + 1))
+        cooldown = RISK_COOLDOWN_STEPS[strikes - 1]
+        blocked_until = now + cooldown
+        with open(self.risk_state_path(platform), "w", encoding="utf-8") as f:
+            json.dump({
+                "strikes": strikes,
+                "last_hit": now,
+                "blocked_until": blocked_until,
+                "cooldown_seconds": cooldown,
+            }, f, ensure_ascii=False, indent=2)
+        return cooldown
+
+    def clear_risk_state(self, platform: str) -> None:
+        try:
+            os.remove(self.risk_state_path(platform))
+        except FileNotFoundError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---- 选择器 ----
     @staticmethod
@@ -327,13 +428,15 @@ class LocalCollector:
 
     @staticmethod
     def chat_url_for(cfg: dict) -> str:
-        """千问统一走 www.qianwen.com，兼容旧服务端下发的重定向地址。"""
+        """千问/Kimi 统一走最新入口，兼容旧服务端下发的重定向地址。"""
         code = (cfg.get("code") or "").strip()
         url = (cfg.get("chat_url") or "").strip()
         low = url.lower()
         if (code == "qwen" or "qianwen.com" in low
                 or "tongyi.com/qianwen" in low or "chat.qwen.ai" in low):
             return QWEN_CHAT_URL
+        if code == "kimi" or "kimi.moonshot.cn" in low:
+            return KIMI_CHAT_URL
         return url
 
     @staticmethod
@@ -351,15 +454,54 @@ class LocalCollector:
         return [s for s in cls.answer_selectors(sel) if s not in GENERIC_CONTAINERS]
 
     # ---- 浏览器启动 ----
+    @staticmethod
+    def _transient_launch_error(exc: Exception) -> bool:
+        """浏览器秒退/被顶掉类瞬时错误，清理残留后重试有意义。
+
+        「Executable doesn't exist」（驱动缺浏览器下载）等确定性错误不在此列。
+        """
+        text = str(exc).lower()
+        return (
+            "has been closed" in text
+            or "target closed" in text
+            or "browser closed" in text
+            or "crashed" in text
+        )
+
+    def _recover_profile(self, profile: str) -> None:
+        """启动失败后的自愈：杀掉占用采集 profile 的残留浏览器并清掉陈旧锁文件。"""
+        self.kill_profile_browsers()
+        time.sleep(1.0)
+        for name in ("lockfile", "SingletonLock", "SingletonCookie", "SingletonSocket"):
+            path = os.path.join(profile, name)
+            try:
+                if os.path.isfile(path) or os.path.islink(path):
+                    os.remove(path)
+            except OSError:  # noqa: PERF203
+                pass
+
+    def _launch_channel(self, pw, channel: str | None, common: dict, for_login: bool):
+        kwargs = dict(common)
+        if channel:
+            kwargs["channel"] = channel
+        ctx = pw.chromium.launch_persistent_context(**kwargs)
+        if not for_login:
+            self._stealth(ctx)
+        return ctx
+
     def launch_context(self, pw, platform: str, headless: bool = False,
                        *, for_login: bool = False):
         """真实 Chrome / Edge 优先；都没有才退回内置 Chromium。
 
         for_login=True：不加 stealth 脚本，并阻止 AutomationControlled 黄条（仅作 CDP 回退路径）。
         采集流程仍走默认反检测注入。
+
+        任一渠道报「浏览器秒退/已关闭」类瞬时错误（多为残留进程占着采集 profile、
+        Edge 启动增强后台驻留、浏览器自动更新瞬间），自动清理残留进程与锁文件后
+        重试一次——不要求业务手动杀进程或关设置。
         """
         profile = self.profile_dir(platform)
-        args = ["--lang=zh-CN"]
+        args = ["--lang=zh-CN", f"--proxy-bypass-list={DOMESTIC_DIRECT_BYPASS}"]
         if for_login:
             args.append("--disable-blink-features=IdleDetection")
         common = dict(
@@ -371,25 +513,23 @@ class LocalCollector:
             ignore_default_args=["--enable-automation"],
             chromium_sandbox=chromium_sandbox_enabled(),
         )
-        last = None
-        for channel in ("chrome", "msedge"):
-            try:
-                ctx = pw.chromium.launch_persistent_context(channel=channel, **common)
-                if not for_login:
-                    self._stealth(ctx)
-                return ctx
-            except Exception as exc:  # noqa: BLE001
-                last = exc
-                self.log(f"启动 {channel} 失败：{str(exc)[:120]}")
-        try:
-            ctx = pw.chromium.launch_persistent_context(**common)
-            if not for_login:
-                self._stealth(ctx)
-            return ctx
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f"无法启动本机浏览器（请先安装 Chrome 或 Edge）：{str(last or exc)[:200]}"
-            ) from exc
+        last: Exception | None = None
+        for channel in ("chrome", "msedge", None):
+            label = channel or "chromium"
+            for attempt in (1, 2):
+                try:
+                    return self._launch_channel(pw, channel, common, for_login)
+                except Exception as exc:  # noqa: BLE001
+                    last = exc
+                    self.log(f"启动 {label}（第 {attempt} 次）失败：{str(exc)[:160]}")
+                    if attempt == 1 and self._transient_launch_error(exc):
+                        self._recover_profile(profile)
+                        time.sleep(1.5)
+                        continue
+                    break
+        raise RuntimeError(
+            f"无法启动本机浏览器（请先安装 Chrome 或 Edge）：{str(last or '')[:200]}"
+        ) from last
 
     @staticmethod
     def _stealth(ctx) -> None:
@@ -407,25 +547,62 @@ class LocalCollector:
 
     # ---- 系统浏览器（登录用，不走 CDP） ----
     @staticmethod
-    def _system_browser_candidates() -> list[tuple[str, str]]:
-        """返回 (可执行文件, 名称) 列表，Chrome 优先。"""
+    def _discovered_browser_exes() -> list[str]:
+        """尽力枚举本机 Chrome/Edge 安装路径：标准目录 + 常见盘符 + 注册表 App Paths。
+
+        覆盖绿色版/装到 D 盘等非标准安装位置，避免「明明装了 Chrome 却找不到」。
+        顺序保证 Chrome 优先于 Edge。
+        """
         local = os.environ.get("LOCALAPPDATA", "")
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")
         pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        pairs = [
-            (os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"), "Chrome"),
-            (os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"), "Chrome"),
-            (os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"), "Chrome"),
-            (os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"), "Edge"),
-            (os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"), "Edge"),
-            (os.path.join(local, "Microsoft", "Edge", "Application", "msedge.exe"), "Edge"),
-        ]
-        out = []
-        seen = set()
-        for exe, label in pairs:
+        bases = [pf, pf86, local]
+        for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
+            drive = f"{letter}:\\"
+            if os.path.isdir(drive):
+                bases.extend((
+                    os.path.join(drive, "Program Files"),
+                    os.path.join(drive, "Program Files (x86)"),
+                    drive,
+                ))
+        chrome: list[str] = []
+        edge: list[str] = []
+        for base in bases:
+            chrome.append(os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"))
+            edge.append(os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"))
+        # 注册表 App Paths：覆盖任意自定义安装位置
+        try:
+            import winreg
+
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                for root in (
+                    "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths",
+                    "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths",
+                ):
+                    for exe in ("chrome.exe", "msedge.exe"):
+                        try:
+                            with winreg.OpenKey(hive, "\\".join((root, exe))) as key:
+                                val = (winreg.QueryValueEx(key, "")[0] or "").strip().strip('"')
+                        except OSError:
+                            continue
+                        if val.lower().endswith(".exe") and os.path.isfile(val):
+                            (chrome if exe == "chrome.exe" else edge).append(
+                                os.path.normpath(val)
+                            )
+        except Exception:  # noqa: BLE001  非 Windows / 注册表不可读
+            pass
+        return [*chrome, *edge]
+
+    @staticmethod
+    def _system_browser_candidates() -> list[tuple[str, str]]:
+        """返回 (可执行文件, 名称) 列表，Chrome 优先。"""
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for exe in LocalCollector._discovered_browser_exes():
             key = os.path.normcase(os.path.abspath(exe)) if exe else ""
             if exe and key not in seen and os.path.isfile(exe):
                 seen.add(key)
+                label = "Edge" if os.path.normcase(exe).endswith("msedge.exe") else "Chrome"
                 out.append((exe, label))
         return out
 
@@ -433,6 +610,10 @@ class LocalCollector:
         """无 CDP 拉起系统 Chrome/Edge，写入同一 user-data-dir，供真人点「获取验证码」。"""
         candidates = self._system_browser_candidates()
         if not candidates:
+            self.log(
+                "未在本机找到 Chrome/Edge（已检查标准目录、常见盘符与注册表），"
+                "将回退为组件内浏览器"
+            )
             return None, ""
         profile = self.profile_dir(platform)
         self.kill_profile_browsers()
@@ -445,6 +626,7 @@ class LocalCollector:
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-features=TranslateUI",
+                f"--proxy-bypass-list={DOMESTIC_DIRECT_BYPASS}",
                 "--new-window",
                 url,
             ]
@@ -521,6 +703,9 @@ class LocalCollector:
         """尽力点开登录入口（右上角「登录」/平台 login_indicator），方便用户继续扫码或输账号。"""
         sel = self.selectors_for(cfg)
         candidates = []
+        trigger = (sel.get("login_trigger") or "").strip()
+        if trigger:
+            candidates.extend([part.strip() for part in trigger.split(",") if part.strip()])
         indicator = (sel.get("login_indicator") or "").strip()
         if indicator:
             candidates.extend([part.strip() for part in indicator.split(",") if part.strip()])
@@ -807,9 +992,9 @@ class LocalCollector:
                         initial_url=page.url, dom_ms=None,
                     )
 
-            self._check_captcha(page, "打开对话页时")
             self.verify_login(page, cfg, "采集前")
             self._check_quota(page, "采集前")
+            self._human_settle(page, (cfg.get("code") or "").strip(), first)
 
             # 发送前记录“旧回答”快照：后面只认新增节点/文本变化，
             # 避免把上一轮回答当成这一轮的结果。
@@ -875,6 +1060,25 @@ class LocalCollector:
             page.mouse.click(x, y)
         else:
             loc.click()
+
+    def _human_settle(self, page, code: str, first: bool) -> None:
+        """输入前短暂停留并移动鼠标，避免页面刚渲染完就立即操作。"""
+        risky = code in {"doubao", "kimi", "qwen"}
+        time.sleep(random.uniform(1.2, 2.8) if risky or first else random.uniform(0.6, 1.4))
+        try:
+            size = page.evaluate(
+                "() => ({w: Math.max(800, window.innerWidth), "
+                "h: Math.max(600, window.innerHeight)})"
+            ) or {}
+            width = int(size.get("w") or 1200)
+            height = int(size.get("h") or 800)
+            page.mouse.move(
+                random.uniform(width * 0.25, width * 0.75),
+                random.uniform(height * 0.25, height * 0.72),
+                steps=random.randint(8, 20),
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _fill_input(self, page, sel: dict, text: str) -> dict:
         tried = []
@@ -1115,12 +1319,13 @@ class LocalCollector:
         """真实登录态校验：未登录标记 + 输入框可用性，flag 文件不作为证明。"""
         sel = self.selectors_for(cfg)
         self._dismiss_transient_overlays(page, sel)
-        self._check_captcha(page, where)
         self._check_login(page, sel)
+        self._check_captcha(page, where)
         if not self._input_available(page, sel):
             raise LoginExpiredError(
                 f"{where}未检测到可用输入框，登录态可能已失效，请在小组件里重新登录"
             )
+        self.mark_login_verified((cfg.get("code") or "").strip())
         return sel
 
     # ---- 页面就绪（千问骨架屏） ----
@@ -1525,6 +1730,7 @@ class LocalCollector:
             time.sleep(1.0)
             tick += 1
             if tick % 3 == 0:
+                self._check_login(page, sel)
                 self._check_captcha(page, "发送提问后")
                 self._check_quota(page, "等待回答时")
             if not seen:

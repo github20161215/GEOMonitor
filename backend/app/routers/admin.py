@@ -664,12 +664,113 @@ def delete_style_profile(profile_id: str, db: Session = Depends(get_db)):
 
 
 # --------------------------------------------------------------------------
+# 统计指标定义：品牌 GEO 监测的指标口径与达标标准（按品牌隔离，可增改删）
+# --------------------------------------------------------------------------
+class MetricDefCreate(BaseModel):
+    brand_id: str
+    name: str
+    definition: str = ""
+    target: str = ""
+    sort_order: int = 0
+
+
+class MetricDefUpdate(BaseModel):
+    name: Optional[str] = None
+    definition: Optional[str] = None
+    target: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+@router.get("/metric-defs")
+def list_metric_defs(brand_id: str, db: Session = Depends(get_db)):
+    _brand_or_404(db, brand_id)
+    rows = db.query(m.MetricDef).filter(
+        m.MetricDef.brand_id == brand_id
+    ).order_by(m.MetricDef.sort_order.asc(), m.MetricDef.created_at.asc()).all()
+    return {"list": [row(x) for x in rows], "total": len(rows)}
+
+
+@router.post("/metric-defs")
+def create_metric_def(payload: MetricDefCreate, db: Session = Depends(get_db)):
+    _brand_or_404(db, payload.brand_id)
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(400, "指标名称不能为空")
+    dup = db.query(m.MetricDef).filter(
+        m.MetricDef.brand_id == payload.brand_id, m.MetricDef.name == name).first()
+    if dup:
+        raise HTTPException(400, f"同名指标已存在：{name}")
+    x = m.MetricDef(
+        id=_new_id(),
+        brand_id=payload.brand_id,
+        name=name,
+        definition=payload.definition,
+        target=payload.target,
+        sort_order=payload.sort_order,
+        created_at=now_cn(),
+        updated_at=now_cn(),
+    )
+    db.add(x)
+    _audit(db, "新增统计指标定义", "metric_def", x.id, {"name": x.name})
+    db.commit()
+    return row(x)
+
+
+@router.get("/metric-defs/{def_id}")
+def get_metric_def(def_id: str, db: Session = Depends(get_db)):
+    x = db.get(m.MetricDef, def_id)
+    if not x:
+        raise HTTPException(404, "metric def not found")
+    return row(x)
+
+
+@router.put("/metric-defs/{def_id}")
+def update_metric_def(def_id: str, payload: MetricDefUpdate, db: Session = Depends(get_db)):
+    x = db.get(m.MetricDef, def_id)
+    if not x:
+        raise HTTPException(404, "metric def not found")
+    data = payload.model_dump(exclude_unset=True)
+    if "name" in data:
+        name = (data["name"] or "").strip()
+        if not name:
+            raise HTTPException(400, "指标名称不能为空")
+        dup = db.query(m.MetricDef).filter(
+            m.MetricDef.brand_id == x.brand_id,
+            m.MetricDef.name == name, m.MetricDef.id != x.id).first()
+        if dup:
+            raise HTTPException(400, f"同名指标已存在：{name}")
+        data["name"] = name
+    changed = {}
+    for key, val in data.items():
+        before = getattr(x, key)
+        if before != val:
+            changed[key] = val
+        setattr(x, key, val)
+    x.updated_at = now_cn()
+    _audit(db, "编辑统计指标定义", "metric_def", x.id,
+           {"name": x.name, "changed": list(changed.keys())})
+    db.commit()
+    return row(x)
+
+
+@router.delete("/metric-defs/{def_id}")
+def delete_metric_def(def_id: str, db: Session = Depends(get_db)):
+    x = db.get(m.MetricDef, def_id)
+    if not x:
+        raise HTTPException(404, "metric def not found")
+    _audit(db, "删除统计指标定义", "metric_def", def_id, {"name": x.name})
+    db.delete(x)
+    db.commit()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------
 # 内容管理三入口：导入本地 / 导入已发布 / AI 生成（LLM 走 OpenAI 兼容协议）
 # --------------------------------------------------------------------------
 ARTICLE_STATES = ("draft", "generating", "publishing", "tracked", "adjusted", "failed", "published", "deprecated")
 
 # 发布平台识别：按 URL 域名推断（关联链接时自动落到对应平台）；清单共享于 app/platforms.py
-from app.platforms import LINK_PLATFORMS, platform_label as _platform_label
+from app.platforms import LINK_PLATFORMS, platform_label as _platform_label, platform_sort_key
 
 
 def _url_host(url: str) -> str:
@@ -874,7 +975,9 @@ class ArticleImportPublished(BaseModel):
 class ArticleStateUpdate(BaseModel):
     article_state: Optional[str] = None
     article_type: Optional[str] = None
+    origin: Optional[str] = None  # 来源：ai=AI 生成 / local=本地导入 / published=外部发布
     publish_url: Optional[str] = None
+    publish_platform: Optional[str] = None  # 发布平台：code（weixin/toutiao/...）或自定义平台名；"" = 清空
     summary: Optional[str] = None
     query_id: Optional[str] = None  # "" = 取消关联
 
@@ -1057,9 +1160,19 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
     if payload.article_type is not None and payload.article_type in ("normal", "promo"):
         a.article_type = payload.article_type
         changed["article_type"] = payload.article_type
+    if payload.origin is not None:
+        if payload.origin not in ("ai", "local", "published"):
+            raise HTTPException(400, f"origin 取值不合法：{payload.origin}")
+        a.origin = payload.origin
+        changed["origin"] = payload.origin
     if payload.publish_url is not None:
         a.publish_url = payload.publish_url.strip()
         changed["publish_url"] = a.publish_url
+    if payload.publish_platform is not None:
+        # 与导入已发布同口径：code 翻译成中文标签存 published_platforms；空串 = 清空
+        label = _platform_label(payload.publish_platform.strip())
+        a.published_platforms = [label] if label else []
+        changed["publish_platform"] = label or "（已清空）"
     if payload.summary is not None:
         a.summary = payload.summary[:500]
         changed["summary"] = a.summary
@@ -1252,6 +1365,7 @@ class AiGenConfigUpdate(BaseModel):
 def list_ai_gen_configs(brand_id: str, db: Session = Depends(get_db)):
     """返回全部热门生文平台（未保存的用目录默认值预填，前端只需补 API Key）。"""
     _brand_or_404(db, brand_id)
+    brand = db.get(m.Brand, brand_id)
     saved = {
         c.provider_code: c
         for c in db.query(m.AiGenConfig).filter(m.AiGenConfig.brand_id == brand_id).all()
@@ -1266,6 +1380,7 @@ def list_ai_gen_configs(brand_id: str, db: Session = Depends(get_db)):
         "total": len(items),
         "configured": sum(1 for i in items if i["api_key_set"]),
         "ready": sum(1 for i in items if i["api_key_set"] and i["enabled"]),
+        "default_provider": (brand.default_gen_platform or "") if brand else "",
     }
 
 
@@ -1303,9 +1418,17 @@ def save_ai_gen_config(
     elif payload.api_key.strip():  # 留空 = 保留原 Key，避免误清
         c.api_key = payload.api_key.strip()
     c.updated_at = now_cn()
+    # 「启用」勾选即设为品牌默认生文渠道（单选语义：后保存的覆盖先前的）；取消勾选则清除默认
+    brand = db.get(m.Brand, brand_id)
+    if brand:
+        if payload.enabled:
+            brand.default_gen_platform = provider_code
+        elif (brand.default_gen_platform or "") == provider_code:
+            brand.default_gen_platform = ""
     _audit(db, f"配置 AI 生文平台 {provider_code}", "ai_gen_config", f"{brand_id}:{provider_code}",
            {"endpoint": c.endpoint, "model": c.model, "params": c.params,
-            "enabled": c.enabled, "has_key": bool(c.api_key)})
+            "enabled": c.enabled, "has_key": bool(c.api_key),
+            "is_default_gen": bool(brand and brand.default_gen_platform == provider_code)})
     db.commit()
     return _gen_item(p, c)
 
@@ -1326,6 +1449,9 @@ def reset_ai_gen_config(provider_code: str, brand_id: str, db: Session = Depends
         return {"ok": True, "reset": False}
     _audit(db, f"重置 AI 生文平台 {provider_code}", "ai_gen_config",
            f"{brand_id}:{provider_code}", {"model": c.model})
+    brand = db.get(m.Brand, brand_id)
+    if brand and (brand.default_gen_platform or "") == provider_code:
+        brand.default_gen_platform = ""  # 重置的正是默认渠道时，一并清除默认
     db.delete(c)
     db.commit()
     return {"ok": True, "reset": True}
@@ -1366,16 +1492,33 @@ class SentimentConfigUpdate(BaseModel):
     endpoint: str = ""
     model: str = ""
     api_key: str = ""
-    clear_key: bool = False  # 显式清除已存 Key（api_key 留空默认表示"不改"）
+    provider_code: str = ""  # 当前打标渠道（GEN_PROVIDERS code，空=自定义）
+    clear_key: bool = False  # 显式清除当前渠道已存 Key（api_key 留空默认表示"不改"）
+
+
+def _sen_ensure_keys(cfg) -> dict:
+    """取渠道 Key 字典；老数据（keys 为空但 api_key 有值）按 endpoint 推断渠道归属迁移。"""
+    keys = dict(cfg.keys or {})
+    if not keys and (cfg.api_key or "").strip():
+        code = (cfg.provider_code or "").strip()
+        if not code:
+            ep = (cfg.endpoint or "").strip()
+            code = next((p["code"] for p in GEN_PROVIDERS if (p.get("endpoint") or "") == ep), "")
+        keys[code] = cfg.api_key.strip()
+    return keys
 
 
 def _sen_item(cfg) -> dict:
+    keys = _sen_ensure_keys(cfg)
+    code = (cfg.provider_code or "").strip()
     return {
         "brand_id": cfg.brand_id,
         "enabled": bool(cfg.enabled),
         "endpoint": cfg.endpoint or "",
         "model": cfg.model or "",
-        "api_key_set": bool((cfg.api_key or "").strip()),
+        "provider_code": code,
+        "api_key_set": bool((keys.get(code) or cfg.api_key or "").strip()),
+        "key_set_map": {k: bool((v or "").strip()) for k, v in keys.items()},
         "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
     }
 
@@ -1387,7 +1530,11 @@ def get_sentiment_config(brand_id: str, db: Session = Depends(get_db)):
     cfg = m_sa.get_cfg(db, brand_id)
     if not cfg:
         return {"brand_id": brand_id, "enabled": False, "endpoint": "", "model": "",
-                "api_key_set": False, "updated_at": None}
+                "provider_code": "", "api_key_set": False, "key_set_map": {}, "updated_at": None}
+    keys = _sen_ensure_keys(cfg)
+    if keys != (cfg.keys or {}):  # 老数据迁移（旧的单 Key 归到渠道名下）落库
+        cfg.keys = keys
+        db.commit()
     return _sen_item(cfg)
 
 
@@ -1398,16 +1545,25 @@ def put_sentiment_config(brand_id: str, payload: SentimentConfigUpdate, db: Sess
     if not cfg:
         cfg = m.SentimentConfig(id=_new_id(), brand_id=brand_id, api_key="")
         db.add(cfg)
+    code = (payload.provider_code or cfg.provider_code or "").strip()
+    if not code:  # 兜底：旧前端/未带渠道标识时，按接口地址推断所属渠道
+        ep = (payload.endpoint or cfg.endpoint or "").strip()
+        code = next((p["code"] for p in GEN_PROVIDERS if (p.get("endpoint") or "") == ep), "")
+    cfg.provider_code = code
+    keys = _sen_ensure_keys(cfg)
+    if payload.clear_key:
+        keys.pop(code, None)
+    elif payload.api_key.strip():  # 留空 = 保留该渠道原 Key，避免误清
+        keys[code] = payload.api_key.strip()
+    cfg.keys = keys
+    cfg.api_key = (keys.get(code) or "").strip()  # 同步当前渠道 Key 给打标执行逻辑
     cfg.enabled = payload.enabled
     cfg.endpoint = (payload.endpoint or "").strip()
     cfg.model = (payload.model or "").strip()
-    if payload.clear_key:
-        cfg.api_key = ""
-    elif payload.api_key.strip():  # 留空 = 保留原 Key，避免误清
-        cfg.api_key = payload.api_key.strip()
     cfg.updated_at = now_cn()
     _audit(db, "配置品牌评价（情感打标）模型", "sentiment_config", brand_id,
-           {"endpoint": cfg.endpoint, "model": cfg.model, "enabled": cfg.enabled, "has_key": bool(cfg.api_key)})
+           {"endpoint": cfg.endpoint, "model": cfg.model, "enabled": cfg.enabled,
+            "provider_code": code, "has_key": bool(cfg.api_key)})
     db.commit()
     return _sen_item(cfg)
 
@@ -1677,10 +1833,24 @@ def _glog(msg: str) -> None:
 
 
 def _pick_gen_platform(db: Session, brand_id: str, explicit: str = "") -> str:
-    """选生文平台：显式指定优先；否则先取「AI 生文」里启用且已填 Key 的平台
-    （按 updated_at 倒序 = 最近配置的），再回退「AI 采集设置」里已配 Key 的平台。"""
+    """选生文平台：显式指定优先；否则取品牌「默认渠道」（须已填 Key）；
+    无默认/默认不可用时，先取「AI 生文」里启用且已填 Key 的平台（按 updated_at 倒序），
+    再回退「AI 采集设置」里已配 Key 的平台。"""
     if explicit:
         return explicit
+    brand = db.get(m.Brand, brand_id)
+    pref = (brand.default_gen_platform or "").strip() if brand else ""
+    if pref:
+        c = (
+            db.query(m.AiGenConfig)
+            .filter(
+                m.AiGenConfig.brand_id == brand_id,
+                m.AiGenConfig.provider_code == pref,
+            )
+            .first()
+        )
+        if c and (c.api_key or "").strip():
+            return pref
     gens = (
         db.query(m.AiGenConfig)
         .filter(
@@ -2439,8 +2609,9 @@ def update_platform_config(
 def list_adapters(db: Session = Depends(get_db)):
     collector._ensure_adapters()
     platforms = (
-        db.query(m.Platform).filter(m.Platform.enabled.is_(True)).order_by(m.Platform.code.asc()).all()
+        db.query(m.Platform).filter(m.Platform.enabled.is_(True)).all()
     )
+    platforms.sort(key=lambda p: platform_sort_key(p.code))
     return {
         "list": [{"code": c, "name": cls.name, "kind": "adapter"} for c, cls in collector.ADAPTERS.items()],
         "platforms": [{"code": p.code, "name": p.name, "kind": "platform"} for p in platforms],
@@ -2657,6 +2828,14 @@ def _hydrate_prompt_run_from_db(db: Session, brand_id: str) -> None:
     if PROMPT_RUN_JOB.get("status") == "running":
         return
     if PROMPT_RUN_JOB.get("single_test"):
+        return
+    # 当前进程已经执行/结束的任务保留原始日志。
+    # 只有内存状态为空（例如 API 重启）时，才从数据库恢复并写入“已恢复”日志。
+    if (
+        PROMPT_RUN_JOB.get("batch_id")
+        and PROMPT_RUN_JOB.get("brand_id") == brand_id
+        and PROMPT_RUN_JOB.get("status") != "idle"
+    ):
         return
     batch = (
         db.query(m.PromptCollectBatch)
@@ -3802,7 +3981,12 @@ def list_collector_platforms(brand_id: str, db: Session = Depends(get_db)):
         rows.append(_platform_row(platform, config, brand))
 
     order = {code: i for i, code in enumerate(BUILTIN_AI_PLATFORM_CODES)}
-    rows.sort(key=lambda r: (0, order.get(r["code"], 999)) if r["source"] == "builtin" else (1, r["code"]))
+    # 国内平台排前面，海外在后；组内保持原顺序（内置按目录序，自定义按代码）
+    rows.sort(key=lambda r: (
+        0 if (r.get("market_group") or "domestic") == "domestic" else 1,
+        0 if r["source"] == "builtin" else 1,
+        order.get(r["code"], 999) if r["source"] == "builtin" else r["code"],
+    ))
     return {
         "brand_id": brand_id,
         "collect_platforms": [x for x in (brand.collect_platforms or []) if x],

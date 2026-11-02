@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import threading
@@ -177,6 +178,10 @@ class Engine:
                     "name": p.get("name") or p.get("code") or "",
                     "chat_url": p.get("chat_url") or "",
                     "configured": self._collector.is_logged_in(p.get("code") or ""),
+                    "verified": self._collector.is_login_verified(p.get("code") or ""),
+                    "risk_cooldown": self._collector.risk_cooldown_remaining(
+                        p.get("code") or ""
+                    ),
                 })
             batch = self._batch or {}
             prompts = [
@@ -367,18 +372,26 @@ class Engine:
         self._collector.clear_platform(code)
         self.log(f"已清除 {code} 的本机登录数据")
 
-    def _preflight_logins(self, platforms: list[dict]) -> None:
+    def _preflight_logins(self, platforms: list[dict]) -> dict[str, str]:
         """开跑前校验各平台真实登录态；失败清标记并抛错列出平台。"""
         targets = [p for p in platforms if p.get("chat_url")]
         if not targets:
-            return
+            return {}
         with self._lock:
             self._phase = "preflight"
         self.log("开跑前校验各平台登录态…")
         failed = []
+        skipped: dict[str, str] = {}
         for p in targets:
             code = p.get("code") or ""
             name = p.get("name") or code
+            cooldown = self._collector.risk_cooldown_remaining(code)
+            if cooldown > 0:
+                minutes = max(1, math.ceil(cooldown / 60))
+                reason = f"风控冷却中（约剩 {minutes} 分钟）"
+                skipped[code] = reason
+                self.log(f"  ⊘ {name}：{reason}；本批跳过该平台")
+                continue
             if self._stop_event.is_set():
                 raise RuntimeError("用户手动停止")
             try:
@@ -398,6 +411,7 @@ class Engine:
             self._phase = ""
         if failed:
             raise RuntimeError("开跑前校验未通过，请重新登录后再采集：" + "、".join(failed))
+        return skipped
 
     # ---- 采集 ----
     def start_collect(self) -> None:
@@ -529,14 +543,16 @@ class Engine:
         skip_batch: dict[str, str] = {}
 
         try:
+            preflight_skips: dict[str, str] = {}
             try:
-                self._preflight_logins(platforms)
+                preflight_skips = self._preflight_logins(platforms)
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     self._error = str(exc)
                     self._status = "failed"
                 self.log(f"拒绝开跑：{exc}")
                 raise _PreflightRejected(str(exc)) from exc
+            skip_batch.update(preflight_skips)
             try:
                 remote.start(run_id)
                 started = True
@@ -607,8 +623,13 @@ class Engine:
                             results.append({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})
                             self.log(f"  ⚠ {name} 触发风控：{exc}")
-                            skip_batch[code] = "风控：本批已踢掉该平台"
-                            self.log(f"  本批踢掉 {name}，继续其它平台")
+                            cooldown = self._collector.record_risk_hit(code)
+                            minutes = max(1, math.ceil(cooldown / 60))
+                            skip_batch[code] = f"风控冷却中（约 {minutes} 分钟），请稍后重试或重新登录"
+                            self.log(
+                                f"  本批踢掉 {name}，继续其它平台；"
+                                f"该平台冷却约 {minutes} 分钟"
+                            )
                             if code in contexts:
                                 try:
                                     contexts[code].close()

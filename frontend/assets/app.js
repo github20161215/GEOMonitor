@@ -394,9 +394,7 @@ function toggleBrandMenu() {
         </span>
         ${b.id === BRAND_ID ? '<span style="color:#16a34a;font-size:12px;font-weight:600">✓ 当前</span>' : ""}
       </div>`).join("")}
-    <div style="border-top:1px solid #f0f3f8;margin:6px 0"></div>
-    <div class="bm-item" onclick="addBrand()" style="padding:8px 10px;border-radius:8px;font-size:13px;cursor:pointer;color:#4f6ef7;font-weight:600">＋ 新增品牌</div>
-    <div class="bm-item" onclick="closeBrandMenu();navigate('settings-brands')" style="padding:8px 10px;border-radius:8px;font-size:13px;cursor:pointer">⚙ 管理品牌</div>`;
+  `;
   document.body.appendChild(menu);
 }
 
@@ -2634,7 +2632,7 @@ function arCardHtml(a) {
       <div class="al-trend">${trend.length > 1 ? miniLine(trend) : '<span style="display:inline-block;width:56px;height:2px;background:var(--line);border-radius:2px"></span>'}<span class="tiny faint">${cited} 次</span></div>
       <div class="al-pubs">
         <span class="tiny faint">已发布平台 (${plats.length})</span>
-        <div class="al-pub-icons">${plats.slice(0, 3).map((p) => `<span class="al-pub-ic" style="background:${dwColor(p)}" title="${esc(p)}">${esc(p.slice(0, 1))}</span>`).join("")}<button class="al-pub-add" title="关联文章链接" onclick="event.stopPropagation();arLinkAdd(event,'${a.id}')">+</button></div>
+        <div class="al-pub-icons">${plats.slice(0, 3).map((p) => `<span class="al-pub-ic" style="background:${dwColor(p)}" title="${esc(p)}">${esc(p.slice(0, 1))}</span>`).join("")}</div>
       </div>
     </div>
     <div class="al-cited"><b>${cited}</b><span>次引用</span></div>
@@ -3552,7 +3550,7 @@ async function renderAgent() {
           <button onclick="agentAsk('引用信源结构怎么样？')">引用信源结构怎么样？</button>
         </div>
         <div class="section-head mt"><h3>数据摘要</h3></div>
-        <div class="metric-row"><span>品牌</span><b>蒙牛</b></div>
+        <div class="metric-row"><span>品牌</span><b>${esc(state.meta?.brand?.brand_name || "-")}</b></div>
         <div class="metric-row"><span>提及率</span><b>${pct(overview.kpi.exposure)}</b></div>
         <div class="metric-row"><span>平均排名</span><b>${num(overview.kpi.avg_rank)}</b></div>
         <div class="metric-row"><span>曝光分数</span><b>${num(overview.kpi.score)}</b></div>
@@ -3577,7 +3575,7 @@ async function agentSend() {
   const d = state.cache.overview || await api(`/api/dashboard/overview?brand_id=${BRAND_ID}&days=14`);
   let reply = "";
   if (text.includes("表现") || text.includes("如何")) {
-    reply = `当前蒙牛品牌提及率 ${pct(d.kpi.exposure)}，平均排名 ${num(d.kpi.avg_rank)}，曝光效果分数 ${num(d.kpi.score)}。竞品中伊利提及率 ${pct(d.competitors[1]?.exposure)}，光明 ${pct(d.competitors[2]?.exposure)}。建议优先补齐低提及率提问的内容与信源。`;
+    reply = `${esc(state.meta?.brand?.brand_name || "当前品牌")}品牌提及率 ${pct(d.kpi.exposure)}，平均排名 ${num(d.kpi.avg_rank)}，曝光效果分数 ${num(d.kpi.score)}。竞品中伊利提及率 ${pct(d.competitors[1]?.exposure)}，光明 ${pct(d.competitors[2]?.exposure)}。建议优先补齐低提及率提问的内容与信源。`;
   } else if (text.includes("竞品") || text.includes("最强")) {
     const sorted = [...d.competitors].sort((a, b) => b.score - a.score);
     reply = `按曝光效果分数排序：${sorted.map((c, i) => `${i + 1}. ${c.competitor_name}（${num(c.score)} 分，提及率 ${pct(c.exposure)}）`).join("；")}。当前第一名为 ${sorted[0]?.competitor_name}。`;

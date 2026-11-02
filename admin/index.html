@@ -124,6 +124,15 @@
     }
     .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
     .btn.danger { background: #ef4444; border-color: #ef4444; color: #fff; }
+    .action-btn {
+      border: none; color: #fff; padding: 8px 15px; border-radius: 9px;
+      font-size: 13px; font-weight: 700; cursor: pointer; white-space: nowrap;
+      box-shadow: 0 4px 12px rgba(15,23,42,.14); transition: transform .15s, box-shadow .15s;
+    }
+    .action-btn:hover { transform: translateY(-1px); box-shadow: 0 6px 16px rgba(15,23,42,.2); }
+    .action-btn.ai { background: linear-gradient(135deg, #2563eb, #4f46e5); }
+    .action-btn.assign { background: linear-gradient(135deg, #7c3aed, #db2777); }
+    .action-btn.platform { background: linear-gradient(135deg, #0f766e, #0891b2); }
     /* 情感悬停提示 */
     .sent-tip { position: relative; cursor: help; border-bottom: 1px dashed #94a3b8; }
     .sent-tip.positive { color: var(--green); font-weight: 600; }
@@ -212,6 +221,7 @@
     <div class="nav-item" data-view="prompts"><span>用户提问</span><span class="nav-badge" id="navPrompt">0</span></div>
     <div class="nav-item" data-view="records"><span>回答记录</span></div>
     <div class="nav-label">数据与优化</div>
+    <div class="nav-item" data-view="metricDefs"><span>统计指标定义</span></div>
     <div class="nav-item" data-view="collectRuns"><span>采集批次</span></div>
     <div class="nav-item" data-view="styleProfiles"><span>风格画像</span></div>
     <div class="nav-item" data-view="knowledge"><span>知识库</span></div>
@@ -232,9 +242,9 @@
   <main class="main">
     <header class="topbar">
       <div class="brand-line" id="brandLine" title="点击切换品牌">
-        <div class="brand-avatar" id="brandAvatar">蒙</div>
+        <div class="brand-avatar" id="brandAvatar">…</div>
         <div>
-          <div class="brand-name"><span id="brandName">蒙牛</span><span id="brandArrow" style="display:inline-block;color:#2563eb;font-size:14px;font-weight:700;margin-left:6px;vertical-align:1px;transition:transform .18s">▼</span></div>
+          <div class="brand-name"><span id="brandName">…</span><span id="brandArrow" style="display:inline-block;color:#2563eb;font-size:14px;font-weight:700;margin-left:6px;vertical-align:1px;transition:transform .18s">▼</span></div>
           <div class="brand-meta" id="brandMeta">品牌监测工作区 · 入门版</div>
         </div>
       </div>
@@ -517,6 +527,9 @@ async function doAction(fn, okMsg) {
 function rowBtn(label, fn, cls = "") {
   return `<button class="btn ${cls}" style="padding:4px 9px;font-size:12px" onclick="event.stopPropagation();${fn}">${label}</button>`;
 }
+function actionBtn(label, fn, kind) {
+  return `<button class="action-btn ${kind}" onclick="event.stopPropagation();${fn}">${label}</button>`;
+}
 
 /* 提问分组 */
 function closeGroupModal() {
@@ -525,6 +538,7 @@ function closeGroupModal() {
 function openGroupModal(opts = {}) { // opts: { groupId } 编辑
   document.querySelectorAll("#groupModalMask").forEach(m => m.remove()); // 清掉可能残留的旧弹窗
   const g = opts.groupId ? (state.groups || []).find(x => x.id === opts.groupId) : null;
+  const bn = state.meta?.brand?.brand_name || "品牌";
   const inSt = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none";
   const lbSt = "display:block;font-size:12px;color:#64748b;margin-bottom:4px";
   const fld = (lb, inner) => `<div><label style="${lbSt}">${lb}</label>${inner}</div>`;
@@ -541,7 +555,7 @@ function openGroupModal(opts = {}) { // opts: { groupId } 编辑
         <h3 style="margin:0;font-size:17px">${g ? "编辑分组" : "新增分组"}</h3>
         <span onclick="closeGroupModal()" style="cursor:pointer;color:#94a3b8;font-size:18px;line-height:1">✕</span>
       </div>
-      ${fld('分组名称 <b style="color:#ef4444">*</b>', `<input id="gmName" class="cs-in" style="${inSt}" value="${esc(g?.title_name || "")}" placeholder="如：蒙牛GEO、蒙牛吃的">`)}
+      ${fld('分组名称 <b style="color:#ef4444">*</b>', `<input id="gmName" class="cs-in" style="${inSt}" value="${esc(g?.title_name || "")}" placeholder="如：${esc(bn)}GEO、${esc(bn)}相关的提问">`)}
       <div style="margin-top:12px">${fld("分组描述", `<textarea id="gmDesc" class="cs-in" rows="3" style="${inSt}" placeholder="这组问题覆盖的主题/场景，可留空">${esc(g?.title_desc || "")}</textarea>`)}</div>
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:20px">
         <button class="btn" onclick="closeGroupModal()">取消</button>
@@ -604,7 +618,7 @@ function openPromptModal(opts = {}) { // opts: { groupId } 新增指定分组 | 
         ${fld("状态", `<select id="pmStatus" class="cs-in" style="${inSt}"><option value="1" ${(p?.status ?? 1) === 1 ? "selected" : ""}>启用</option><option value="2" ${p?.status === 2 ? "selected" : ""}>停用</option></select>`)}
       </div>
       <div style="font-size:12px;color:#94a3b8;margin-top:12px;background:#f8fafc;border-radius:8px;padding:8px 12px;line-height:1.7">
-        采集渠道统一在<b>「采集平台」</b>按钮里设置：当前所有提问跟随那里保存的渠道采集（不单独为单条提问配置）。
+        采集渠道统一在<b>「分配采集 → 采集平台」</b>页签里配置：当前所有提问跟随那里保存的渠道采集（不单独为单条提问配置）。
       </div>
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:20px">
         <button class="btn" onclick="closePromptModal()">取消</button>
@@ -618,7 +632,7 @@ function submitPromptModal(promptId) {
   const val = id => (document.getElementById(id)?.value || "").trim();
   const text = val("pmText");
   if (!text) { toast("提问内容不能为空", false); return; }
-  const platforms = []; // 采集渠道统一由「采集平台」按钮管理，单条不再单独配置
+  const platforms = []; // 采集渠道统一由「分配采集 → 采集平台」页签管理
   const gid = val("pmGroup");
   if (!gid || !(state.groups || []).some(g => g.id === gid)) {
     toast(`所选分组无效（${gid || "空"}），请关闭弹窗刷新页面后重试`, false);
@@ -690,7 +704,7 @@ async function openCollectPlatModal() {
         ? `已保存：默认采集 ${sel.length} 个渠道${applyAll ? `，已统一 ${r.cleared_prompts || 0} 条提问的单独配置` : ""}`
         : "已保存：跟随 AI 采集设置的全部启用平台");
       mask.remove();
-      renderPrompts();
+      await switchView(state.view, { fromHash: true });
     } catch (e) {
       toast("保存失败：" + e.message, false);
     }
@@ -709,9 +723,10 @@ async function collectSelected(adapter) {
   if (!ids.length) { toast("请先勾选要采集的提问", false); return; }
   const label = adapter === "browser" ? "浏览器抓取" : "AI抓取";
   openCollectLogModal(`批量${label} · ${ids.length} 条提问`);
-  appendTryLog(`已选 ${ids.length} 条提问，启动批量${label}…`);
+  appendTryLog(`已选 ${ids.length} 条提问，正在提交批量${label}启动请求…`);
   try {
     await adminApi("/collector/prompt/run", { method: "POST", body: JSON.stringify({ prompt_ids: ids, adapter }) });
+    appendTryLog(`服务端已启动批量${label}任务…`);
     pollPromptRun();
   } catch (e) {
     appendTryLog(`启动失败：${e.message}`);
@@ -720,22 +735,22 @@ async function collectSelected(adapter) {
   }
 }
 
-/* ---------------- 分配采集：勾选 ≥1 条即可打开；「至少 4 条」在生成分享链接时校验（后端 MIN_SHARE） ---------------- */
+/* ---------------- 分配采集：勾选 ≥1 条即可打开与生成分享链接；0 条在生成时提示「最少选择一个query」（阈值由后端 MIN_SHARE 经接口下发） ---------------- */
 function assignSelected() {
   const ids = [...document.querySelectorAll(".pSel:checked")].map(x => x.value);
-  if (!ids.length) { toast("请先勾选要分配的提问", false); return; }
+  if (!ids.length) toast("未勾选提问，已打开采集平台配置");
   // 上个分配采集没跑完：提醒但仍允许进入界面（可看进度/删除分享），真正创建时后端会拦截
-  adminApi("/collect-assign").then((d) => {
+  adminApi(`/collect-assign?brand_id=${encodeURIComponent(BRAND_ID)}`).then((d) => {
     const act = (d.list || []).filter(s => s.brand_id === BRAND_ID && Number(s.done || 0) < Number(s.total || 0));
     if (act.length) {
       const s = act[0];
       toast(`提醒：上一个分配采集还没完成（${s.done}/${s.total} 已完成，${s.remaining} 条待分配、${s.active} 条采集中）。可查看进度或删除旧分享；再创建新分配需等它完成`, false);
     }
-    openAssignModal(ids);
-  }).catch(() => openAssignModal(ids));
+    openAssignModal(ids, Number(d.min_share) || 1);
+  }).catch(() => openAssignModal(ids, 1));
 }
 
-function openAssignModal(ids) {
+function openAssignModal(ids, minShare = 1) {
   document.querySelectorAll("#assignMask").forEach(m => m.remove());
   const mask = document.createElement("div");
   mask.id = "assignMask";
@@ -752,6 +767,7 @@ function openAssignModal(ids) {
       <div style="display:flex;gap:6px;padding:12px 20px 0">
         <button class="btn primary" id="asTabShare" style="padding:6px 16px">🔗 分享</button>
         <button class="btn" id="asTabStats" style="padding:6px 16px">📊 统计</button>
+        <button class="action-btn platform" id="asTabPlatform">采集平台</button>
       </div>
       <div id="asBody" style="padding:14px 20px 20px;overflow-y:auto;flex:1"></div>
     </div>`;
@@ -761,29 +777,108 @@ function openAssignModal(ids) {
 
   const tabShare = mask.querySelector("#asTabShare");
   const tabStats = mask.querySelector("#asTabStats");
+  const tabPlatform = mask.querySelector("#asTabPlatform");
   const body = mask.querySelector("#asBody");
   const setTab = (which) => {
     tabShare.className = which === "share" ? "btn primary" : "btn";
     tabStats.className = which === "stats" ? "btn primary" : "btn";
-    if (which === "share") renderAssignShare(body, ids); else renderAssignStats(body);
+    tabPlatform.className = which === "platform"
+      ? "action-btn platform active"
+      : "action-btn platform";
+    if (which === "share") renderAssignShare(body, ids, minShare);
+    else if (which === "stats") renderAssignStats(body);
+    else renderAssignPlatforms(body);
   };
   tabShare.onclick = () => setTab("share");
   tabStats.onclick = () => setTab("stats");
-  setTab("share");
+  tabPlatform.onclick = () => setTab("platform");
+  setTab(ids.length ? "share" : "platform");
 }
 
-async function renderAssignShare(body, ids) {
+async function renderAssignPlatforms(body) {
+  body.innerHTML = '<div style="padding:20px;text-align:center;color:#94a3b8;font-size:13px">加载平台配置…</div>';
+  let plats = state.meta?.platforms || [];
+  if (!plats.length) {
+    try {
+      state.meta = await api("/api/meta");
+      plats = state.meta.platforms || [];
+    } catch (e) {
+      body.innerHTML = `<div style="padding:20px;color:#dc2626;font-size:13px">平台列表加载失败：${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  let saved = [];
+  try {
+    saved = (await adminApi(`/collect-platforms?brand_id=${BRAND_ID}`)).platforms || [];
+  } catch (e) {}
+  if (!plats.length) {
+    body.innerHTML = '<div style="padding:24px;text-align:center;color:#94a3b8">暂无可用 AI 平台</div>';
+    return;
+  }
   body.innerHTML = `
-    <div class="notice">把链接发给协作者：对方打开后<b>自动分到 3 条提问</b>，由采集服务执行；按浏览器指纹保留各 AI 平台登录档案，每批采集完成后数据自动释放。剩余 ${ids.length} 条可分给约 ${Math.ceil(ids.length / 3)} 人。</div>
+    <div class="notice">
+      选择当前品牌默认采集的 AI 平台。所有提问将统一跟随这里的配置；未选择时跟随「AI 采集设置」中启用的全部平台。
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">
+      ${plats.map(pl => {
+        const on = saved.includes(pl.code);
+        return `<label style="display:inline-flex;align-items:center;gap:7px;padding:8px 12px;border:1px solid ${on ? "#0f766e" : "#e2e8f0"};border-radius:9px;font-size:13px;cursor:pointer;background:${on ? "#ecfdf5" : "#fff"}">
+          <input type="checkbox" class="asCpPlat" value="${esc(pl.code)}" ${on ? "checked" : ""}
+            onchange="this.closest('label').style.borderColor=this.checked?'#0f766e':'#e2e8f0';this.closest('label').style.background=this.checked?'#ecfdf5':'#fff'">
+          ${esc(pl.name || pl.code)}
+        </label>`;
+      }).join("")}
+    </div>
+    <div id="asCpHint" style="font-size:12px;color:#64748b;margin-top:12px"></div>
+    <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:#475569;margin-top:10px;cursor:pointer">
+      <input type="checkbox" id="asCpApplyAll" checked>
+      同时应用到全部提问，清空单条提问原有的平台配置
+    </label>
+    <div style="display:flex;justify-content:flex-end;margin-top:16px">
+      <button class="action-btn platform" id="asCpSave">保存采集平台</button>
+    </div>`;
+  const sync = () => {
+    const n = body.querySelectorAll(".asCpPlat:checked").length;
+    body.querySelector("#asCpHint").textContent = n
+      ? `已选 ${n} 个采集平台`
+      : "未选择：跟随「AI 采集设置」中启用的全部平台";
+  };
+  body.querySelectorAll(".asCpPlat").forEach(x => x.addEventListener("change", sync));
+  sync();
+  body.querySelector("#asCpSave").onclick = async () => {
+    const btn = body.querySelector("#asCpSave");
+    const selected = [...body.querySelectorAll(".asCpPlat:checked")].map(x => x.value);
+    const applyAll = !!body.querySelector("#asCpApplyAll")?.checked;
+    btn.disabled = true; btn.textContent = "保存中…";
+    try {
+      const r = await adminApi(`/collect-platforms?brand_id=${BRAND_ID}`, {
+        method: "PUT",
+        body: JSON.stringify({ platforms: selected, apply_all: applyAll }),
+      });
+      toast(selected.length
+        ? `已保存 ${selected.length} 个采集平台${applyAll ? `，已统一 ${r.cleared_prompts || 0} 条提问` : ""}`
+        : "已保存：跟随全部启用平台");
+      if (state.view === "prompts") await renderPrompts();
+      await renderAssignPlatforms(body);
+    } catch (e) {
+      toast("保存失败：" + e.message, false);
+      btn.disabled = false; btn.textContent = "保存采集平台";
+    }
+  };
+}
+
+async function renderAssignShare(body, ids, minShare = 1) {
+  body.innerHTML = `
+    <div class="notice">把链接发给协作者：每位协作者最多领取 3 条；不足 3 条时按实际剩余数量分配。由采集服务执行，按浏览器指纹保留各 AI 平台登录档案，每批采集完成后数据自动释放。</div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
       <input type="text" id="asNote" placeholder="任务说明（选填，会展示给协作者）"
         style="flex:1;border:1px solid #e2e8f0;border-radius:8px;padding:8px 12px;font-size:13px">
     </div>
     <button class="btn primary" id="asGen">生成分享链接</button>
-    ${ids.length < 4 ? `<div class="hint" style="margin-top:8px;color:#b45309">当前勾选 ${ids.length} 条——生成分享链接至少需要 4 条（少量本机用「AI采集 / 浏览器采集」即可）</div>` : ""}
+    ${ids.length ? "" : `<div class="hint" style="margin-top:8px;color:#b45309">当前未勾选提问——最少选择一个query</div>`}
     <div id="asShareOut" style="margin-top:12px"></div>`;
   body.querySelector("#asGen").onclick = async () => {
-    if (ids.length < 4) { toast("生成分享链接至少需要勾选 4 条提问；1~3 条请用本机的「AI采集 / 浏览器采集」", false); return; }
+    if (ids.length < minShare) { toast("最少选择一个query", false); return; }
     const btn = body.querySelector("#asGen");
     btn.disabled = true; btn.textContent = "生成中…";
     try {
@@ -821,10 +916,11 @@ async function renderAssignShare(body, ids) {
 async function renderAssignStats(body) {
   body.innerHTML = '<div style="padding:20px;text-align:center;color:#94a3b8;font-size:13px">加载中…</div>';
   let d;
-  try { d = await adminApi("/collect-assign"); }
+  try { d = await adminApi(`/collect-assign?brand_id=${encodeURIComponent(BRAND_ID)}`); }
   catch (e) { body.innerHTML = `<div style="padding:20px;color:#dc2626;font-size:13px">加载失败：${esc(e.message)}</div>`; return; }
+  const brandList = (d.list || []).filter(s => s.brand_id === BRAND_ID); // 兜底：只展示当前品牌
   const batchStatusText = { assigned: "已领取", running: "采集中", incomplete: "已停止", failed: "风控中止", released: "已释放", done: "已完成" };
-  const rows = (d.list || []).map(s => {
+  const rows = brandList.map(s => {
     const activeBatches = (s.batches_detail || []).filter(b => ["assigned", "running", "incomplete", "failed"].includes(b.status));
     const batchRows = activeBatches.map(b => {
       const pending = Math.max(0, (b.prompt_ids || []).length - Number(b.success || 0));
@@ -857,7 +953,7 @@ async function renderAssignStats(body) {
       ${batchRows ? `<div style="margin-top:6px">${batchRows}</div>` : ""}
     </div>`;
   }).join("");
-  body.innerHTML = (d.list || []).length ? rows
+  body.innerHTML = brandList.length ? rows
     : '<div style="padding:30px;text-align:center;color:#94a3b8;font-size:13px">还没有分享记录 —— 在「分享」Tab 生成第一个链接。</div>';
 }
 
@@ -873,7 +969,7 @@ async function releaseAssignBatch(batchId, shareId, btn) {
   if (!ok) return;
   if (btn) { btn.disabled = true; btn.textContent = "释放中…"; }
   try {
-    const r = await adminApi(`/collect-assign/batches/${batchId}/release`, { method: "POST" });
+    const r = await adminApi(`/collect-assign/batches/${batchId}/release?brand_id=${encodeURIComponent(BRAND_ID)}`, { method: "POST" });
     toast(`指纹锁已释放，${r.released || 0} 条未成功项回到待分配池`);
     const mask = document.getElementById("assignMask");
     if (mask) await renderAssignStats(mask.querySelector("#asBody"));
@@ -888,7 +984,7 @@ function delAssignShare(id) {
     title: "删除分享", okText: "删除", danger: true,
   }).then(ok => {
     if (!ok) return;
-    doAction(async () => { await adminApi(`/collect-assign/${id}`, { method: "DELETE" }); }, "分享已删除");
+    doAction(async () => { await adminApi(`/collect-assign/${id}?brand_id=${encodeURIComponent(BRAND_ID)}`, { method: "DELETE" }); }, "分享已删除");
     const mask = document.getElementById("assignMask");
     if (mask) setTimeout(() => renderAssignStats(mask.querySelector("#asBody")), 600);
   });
@@ -945,17 +1041,24 @@ function pollPromptRun(rendered = 0) {
           st.className = "tag green";
           if (stopBtn) stopBtn.style.display = "none";
           clearInterval(timer);
-          if (typeof renderPrompts === "function") renderPrompts();
+          if (state.view === "prompts") await renderPrompts();
         } else if (d.status === "incomplete") {
           const s = d.stats || {};
           const pending = (d.pending_prompt_ids || []).length;
+          const reason = String(d.incomplete_reason || "").trim();
           st.textContent = `未完成 · ${pending} 个勾选项仍待采`;
           st.className = "tag amber";
-          st.title = d.incomplete_reason || "全部成功前不能进入下一批";
+          st.title = reason || "全部成功前不能进入下一批";
           if (stopBtn) stopBtn.style.display = "none";
           clearInterval(timer);
-          toast(`本批还有 ${pending} 个勾选项未完成，已停止推进；请保留勾选后重试`, false);
-          if (typeof renderPrompts === "function") renderPrompts();
+          if (reason) appendTryLog(`未完成原因：${reason}`);
+          toast(
+            reason
+              ? `本批未完成：${reason}`
+              : `本批还有 ${pending} 个勾选项未完成，请保留勾选后重试`,
+            false,
+          );
+          if (state.view === "prompts") await renderPrompts();
         } else if (d.status === "stopped") {
           const s = d.stats || {};
           st.textContent = `已停止 · 入库 ${s.records || 0} 条`;
@@ -963,7 +1066,7 @@ function pollPromptRun(rendered = 0) {
           if (stopBtn) stopBtn.style.display = "none";
           clearInterval(timer);
           toast("采集已停止，已完成的结果保留", true);
-          if (typeof renderPrompts === "function") renderPrompts();
+          if (state.view === "prompts") await renderPrompts();
         } else if (d.status === "idle") {
           // 后台服务重启过，内存里的任务状态已丢失
           st.textContent = "任务已中断（后台服务重启过）";
@@ -1070,6 +1173,7 @@ function delCard(id, name) {
 /* 素材：新增弹窗（上传文档 / 添加网站） */
 function openMaterialModal() {
   document.querySelectorAll("#mmMask").forEach(x => x.remove());
+  const bn = state.meta?.brand?.brand_name || "品牌";
   const mask = document.createElement("div");
   mask.id = "mmMask";
   mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:95;display:flex;align-items:center;justify-content:center";
@@ -1095,7 +1199,7 @@ function openMaterialModal() {
           <input id="mmFile" type="file" accept=".txt,.md,.markdown,.csv,.pdf,.docx,.xlsx" style="display:none" onchange="mmFilePicked(this)">
         </label>
         <div style="margin-top:12px;font-size:13px;color:#334155">素材标题 <span style="color:#94a3b8">(默认取文件名)</span></div>
-        <input id="mmTitle" class="cs-in" style="width:100%;margin-top:6px;box-sizing:border-box" placeholder="如：蒙牛2026年中原文">
+        <input id="mmTitle" class="cs-in" style="width:100%;margin-top:6px;box-sizing:border-box" placeholder="如：${esc(bn)}2026年中报道">
       </div>
       <div id="mmPaneUrl" style="display:none">
         <div style="font-size:13px;margin-bottom:8px;color:#334155">网页地址</div>
@@ -1496,6 +1600,37 @@ async function loadMeta() {
   if (teamOverview) await refreshNavBadges(teamOverview);
 }
 
+/* 概览「引用文章排行」：默认只看系统内登记的文章（自家、可追踪可点进详情），
+   右上角可切到「全部信源」看 AI 回答实际引用了谁（含站外域名） */
+let ovArticles = [];
+let ovArtScope = "own";
+function artRankCardInner() {
+  const list = (ovArticles || []).filter(x => ovArtScope === "all" || x.article_id);
+  const rows = list.map((x, i) => {
+    const st = x.article_state
+      ? (ART_STATE_MAP[x.article_state] || [x.article_state, "gray"])
+      : ["站外内容", "gray"];
+    return [
+      i + 1,
+      `<a href="javascript:void(0)" style="color:#2563eb;cursor:pointer" onclick="goCitedArticle('${x.article_id || ""}', this.textContent)">${esc(x.title)}</a>`,
+      x.count != null ? x.count : (x.ref_count || 0),
+      `<span class="tag ${st[1]}">${st[0]}</span>`,
+    ];
+  });
+  const chip = (k, label) => `<span onclick="setOverviewArtScope('${k}')" style="cursor:pointer;font-size:12px;padding:3px 9px;border-radius:6px;${ovArtScope === k ? "background:#eff6ff;color:#2563eb;font-weight:600" : "color:#94a3b8"}">${label}</span>`;
+  const empty = ovArtScope === "own"
+    ? "近 30 天暂无自家文章被引用，可切「全部信源」看 AI 引用了谁"
+    : "暂无数据";
+  return `<div class="card-title"><h3>引用文章排行</h3><div style="display:flex;align-items:center;gap:2px">${chip("own", "自家")}${chip("all", "全部信源")}</div></div>
+    <div class="tbl-ellip">${table(["#", "文章", "引用", "状态"], rows, empty, ["36px", "", "52px", "84px"])}</div>`;
+}
+function setOverviewArtScope(scope) {
+  if (scope === ovArtScope) return;
+  ovArtScope = scope;
+  const el = document.getElementById("cardArtRank");
+  if (el) el.innerHTML = artRankCardInner();
+}
+
 async function renderOverview() {
   state.ovDays = state.ovDays || 14;
   const d = await api(`/api/dashboard/overview?brand_id=${BRAND_ID}&days=${state.ovDays}`);
@@ -1518,11 +1653,7 @@ async function renderOverview() {
     x.current_rank, `<span class="code">${esc(x.domain)}</span>`, x.count,
     x.rank_change_status === "up" ? `<span class="up">↑ ${Math.abs(x.rank_change)}</span>` : x.rank_change_status === "down" ? `<span class="down">↓ ${Math.abs(x.rank_change)}</span>` : `<span class="tag">${esc(x.rank_change_status)}</span>`,
   ]);
-  const articleRows = d.articles.map((x, i) => [
-    i + 1, `<a href="javascript:void(0)" style="color:#2563eb;cursor:pointer" onclick="goCitedArticle('${x.article_id || ""}', this.textContent)">${esc(x.title)}</a>`,
-    x.count != null ? x.count : (x.ref_count || 0),
-    `<span class="tag ${x.status === 3 ? "green" : "amber"}">${x.status === 3 ? "已追踪" : "待发布"}</span>`,
-  ]);
+  ovArticles = d.articles || [];
   const groupRows = d.groups.map(g => [
     esc(g.title_name), g.prompt_count, fmtPct(g.exposure), fmtNum(g.avg_rank),
   ]);
@@ -1579,10 +1710,7 @@ async function renderOverview() {
         <div class="card-title"><h3>引用域名排行</h3><span>近 30 天</span></div>
         ${table(["#", "域名", "引用次数", "变化"], domainRows)}
       </div>
-      <div class="card">
-        <div class="card-title"><h3>引用文章排行</h3><span>高引用内容</span></div>
-        <div class="tbl-ellip">${table(["#", "文章", "引用", "状态"], articleRows, "暂无数据", ["36px", "", "52px", "74px"])}</div>
-      </div>
+      <div class="card" id="cardArtRank">${artRankCardInner()}</div>
     </div>`;
   document.getElementById("navIssue").textContent = (d.issue_counts.pending || 0) + (d.issue_counts.processing || 0) + (d.issue_counts.verifying || 0);
   document.getElementById("navPrompt").textContent = d.groups.reduce((s, g) => s + Number(g.prompt_count || 0), 0);
@@ -1662,13 +1790,44 @@ function previewMaterial(id) {
   document.body.appendChild(mask);
 }
 
-async function renderPrompts() {
+let promptAutoRefreshTimer = null;
+let promptAutoRefreshBusy = false;
+
+function schedulePromptAutoRefresh() {
+  if (promptAutoRefreshTimer) clearTimeout(promptAutoRefreshTimer);
+  promptAutoRefreshTimer = null;
+  if (state.view !== "prompts" || document.hidden) return;
+  promptAutoRefreshTimer = setTimeout(async () => {
+    if (state.view !== "prompts" || document.hidden) return;
+    if (promptAutoRefreshBusy || document.querySelector("#promptModalMask, #assignMask")) {
+      schedulePromptAutoRefresh();
+      return;
+    }
+    promptAutoRefreshBusy = true;
+    try {
+      await renderPrompts({ quiet: true });
+    } catch (e) {
+      // 自动刷新失败不打断当前页面，网络恢复后会继续。
+      schedulePromptAutoRefresh();
+    } finally {
+      promptAutoRefreshBusy = false;
+    }
+  }, 8000);
+}
+
+async function renderPrompts(opts = {}) {
+  if (promptAutoRefreshTimer) clearTimeout(promptAutoRefreshTimer);
+  promptAutoRefreshTimer = null;
+  const priorChecks = new Map(
+    [...document.querySelectorAll(".pSel")].map(x => [x.value, x.checked])
+  );
+  const priorScrollY = window.scrollY;
   const [groups, prompts, colPlat, assign, runState] = await Promise.all([
     api(`/api/prompt-groups?brand_id=${BRAND_ID}`),
     api(`/api/prompts?brand_id=${BRAND_ID}&page=1&page_size=100`),
     adminApi(`/collect-platforms?brand_id=${BRAND_ID}`).catch(() => ({ platforms: [] })),
     // 未完成分享：进行中批次的提问名单固定勾选，整批完成后才清零、才能选下一批
-    adminApi("/collect-assign").catch(() => ({ list: [] })),
+    adminApi(`/collect-assign?brand_id=${encodeURIComponent(BRAND_ID)}`).catch(() => ({ list: [] })),
     adminApi(`/collector/prompt/run/status?brand_id=${encodeURIComponent(BRAND_ID)}`)
       .catch(() => ({ status: "idle", pending_prompt_ids: [] })),
   ]);
@@ -1682,6 +1841,19 @@ async function renderPrompts() {
       ? (runState.pending_prompt_ids || [])
       : []
   );
+  const dataSignature = JSON.stringify({
+    groups: groups.list,
+    prompts: prompts.prompts,
+    platforms: colPlat.platforms,
+    locked: [...lockedAssign].sort(),
+    ai_pending: [...aiPending].sort(),
+    ai_status: runState.status,
+  });
+  if (opts.quiet && state.promptDataSignature === dataSignature) {
+    schedulePromptAutoRefresh();
+    return;
+  }
+  state.promptDataSignature = dataSignature;
   state.groups = groups.list;
   state.prompts = prompts.prompts;
   const groupRows = groups.list.map(g => [
@@ -1759,7 +1931,7 @@ async function renderPrompts() {
       </div>
     </div>
     <div class="card" style="margin-top:16px">
-      <div class="card-title"><h3>提问明细</h3><span>按创建时间排序</span>${rowBtn("采集平台", "openCollectPlatModal()", "")}${rowBtn("＋ 新增提问", "addPromptAny()", "")}</div>
+      <div class="card-title"><h3>提问明细</h3><span>按创建时间排序 · 每 8 秒自动刷新</span>${rowBtn("＋ 新增提问", "addPromptAny()", "")}</div>
       <div id="promptTableWrap">${table(["勾选", "提问", "分组", "模型配置", "提及率", "平均排名", "状态", "操作"], promptRows)}</div>
     </div>`;
   const wrap = document.getElementById("promptTableWrap");
@@ -1768,12 +1940,19 @@ async function renderPrompts() {
     const th0 = ths[0];
     if (th0) th0.innerHTML = '<input type="checkbox" id="pSelAll" style="cursor:pointer;accent-color:#2f6df6" title="全选/全不选">';
     const th1 = ths[1];
-    if (th1) th1.innerHTML = `${rowBtn("AI采集", "collectSelected('http')", "")} ${rowBtn("分配采集", "assignSelected()", "")}`;
+    if (th1) th1.innerHTML = `${actionBtn("AI采集", "collectSelected('http')", "ai")} ${actionBtn("分配采集", "assignSelected()", "assign")} ${actionBtn("采集平台", "openCollectPlatModal()", "platform")}`;
     const selAll = wrap.querySelector("#pSelAll");
     if (selAll) selAll.onchange = (e) => {
       wrap.querySelectorAll(".pSel").forEach(cb => { cb.checked = e.target.checked; });
     };
+    if (opts.quiet) {
+      wrap.querySelectorAll(".pSel").forEach(cb => {
+        if (!cb.disabled && priorChecks.has(cb.value)) cb.checked = priorChecks.get(cb.value);
+      });
+      if (window.scrollY !== priorScrollY) window.scrollTo(0, priorScrollY);
+    }
   }
+  schedulePromptAutoRefresh();
 }
 
 async function renderRecords() {
@@ -1789,7 +1968,7 @@ async function renderRecords() {
     esc(r.query_str), `<span class="tag blue">${esc(r.platform_code)}</span>`,
     r.query_str in expMap ? fmtPct(expMap[r.query_str]) : '<span style="color:#94a3b8">—</span>',
     r.rank ? `TOP ${r.rank}` : "-", r.mentioned ? '<span class="tag green">已提及</span>' : '<span class="tag">未提及</span>',
-    sentTip(r.sentiment), (r.citations || []).length, esc(r.collected_at?.slice(0, 10)),
+    sentTip(r.sentiment), `<a href="javascript:void(0)" title="点击查看引用信源列表" onclick="openCitationsModal('${r.id}')" style="color:${(r.citations || []).length ? "#2563eb" : "#94a3b8"};text-decoration:${(r.citations || []).length ? "underline" : "none"};cursor:pointer">${(r.citations || []).length}</a>`, esc(r.collected_at?.slice(0, 10)),
     rowBtn("预览", `previewRecord('${r.id}')`),
   ]);
   document.getElementById("app").innerHTML = `
@@ -1860,6 +2039,60 @@ function sentTip(code) {
   mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
   mask.querySelector("#prClose").addEventListener("click", () => mask.remove());
   document.body.appendChild(mask);
+}
+
+/* 引用数点击：弹窗分页展示该回答的引用信源列表（含采集日期） */
+function openCitationsModal(id) {
+  const r = (state.records || []).find(y => y.id === id);
+  if (!r) { toast("记录不存在", false); return; }
+  const cites = r.citations || [];
+  const collected = (r.collected_at || "").replace("T", " ").slice(0, 16) || "-";
+  const PAGE = 8;
+  const total = Math.max(1, Math.ceil(cites.length / PAGE));
+  let page = 1;
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  const rowHtml = (x, i) => `
+    <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
+      <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>
+      <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
+      <span class="tag ${x.mention ? "green" : ""}" style="margin-left:4px" title="按品牌名/别名是否出现在信源标题或链接中判定">${x.mention ? "已提及" : "未提及"}</span>
+      <span style="color:#64748b;margin-left:6px">采集日期：${esc(collected)}</span>
+      ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
+    </div>`;
+  const renderList = () => {
+    const start = (page - 1) * PAGE;
+    const slice = cites.slice(start, start + PAGE);
+    mask.querySelector("#citeList").innerHTML = slice.length
+      ? slice.map((x, k) => rowHtml(x, start + k)).join("")
+      : '<div style="font-size:12px;color:#94a3b8">无引用信源</div>';
+    mask.querySelector("#citePage").textContent = `第 ${page} / ${total} 页 · 共 ${cites.length} 条`;
+    mask.querySelector("#citePrev").disabled = page <= 1;
+    mask.querySelector("#citeNext").disabled = page >= total;
+  };
+  mask.innerHTML = `
+    <div style="width:760px;max-width:94vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px;max-height:90vh;display:flex;flex-direction:column">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:6px">
+        <h3 style="margin:0;font-size:16px;line-height:1.5">引用信源</h3>
+        <button class="btn" id="citeClose" style="flex-shrink:0">关闭</button>
+      </div>
+      <div style="font-size:12px;color:#64748b;margin-bottom:12px;word-break:break-all">${esc(r.query_str)} · 平台：${esc(r.platform_code)} · 采集日期：${esc(collected)} · <span style="color:#94a3b8">每条信源按品牌名是否出现在标题/链接中标出提及</span></div>
+      <div id="citeList" style="overflow:auto;padding-right:4px;flex:1;min-height:0"></div>
+      <div style="display:flex;align-items:center;gap:8px;margin-top:12px">
+        <span id="citePage" style="font-size:12px;color:#64748b;margin-right:auto"></span>
+        <button class="btn" id="citePrev">上一页</button>
+        <button class="btn" id="citeNext">下一页</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
+  mask.querySelector("#citeClose").onclick = () => mask.remove();
+  mask.querySelector("#citePrev").onclick = () => { if (page > 1) { page--; renderList(); } };
+  mask.querySelector("#citeNext").onclick = () => { if (page < total) { page++; renderList(); } };
+  renderList();
 }
 
 /* ---------------- 内容管理：三入口 + 状态 Tab + 卡片流 + 右侧栏 ---------------- */
@@ -2161,7 +2394,20 @@ async function showArticleDetail(id) {
               <option value="normal"${a.article_type !== "promo" ? " selected" : ""}>常规</option>
               <option value="promo"${a.article_type === "promo" ? " selected" : ""}>宣传文章</option></select></div>
           <div><div style="font-size:11px;color:#94a3b8">来源</div>
-            <div style="font-size:13px;padding:7px 0">${esc(ART_ORIGIN_MAP[a.origin] || a.origin || "")}</div></div>
+            <select id="art_origin" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">${Object.entries(ART_ORIGIN_MAP).map(([k, v]) => `<option value="${k}"${(a.origin || "local") === k ? " selected" : ""}>${v}</option>`).join("")}</select></div>
+          <div><div style="font-size:11px;color:#94a3b8">发布平台</div>
+            <select id="art_platform" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">
+              <option value="">（未设置）</option>
+              <option value="weixin">微信公众号</option><option value="toutiao">今日头条</option>
+              <option value="baijiahao">百家号</option><option value="zhihu">知乎</option>
+              <option value="sohu">搜狐号</option><option value="wangyi">网易号</option>
+              <option value="sina">新浪看点</option><option value="tencent">腾讯新闻</option>
+              <option value="csdn">CSDN</option><option value="juejin">掘金</option>
+              <option value="jianshu">简书</option><option value="51cto">51CTO</option>
+              <option value="eefocus">电子发烧友</option><option value="guanwang">官网</option>
+              <option value="other">其他平台（手动填写）</option>
+            </select>
+            <input type="text" id="art_platform_other" placeholder="输入平台名称，如：雪球 / 36氪 / 虎嗅…" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px;margin-top:6px;display:none"></div>
           <div><div style="font-size:11px;color:#94a3b8">发布链接</div>
             <input type="text" id="art_url" value="${esc(a.publish_url || "")}" placeholder="https://…" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px"></div>
           <div><div style="font-size:11px;color:#94a3b8">AI 评分（按核验标准）</div>
@@ -2187,6 +2433,17 @@ async function showArticleDetail(id) {
   mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
   document.body.appendChild(mask);
   mask.querySelector("#artDetailClose").onclick = () => mask.remove();
+  /* 发布平台：与新增弹窗同款下拉。历史值存的是中文标签（published_platforms[0]），
+     反查回 code；匹配不上（自定义平台）走「其他平台」手动填写 */
+  const artPlatSel = mask.querySelector("#art_platform");
+  const artPlatOther = mask.querySelector("#art_platform_other");
+  const curPlatLabel = (a.published_platforms || [])[0] || "";
+  const curPlatMatch = [...artPlatSel.options].find(o => o.value && o.value !== "other" && o.text === curPlatLabel);
+  if (curPlatMatch) artPlatSel.value = curPlatMatch.value;
+  else if (curPlatLabel) { artPlatSel.value = "other"; artPlatOther.value = curPlatLabel; }
+  const syncArtPlatOther = () => { artPlatOther.style.display = artPlatSel.value === "other" ? "block" : "none"; };
+  artPlatSel.onchange = syncArtPlatOther;
+  syncArtPlatOther();
   mountQueryDropdown(mask.querySelector("#art_query_dd"), queries, {
     hidden: mask.querySelector("#art_query"),
     allowEmpty: true,
@@ -2202,7 +2459,11 @@ async function showArticleDetail(id) {
         body: JSON.stringify({
           article_state: mask.querySelector("#art_state").value,
           article_type: mask.querySelector("#art_type").value,
+          origin: mask.querySelector("#art_origin").value,
           publish_url: mask.querySelector("#art_url").value,
+          publish_platform: artPlatSel.value === "other"
+            ? (artPlatOther.value.trim() || "其他平台")
+            : artPlatSel.value,
           summary: mask.querySelector("#art_summary").value,
           query_id: mask.querySelector("#art_query").value,
         }),
@@ -2390,7 +2651,7 @@ async function openArticleCreateModal() {
             : "还没有可用的生文模型，请先到「设置 → AI 生文」填入任一平台的 API Key（未配置时会回退用「AI 采集设置」里已配 Key 的平台）。"}
         </div>
         ${fld("生文模型（可选，默认自动选）", `<select id="ag_provider" style="${inputSt}">
-          <option value="">自动选择（用最近配置的可用平台）</option>
+          <option value="">自动选择（优先用「设置 → AI 生文」里的默认渠道）</option>
           ${genCfgs.map(x => `<option value="${esc(x.provider_code)}">${esc(x.name)} · ${esc(x.model)}</option>`).join("")}
         </select>`)}
         ${fld("文章主题 / 标题（必填；也可以只写个方向，点右侧按钮让 AI 拟标题）", `
@@ -3087,6 +3348,125 @@ async function fetchMaterial(id) {
   }
 }
 
+/* ---------------- 统计指标定义（新增）：在「采集批次」上方，定义可增改的统计指标 ---------------- */
+const mdState = { items: [], mode: "list", editingId: null };
+
+async function renderMetricDefs() {
+  let d;
+  try {
+    d = await adminApi(`/metric-defs?brand_id=${BRAND_ID}`);
+  } catch (e) {
+    document.getElementById("app").innerHTML = `<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`;
+    return;
+  }
+  mdState.items = d.list || [];
+  if (mdState.mode === "edit") { renderMetricDefEdit(mdState.editingId); return; }
+  if (mdState.items.length === 0) { await seedMetricDefs(); return; }
+  const rows = mdState.items.map((x, i) => [
+    `<span class="code">#${i + 1}</span>`,
+    `<b>${esc(x.name || "（未命名）")}</b>`,
+    x.definition
+      ? `<div style="font-size:12px;color:#475569;white-space:pre-wrap;max-width:440px;max-height:90px;overflow:auto">${esc(x.definition)}</div>`
+      : '<span style="color:#94a3b8">—</span>',
+    x.target ? `<span class="tag blue">${esc(x.target)}</span>` : '<span style="color:#94a3b8">—</span>',
+    `<span style="color:#94a3b8">${esc((x.updated_at || "").slice(0, 16).replace("T", " "))}</span>`,
+    rowBtn("编辑", `mdShowEdit('${x.id}')`) + rowBtn("删除", `mdDelete('${x.id}','${esc(x.name || "").replace(/'/g, "&#39;")}')`),
+  ]);
+  document.getElementById("app").innerHTML = `
+    ${viewHead("统计指标定义", "沉淀品牌 GEO 监测的指标口径与达标标准：提及率 / 正面率 / 信息准确率 / 各达标天数 / 执行亮点。可按品牌新增、编辑、删除。", rowBtn("＋ 新增指标", "mdShowEdit(null)", "primary"))}
+    <div class="card" style="margin-top:16px">
+      <div class="card-title"><h3>指标列表</h3><span>${mdState.items.length} 项</span></div>
+      ${mdState.items.length ? table(["编号", "指标名称", "指标定义 / 口径", "达标标准", "更新时间", "操作"], rows)
+        : '<div class="empty">还没有指标定义 —— 点右上角「＋ 新增指标」添加。</div>'}
+    </div>`;
+}
+
+async function seedMetricDefs() {
+  const defs = [
+    { name: "提及率", definition: "品牌在 AI 回答中被提及的比例 = 被提及样本数 / 总样本数 × 100%。", target: "例如 ≥ 60%" },
+    { name: "正面率", definition: "被提及的回答中，评价为正面 / 褒贬不一偏正面的占比。", target: "例如 ≥ 80%" },
+    { name: "信息准确率", definition: "回答中品牌相关信息的准确程度，依据核验标准或人工复核判定。", target: "例如 ≥ 90%" },
+    { name: "提及达标天数", definition: "统计周期内，提及率达到目标值的天数。", target: "例如 ≥ 20 天" },
+    { name: "正面达标天数", definition: "统计周期内，正面率达到目标值的天数。", target: "例如 ≥ 20 天" },
+    { name: "准确达标天数", definition: "统计周期内，信息准确率达到目标值的天数。", target: "例如 ≥ 20 天" },
+    { name: "执行亮点", definition: "本轮监测 / 优化中值得记录的有效动作与成果。", target: "（无硬性标准）" },
+  ];
+  try {
+    for (const df of defs) {
+      await adminApi(`/metric-defs`, { method: "POST", body: JSON.stringify({ ...df, brand_id: BRAND_ID }) });
+    }
+    toast("已载入默认指标");
+    mdState.mode = "list"; mdState.editingId = null;
+    await renderMetricDefs();
+  } catch (e) {
+    document.getElementById("app").innerHTML = `<div class="card"><div class="empty">默认指标载入失败：${esc(e.message)}</div></div>`;
+  }
+}
+
+function mdShowEdit(id) {
+  mdState.mode = "edit"; mdState.editingId = id;
+  renderMetricDefs();
+}
+
+function mdCancel() {
+  mdState.mode = "list"; mdState.editingId = null;
+  renderMetricDefs();
+}
+
+function renderMetricDefEdit(id) {
+  const x = id ? mdState.items.find(y => y.id === id) : null;
+  const val = (v) => esc(v == null ? "" : v);
+  const f = (label, inner) => `<div style="margin-top:12px">
+      <label style="display:block;font-size:12px;color:#475569;margin-bottom:4px">${label}</label>${inner}</div>`;
+  document.getElementById("app").innerHTML = `
+    ${viewHead(id ? "编辑统计指标" : "新增统计指标", "定义指标的口径与达标标准；同名指标在本品牌内不可重复。")}
+    <div class="card" style="margin-top:16px;max-width:860px">
+      ${f("指标名称 name（同品牌内不重名）", `<input type="text" id="md_name" maxlength="128" value="${val(x && x.name)}" placeholder="如：提及率" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">`)}
+      ${f("指标定义 / 口径 definition", `<textarea id="md_def" rows="6" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${val(x && x.definition)}</textarea>`)}
+      ${f("达标标准 target（可空）", `<input type="text" id="md_target" maxlength="255" value="${val(x && x.target)}" placeholder="如：≥ 60% / ≥ 20 天 /（无硬性标准）" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">`)}
+      <div style="display:flex;gap:8px;margin-top:16px;align-items:center">
+        ${rowBtn("取消", "mdCancel()")}
+        <button class="btn primary" id="mdSave">${id ? "保存修改" : "创建指标"}</button>
+        <span id="mdMsg" style="font-size:12px"></span>
+      </div>
+    </div>`;
+  document.getElementById("mdSave").onclick = () => saveMetricDef(id);
+}
+
+async function saveMetricDef(id) {
+  const msg = document.getElementById("mdMsg");
+  const name = document.getElementById("md_name").value.trim();
+  if (!name) { msg.style.color = "#b91c1c"; msg.textContent = "指标名称不能为空。"; return; }
+  const payload = {
+    name,
+    definition: document.getElementById("md_def").value,
+    target: document.getElementById("md_target").value.trim(),
+  };
+  msg.style.color = ""; msg.textContent = "保存中…";
+  try {
+    if (id) await adminApi(`/metric-defs/${id}`, { method: "PUT", body: JSON.stringify(payload) });
+    else await adminApi(`/metric-defs`, { method: "POST", body: JSON.stringify({ ...payload, brand_id: BRAND_ID }) });
+    toast(id ? "指标已保存" : "指标已创建");
+    mdState.mode = "list"; mdState.editingId = null;
+    await renderMetricDefs();
+  } catch (e) {
+    msg.style.color = "#b91c1c"; msg.textContent = "保存失败：" + e.message;
+  }
+}
+
+async function mdDelete(id, name) {
+  const ok = await uiConfirm(`确定删除指标「${name || id}」？\n删除后不可恢复。`, { title: "删除统计指标", okText: "确认删除" });
+  if (!ok) return;
+  try {
+    await adminApi(`/metric-defs/${id}`, { method: "DELETE" });
+    toast("已删除");
+    mdState.items = mdState.items.filter(y => y.id !== id);
+    await renderMetricDefs();
+  } catch (e) {
+    toast(`删除失败：${e.message}`, false);
+  }
+}
+
 /* ---------------- 知识库（原素材库）：品牌资料 / 网址 / 抓取正文 ---------------- */
 async function renderKnowledge() {
   if (state.kbFolder === undefined) state.kbFolder = "0";
@@ -3503,48 +3883,92 @@ async function clearAudit(days) {
 }
 
 /* ---------------- AI 生文设置 ---------------- */
+function aiGenPickDefault(items, dflt) {
+  if (dflt && items.some(it => it.provider_code === dflt)) return dflt;
+  const hit = items.find(it => it.enabled && it.api_key_set)
+    || items.find(it => it.api_key_set)
+    || items[0];
+  return hit ? hit.provider_code : "";
+}
+
 async function renderAiGen() {
   const d = await adminApi(`/ai-gen-configs?brand_id=${BRAND_ID}`);
-  const items = d.list || [];
+  state._aiGen = d;
+  state._aiGenItems = d.list || [];
+  if (!state._aiGenItems.some(it => it.provider_code === state.aiGenCode)) {
+    state.aiGenCode = aiGenPickDefault(state._aiGenItems, d.default_provider || "");
+  }
+  renderAiGenView();
+}
+
+function aiGenSwitch(code) {
+  state.aiGenCode = code;
+  renderAiGenView();
+}
+
+function renderAiGenView() {
+  const d = state._aiGen || {};
+  const items = state._aiGenItems || [];
+  const cur = items.find(it => it.provider_code === state.aiGenCode) || items[0] || null;
   const regionTag = r => r === "国内" ? '<span class="tag blue">国内</span>'
     : r === "海外" ? '<span class="tag amber">海外</span>'
     : r ? `<span class="tag">${esc(r)}</span>` : "";
-  const rows = items.map(it => {
-    const code = esc(it.provider_code);
-    const models = (it.models || []).map(x => `<option value="${esc(x)}"></option>`).join("");
-    return `<tr>
-      <td>
-        <b>${esc(it.name)}</b> ${regionTag(it.region)}
-      </td>
-      <td><input type="checkbox" id="gc-en-${code}" ${it.enabled ? "checked" : ""}></td>
-      <td><input class="cs-in" id="gc-ep-${code}" value="${esc(it.endpoint || "")}" placeholder="https://…/v1/chat/completions" style="width:230px"></td>
-      <td>
-        <input class="cs-in" id="gc-md-${code}" value="${esc(it.model || "")}" list="gc-mdlist-${code}" placeholder="模型名" style="width:170px">
-        <datalist id="gc-mdlist-${code}">${models}</datalist>
-      </td>
-      <td>
-        <input class="cs-in" id="gc-key-${code}" type="password" value="${esc(it.api_key || "")}" placeholder="粘贴 API Key" style="width:160px">
-        <div style="font-size:11px;margin-top:2px;color:${it.api_key_set ? "#16a34a" : "#94a3b8"}">
-          ${it.api_key_set
-            ? `已配置（留空保存不会清除）· <a href="javascript:void(0)" onclick="clearAiGenKey('${code}')" style="color:#dc2626">清除</a>`
-            : "未填写"}
-        </div>
-      </td>
-      <td>${rowBtn("保存", `saveAiGen('${code}')`, "primary")}${rowBtn("测试", `testAiGen('${code}')`)}${it.saved ? rowBtn("重置", `resetAiGen('${code}')`) : ""}</td>
-    </tr>`;
-  }).join("");
+  const statusText = it => it.provider_code === (d.default_provider || "")
+    ? ((it.enabled && it.api_key_set) ? "默认渠道·可生成" : "默认渠道·缺 Key")
+    : (it.enabled && it.api_key_set) ? "已启用·可生成"
+    : it.api_key_set ? "已配 Key·未启用"
+    : it.saved ? "已保存·无 Key" : "未配置";
+  const options = items.map(it =>
+    `<option value="${esc(it.provider_code)}" ${cur && it.provider_code === cur.provider_code ? "selected" : ""}>${esc(it.name)}${it.region ? `（${esc(it.region)}）` : ""} · ${statusText(it)}</option>`
+  ).join("");
+  const code = cur ? esc(cur.provider_code) : "";
+  const isDflt = !!(cur && cur.provider_code === (d.default_provider || ""));
+  const models = ((cur && cur.models) || []).map(x => `<option value="${esc(x)}"></option>`).join("");
+  const selTags = cur ? `${regionTag(cur.region)}${cur.vendor ? `<span class="tag">${esc(cur.vendor)}</span>` : ""}${isDflt ? '<span class="tag green">默认渠道</span>' : ""}` : "";
+  const keyState = cur && cur.api_key_set
+    ? `已配置（留空保存不会清除）· <a href="javascript:void(0)" onclick="clearAiGenKey('${code}')" style="color:#dc2626">清除</a>`
+    : "未填写";
   document.getElementById("app").innerHTML = `
-    ${viewHead("AI 生文设置", "配置 AI 生成文章所用的大模型：接口地址、模型、参数已预置，填入 API Key 即可",
+    ${viewHead("AI 生文设置", "选一个渠道配置 AI 生成文章所用的大模型：接口地址、模型、参数已预置，填入 API Key 即可",
       `<span class="pill">已配置 ${d.configured || 0} / ${items.length}</span>`)}
-    <div class="notice">「AI 生成文章」会优先使用此处<b>已启用且填好 API Key</b> 的平台；一个都没配时回退到「AI 采集设置」里已配 Key 的平台（按最近更新时间取第一个）。接口地址、模型与参数均已预置（<b>留空保存自动用预置值</b>），API Key 留空保存不会清除已存的值。当前品牌：${esc(state.brand?.brand_name || BRAND_ID)}。</div>
+    <div class="notice">勾选「<b>默认渠道</b>」并保存后，AI 生成文章将<b>首先调用该渠道</b>；未设置默认或默认渠道没有 Key 时，回退到其它已启用且填好 Key 的平台，最后回退「AI 采集设置」里已配 Key 的平台。其它渠道在下面<b>下拉切换</b>后分别配置，配置互不影响。接口地址、模型与参数均已预置（<b>留空保存自动用预置值</b>），API Key 留空保存不会清除已存的值。当前品牌：${esc(state.brand?.brand_name || BRAND_ID)}。</div>
     <div class="card">
-      <div class="card-title"><h3>生文模型平台</h3><span>${items.length} 个平台 · 点「测试」会真实发一次极短请求校验连通性</span></div>
-      <div style="overflow-x:auto">
-      <table>
-        <thead><tr><th>平台</th><th>启用</th><th>接口地址</th><th>模型</th><th>API Key</th><th>操作</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
-      </div>
+      <div class="card-title"><h3>生文模型渠道</h3><span>共 ${items.length} 个渠道 · 下拉切换 · 点「测试」会真实发一次极短请求校验连通性</span></div>
+      ${cur ? `<div style="display:grid;gap:12px;max-width:640px">
+        <div>
+          <div style="font-size:12px;margin-bottom:4px">渠道</div>
+          <select class="cs-in" id="gc-provider" onchange="aiGenSwitch(this.value)" style="width:100%">${options}</select>
+          <div style="font-size:11px;margin-top:4px;color:#94a3b8">${selTags}
+            ${cur.updated_at ? `最近保存：${esc(String(cur.updated_at).replace("T", " ").slice(0, 19))}` : "还没保存过，下面显示的是预置默认值"}
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px">
+          <input type="checkbox" id="gc-en-${code}" ${isDflt ? "checked" : ""}>
+          <b>设为默认渠道</b>
+          <span style="font-size:12px;color:#94a3b8">（AI 生文时首先调用该渠道；取消勾选则回退其它已启用渠道）</span>
+        </label>
+        <div>
+          <div style="font-size:12px;margin-bottom:4px">接口地址（OpenAI 兼容，含 /chat/completions）</div>
+          <input class="cs-in" id="gc-ep-${code}" value="${esc(cur.endpoint || "")}" placeholder="https://…/v1/chat/completions" style="width:100%">
+        </div>
+        <div>
+          <div style="font-size:12px;margin-bottom:4px">模型名</div>
+          <input class="cs-in" id="gc-md-${code}" value="${esc(cur.model || "")}" list="gc-mdlist-${code}" placeholder="模型名" style="width:100%">
+          <datalist id="gc-mdlist-${code}">${models}</datalist>
+        </div>
+        <div>
+          <div style="font-size:12px;margin-bottom:4px">API Key
+            <span style="margin-left:8px;font-size:11px;color:${cur.api_key_set ? "#16a34a" : "#94a3b8"}">${keyState}</span>
+          </div>
+          <input class="cs-in" id="gc-key-${code}" type="password" value="${esc(cur.api_key || "")}" placeholder="粘贴 API Key" style="width:100%">
+        </div>
+        <div style="display:flex;gap:8px">
+          ${rowBtn("保存", `saveAiGen('${code}')`, "primary")}
+          ${rowBtn("测试", `testAiGen('${code}')`)}
+          ${cur.saved ? rowBtn("重置", `resetAiGen('${code}')`) : ""}
+        </div>
+        ${cur.note ? `<div style="font-size:12px;color:#64748b;border-top:1px dashed #e2e8f0;padding-top:10px">${esc(cur.note)}${cur.console ? ` · <a href="${esc(cur.console)}" target="_blank" rel="noopener" style="color:#2563eb">去申请 Key</a>` : ""}</div>` : ""}
+      </div>` : `<div style="padding:20px;color:#94a3b8;font-size:13px">暂无可用生文渠道</div>`}
     </div>`;
 }
 
@@ -3617,14 +4041,42 @@ async function resetAiGen(code) {
 /* ---------------- 品牌评价设置（情感打标） ---------------- */
 async function renderSentiment() {
   const inputSt = "width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px";
-  const d = await adminApi(`/sentiment-config?brand_id=${BRAND_ID}`);
+  const [d, g] = await Promise.all([
+    adminApi(`/sentiment-config?brand_id=${BRAND_ID}`),
+    adminApi(`/ai-gen-configs?brand_id=${BRAND_ID}`).catch(() => ({ list: [] })),
+  ]);
+  const chans = (g.list || []).map(it => ({
+    code: it.provider_code, name: it.name || it.provider_code, region: it.region || "",
+    endpoint: it.endpoint || "", model: it.model || "", models: it.models || [],
+    saved: !!it.saved, enabled: !!it.enabled, keySet: !!it.api_key_set,
+  }));
+  state._senChans = chans;
+  const keyMap = d.key_set_map || {};
+  state._senKeyMap = keyMap;
+  // 默认选中：优先后端保存的 provider_code，其次按 endpoint 匹配，否则落到「自定义」
+  const hit = (d.provider_code && chans.find(c => c.code === d.provider_code))
+    || chans.find(c => c.endpoint && d.endpoint && c.endpoint === d.endpoint);
+  state._senCode = hit ? hit.code : "";
+  const options = chans.map(c =>
+    `<option value="${esc(c.code)}" ${state._senCode === c.code ? "selected" : ""}>${esc(c.name)}${c.region ? `（${esc(c.region)}）` : ""}${keyMap[c.code] ? " · 已配 Key" : ""}</option>`
+  ).join("");
+  const curChan = chans.find(c => c.code === state._senCode);
+  const selTags = curChan ? `<span class="tag blue">${esc(curChan.region || "渠道")}</span>` : `<span class="tag">自定义</span>`;
+  const chanNote = curChan ? `渠道已选：${esc(curChan.name)}，接口地址与模型名已自动填充，可直接修改。`
+    : `当前为自定义配置（不对应任何渠道）；从下拉选择渠道会自动填充接口地址与模型名。`;
+  const keyNote = `每个渠道的 API Key <b>分别保存</b>：切换渠道只自动填地址和模型名，Key 各存各的、互不影响；下拉里的「已配 Key」就是该渠道在打标下的真实状态。`;
   document.getElementById("app").innerHTML = `
     ${viewHead("品牌评价设置", "配置一个大模型，在回答采集入库后自动判定「AI 如何评价您的品牌」：正面 / 负面 / 褒贬不一 / 中性",
       `<span class="pill">${d.enabled ? "已启用" : "未启用"}</span>`)}
-    <div class="notice">启用后，每次采集到新的 AI 回答会自动调用此处模型，对品牌上下文做情感打标，结果用于前台<b>洞察分析 → 品牌口碑（口碑分布 / 舆论变化）</b>。要求模型支持 OpenAI 兼容的 <b>/chat/completions</b> 接口、能输出 JSON（推荐用便宜快速的模型，如 deepseek-chat / qwen-turbo）。打标失败不影响采集，该条保持原值。</div>
+    <div class="notice">从<b>渠道下拉</b>选择 AI 模型会自动填充接口地址与模型名（也可直接改）。启用后，每次采集到新的 AI 回答会自动调用此处模型，对品牌上下文做情感打标，结果用于前台<b>洞察分析 → 品牌口碑（口碑分布 / 舆论变化）</b>。要求模型支持 OpenAI 兼容的 <b>/chat/completions</b> 接口、能输出 JSON（推荐用便宜快速的模型，如 deepseek-chat / qwen-turbo）。打标失败不影响采集，该条保持原值。当前品牌：${esc(state.brand?.brand_name || BRAND_ID)}。</div>
     <div class="card">
-      <div class="card-title"><h3>打标模型</h3><span>当前品牌：${esc(state.brand?.brand_name || BRAND_ID)}</span></div>
+      <div class="card-title"><h3>打标模型渠道</h3><span>共 ${chans.length} 个渠道 · 下拉切换</span></div>
       <div style="display:grid;gap:12px;max-width:640px">
+        <div><div style="font-size:12px;margin-bottom:4px">渠道 <span id="sen-tags">${selTags}</span></div>
+          <select id="sen-chan" style="${inputSt}" onchange="senSwitch(this.value)">
+            ${options}
+            <option value="" ${state._senCode ? "" : "selected"}>自定义（手动填写）</option>
+          </select></div>
         <label style="display:flex;align-items:center;gap:8px">
           <input type="checkbox" id="sen-en" ${d.enabled ? "checked" : ""}>
           <b>启用自动打标</b>
@@ -3633,10 +4085,12 @@ async function renderSentiment() {
         <div><div style="font-size:12px;margin-bottom:4px">接口地址（OpenAI 兼容，含 /chat/completions）</div>
           <input class="cs-in" id="sen-ep" value="${esc(d.endpoint || "")}" placeholder="https://api.deepseek.com/v1/chat/completions" style="width:100%"></div>
         <div><div style="font-size:12px;margin-bottom:4px">模型名</div>
-          <input class="cs-in" id="sen-md" value="${esc(d.model || "")}" placeholder="deepseek-chat" style="width:100%"></div>
-        <div><div style="font-size:12px;margin-bottom:4px">API Key
-          <span style="margin-left:8px;font-size:11px;color:${d.api_key_set ? "#16a34a" : "#94a3b8"}">${d.api_key_set ? "已配置（留空保存不会清除）· <a href='javascript:void(0)' onclick='clearSenKey()' style='color:#dc2626'>清除</a>" : "未填写"}</span></div>
-          <input class="cs-in" id="sen-key" type="password" placeholder="粘贴 API Key" style="width:100%"></div>
+          <input class="cs-in" id="sen-md" value="${esc(d.model || "")}" placeholder="deepseek-chat" list="sen-mdlist" style="width:100%">
+          <datalist id="sen-mdlist"></datalist></div>
+        <div><div style="font-size:12px;margin-bottom:4px">API Key（按渠道分别保存）
+          <span id="sen-key-status" style="margin-left:8px;font-size:11px"></span></div>
+          <input class="cs-in" id="sen-key" type="password" placeholder="粘贴该渠道的 API Key" style="width:100%"></div>
+        <div style="font-size:12px;color:#64748b"><span id="sen-chan-note">${esc(chanNote)}</span><br>${keyNote}</div>
         <div style="display:flex;gap:8px">
           ${rowBtn("保存", "saveSentiment()", "primary")}
           ${rowBtn("测试连通", "testSentiment()")}
@@ -3661,6 +4115,39 @@ async function renderSentiment() {
       </div>
     </div>`;
   state._senCfg = d;
+  senKeyRefresh();
+  if (curChan) senSwitch(curChan.code, true);
+}
+
+function senKeyRefresh() {
+  const el = document.getElementById("sen-key-status");
+  if (!el) return;
+  const set = !!(state._senKeyMap || {})[state._senCode];
+  el.style.color = set ? "#16a34a" : "#94a3b8";
+  el.innerHTML = set
+    ? "已配置（留空保存不会清除）· <a href='javascript:void(0)' onclick='clearSenKey()' style='color:#dc2626'>清除</a>"
+    : "未填写";
+}
+
+function senSwitch(code, silent = false) {
+  state._senCode = code || "";
+  const keyInput = document.getElementById("sen-key");
+  if (keyInput) keyInput.value = "";  // 切渠道清空输入，避免把 A 渠道的 Key 存到 B 渠道名下
+  senKeyRefresh();
+  const c = (state._senChans || []).find(x => x.code === code);
+  const tags = document.getElementById("sen-tags");
+  if (tags) tags.innerHTML = c ? `<span class="tag blue">${esc(c.region || "渠道")}</span>` : `<span class="tag">自定义</span>`;
+  const note = document.getElementById("sen-chan-note");
+  if (note) note.textContent = c ? `渠道已选：${c.name}，接口地址与模型名已自动填充，可直接修改。`
+    : `当前为自定义配置（不对应任何渠道）；从下拉选择渠道会自动填充接口地址与模型名。`;
+  if (!c) return;
+  const ep = document.getElementById("sen-ep");
+  const md = document.getElementById("sen-md");
+  if (c.endpoint) ep.value = c.endpoint;
+  if (c.model) md.value = c.model;
+  const dl = document.getElementById("sen-mdlist");
+  if (dl) dl.innerHTML = (c.models || []).map(x => `<option value="${esc(x)}"></option>`).join("");
+  if (!silent) toast(`已切换到 ${c.name}；该渠道${(state._senKeyMap || {})[code] ? "已有 Key" : "还没配 Key，保存前请粘贴"}`);
 }
 
 function senPayload(clearKey) {
@@ -3669,6 +4156,7 @@ function senPayload(clearKey) {
     endpoint: document.getElementById("sen-ep").value.trim(),
     model: document.getElementById("sen-md").value.trim(),
     api_key: document.getElementById("sen-key").value.trim(),
+    provider_code: state._senCode || "",
     clear_key: !!clearKey,
   };
 }
@@ -3684,7 +4172,7 @@ async function saveSentiment(clearKey = false) {
 }
 
 async function clearSenKey() {
-  const ok = await uiConfirm("确定清除已保存的打标模型 API Key？清除后自动打标不可用，重新粘贴即可恢复。", {
+  const ok = await uiConfirm("确定清除当前渠道已保存的打标 API Key？清除后该渠道自动打标不可用，重新粘贴即可恢复。", {
     title: "清除 API Key", okText: "清除", danger: true,
   });
   if (!ok) return;
@@ -4302,76 +4790,52 @@ function collectorDownloadCard(dl, caps) {
   </div>`;
 }
 
-function collectorPlatformTable(rows, job) {
-  const busy = job && job.status === "running";
+function collectorPlatformTable(rows) {
   const trs = (rows || []).map(p => {
-    const enabledTag = p.enabled ? '<span class="tag green">启用</span>' : '<span class="tag gray">停用</span>';
     const sourceTag = p.source === "builtin" ? '<span class="tag">内置</span>' : '<span class="tag blue">自定义</span>';
-    const loginTag = p.login_ready
-      ? '<span class="tag green" title="采集服务器上已有登录态">已登录</span>'
-      : '<span class="tag amber" title="采集服务器上还没有登录态">未登录</span>';
-    const testBtn = busy
-      ? '<button class="btn" disabled style="padding:4px 9px;font-size:12px">试采中…</button>'
-      : rowBtn("试采", `openCollectorTrial('${esc(p.code)}')`);
-    const toggle = p.has_config
-      ? rowBtn(p.enabled ? "停用" : "启用",
-          `toggleCollectorPlatform('${esc(p.code)}', ${p.enabled ? "false" : "true"})`,
-          p.enabled ? "" : "primary")
-      : "";
-    const loginBtn = p.enabled && p.chat_url
-      ? rowBtn("登录", `collectorPlatformLogin('${esc(p.code)}')`)
-      : "";
+    const enableTag = p.has_config
+      ? (p.enabled ? '<span class="tag green">启用</span>' : '<span class="tag gray">停用</span>')
+      : '<span class="tag gray">未配置</span>';
     return [
       `<b>${esc(p.name)}</b><div class="hint">${esc(p.market_group || "")}${p.in_collect_platforms ? " · 已加入默认采集" : ""}</div>`,
       `<span class="code">${esc(p.code)}</span>`,
       sourceTag,
-      `${enabledTag}<div style="margin-top:3px">${loginTag}</div>`,
+      enableTag,
       `<span class="code" style="word-break:break-all">${esc(p.chat_url || "-")}</span>`,
-      collectorStatusTag(p.config_status, p.missing_fields),
-      esc(p.verified_at ? String(p.verified_at).replace("T", " ").slice(0, 19) : "-"),
-      `<div style="display:flex;gap:6px;flex-wrap:wrap">${rowBtn("编辑", `openCollectorPlatformForm('${esc(p.code)}')`)}${testBtn}${toggle}${loginBtn}</div>`,
+      `<div style="display:flex;gap:6px;flex-wrap:wrap">${rowBtn("编辑", `openCollectorPlatformForm('${esc(p.code)}')`)}</div>`,
     ];
   });
   return `<div id="collectorPlatformTableBox">${table(
-    ["平台名称", "平台代码", "来源", "浏览器采集", "chat_url", "配置状态", "最近验证时间", "操作"],
-    trs, "还没有平台，点右上角「新增 AI 平台」"
+    ["平台名称", "平台代码", "来源", "启用状态", "chat_url", "操作"],
+    trs, "还没有平台，点右上角「新增 AI 平台」",
+    ["22%", "13%", "10%", "12%", "33%", "10%"]
   )}</div>`;
 }
 
 async function renderCollectorSettings() {
-  const [list, dl, caps, lastTrial] = await Promise.all([
+  const [list, dl, caps] = await Promise.all([
     adminApi(`/collector/platforms?brand_id=${encodeURIComponent(BRAND_ID)}`),
     api("/api/collect-share/download/collector/info").catch(() => ({ available: false })),
     api("/api/collect-share/capabilities").catch(() => ({ server_browser: { available: false, reason: "无法读取服务端能力" } })),
-    adminApi("/collector/platforms/trial-status").catch(() => ({ job: null })),
   ]);
   state.collectorPlatforms = list.platforms || [];
   state.collectorCollectPlatforms = list.collect_platforms || [];
   state.collectorDownload = dl;
   state.collectorCaps = caps;
-  if ((!state.collectorTrial || !state.collectorTrial.job) && lastTrial?.job && lastTrial.job.status !== "idle") {
-    state.collectorTrial = { code: lastTrial.job.platform || "", job: lastTrial.job, timer: null };
-  }
   const canCreate = !!(ME && ME.is_super);
   document.getElementById("app").innerHTML = `
     ${viewHead(
       "分配采集设置",
-      "配置采集小助手可用的 AI 平台、DOM 选择器，并用 Windows 本机进行一键试采",
+      "配置采集小助手可用的 AI 平台：平台名称、分类与对话页地址",
       canCreate ? `<button class="btn primary" onclick="openCollectorPlatformForm()">+ 新增 AI 平台</button>` : ""
     )}
     ${collectorDownloadCard(dl, caps)}
     <div class="card" style="margin-bottom:16px">
       <div class="card-title"><h3>平台列表</h3><span>共 ${state.collectorPlatforms.length} 个平台</span></div>
-      ${collectorPlatformTable(state.collectorPlatforms, state.collectorTrial?.job)}
+      ${collectorPlatformTable(state.collectorPlatforms)}
     </div>
-    <div id="collectorTrialCard"></div>
     <div class="notice" style="margin-top:16px">合规提示：自动化访问需遵守各平台用户协议，仅建议用于内部评估与授权范围内的监测；生产采集优先使用官方 API，浏览器模拟作为补充口径。</div>
   `;
-  renderCollectorTrialCard();
-  const job = state.collectorTrial?.job;
-  if (job && job.status === "running") {
-    startCollectorTrialPoll(job.platform || state.collectorTrial.code, true);
-  }
 }
 
 async function setupCollectorRuntime() {
@@ -4471,23 +4935,6 @@ function openCollectorPlatformForm(code) {
         </select>`)}
         ${fld("对话页地址 chat_url", inp("cpUrl", p.chat_url || (edit ? defaultChatUrl(edit.code) : ""), "https://example.com/chat"))}
       </div>
-      <div style="margin-top:16px;border-top:1px solid #eef1f6;padding-top:14px">
-        <div style="font-size:13px;font-weight:600;margin-bottom:10px">DOM 选择器 <span class="hint" style="font-weight:400">（input / send / answer 为试采必填；内置平台可用 Enter 发送和兜底回答区）</span></div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-          ${fld("输入框 input *", selInput("cpInput", sel.input, "[contenteditable=true]"))}
-          ${fld("发送按钮 send *", selInput("cpSend", sel.send, "button[type=submit]"))}
-          ${fld("新对话 new_chat", selInput("cpNewChat", sel.new_chat, "button:has-text(\"新建对话\")"))}
-          ${fld("回答区 answer *", selInput("cpAnswer", sel.answer, ".markdown"))}
-          ${fld("引用链接 cite", selInput("cpCite", sel.cite, "a[href]"))}
-          ${fld("停止生成 stop", selInput("cpStop", sel.stop, "button:has-text(\"停止\")"))}
-          ${fld("未登录标记 login_indicator", selInput("cpLoginIndicator", sel.login_indicator, "button:has-text(\"登录\")"))}
-          <div style="display:flex;align-items:flex-end">
-            <label style="font-size:13px;display:flex;align-items:center;gap:6px;padding-bottom:8px">
-              <input type="checkbox" id="cpCiteExpand" ${sel.cite_expand ? "checked" : ""}> 引用面板需要展开（cite_expand）
-            </label>
-          </div>
-        </div>
-      </div>
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:16px">
         ${fld("回答超时（秒）", inp("cpTimeout", p.timeout || 120, "120", "number"))}
         ${fld("采集间隔最小值（秒）", inp("cpIntervalMin", lo, "45", "number"))}
@@ -4497,10 +4944,6 @@ function openCollectorPlatformForm(code) {
         <label style="font-size:13px;display:flex;align-items:center;gap:6px">
           <input type="checkbox" id="cpEnabled" ${enabledDefault ? "checked" : ""}> 启用浏览器采集
         </label>
-        <label style="font-size:13px;display:flex;align-items:center;gap:6px">
-          <input type="checkbox" id="cpAddCollect" ${p.in_collect_platforms ? "checked" : ""}> 加入当前品牌默认采集平台
-        </label>
-        <span class="hint">勾选后更新品牌 collect_platforms；不勾选则只在后续手动选择时生效。</span>
       </div>
       <div class="hint" style="margin-top:10px">采集小助手始终使用有头模式；保存后会清除旧的 verified_at，重新试采成功才标记为完整。</div>
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">
@@ -4529,6 +4972,9 @@ async function saveCollectorPlatform(editCode) {
   if (chatUrl && location.protocol === "https:" && /^http:\/\//i.test(chatUrl)) {
     toast("生产环境 chat_url 只允许 HTTPS", false); return;
   }
+  // 表单已不再展示 DOM 选择器：编辑时原样回传已保存的选择器（避免被后端整体覆盖为空）
+  const editItem = editCode ? (state.collectorPlatforms || []).find(x => x.code === editCode) : null;
+  const selBody = editItem ? { ...(editItem.selectors || {}) } : {};
   const body = {
     brand_id: BRAND_ID,
     code,
@@ -4536,19 +4982,10 @@ async function saveCollectorPlatform(editCode) {
     market_group: g("cpGroup")?.value || "domestic",
     enabled: !!g("cpEnabled")?.checked,
     chat_url: chatUrl,
-    selectors: {
-      new_chat: g("cpNewChat")?.value || "",
-      input: g("cpInput")?.value || "",
-      send: g("cpSend")?.value || "",
-      answer: g("cpAnswer")?.value || "",
-      cite: g("cpCite")?.value || "a[href]",
-      stop: g("cpStop")?.value || "",
-      login_indicator: g("cpLoginIndicator")?.value || "",
-    },
+    selectors: selBody,
     timeout,
     desktop_interval: [lo, hi],
-    cite_expand: !!g("cpCiteExpand")?.checked,
-    add_to_collect_platforms: !!g("cpAddCollect")?.checked,
+    cite_expand: editItem ? !!(editItem.selectors || {}).cite_expand : false,
     headless: false,
   };
   try {
@@ -4849,7 +5286,7 @@ const views = {
   articles: renderArticles, styleProfiles: renderStyleProfiles, knowledge: renderKnowledge, products: renderProducts,
   issues: renderIssues, reports: renderReports, audit: renderAudit, collectRuns: renderCollectRuns,
   collect: renderCollect, aigen: renderAiGen, sentiment: renderSentiment, browser: renderCollectorSettings,
-  managers: renderManagers,
+  managers: renderManagers, metricDefs: renderMetricDefs,
 };
 
 /* ---------------- 采集批次明细（9.57）：每轮采集的计划/成功/失败，让「有效回答」能对上账 ---------------- */
@@ -5104,10 +5541,18 @@ function setHash(view, sub) {
 
 async function switchView(name, opts = {}) {
   if (!views[name]) name = "overview";
+  if (name !== "prompts" && promptAutoRefreshTimer) {
+    clearTimeout(promptAutoRefreshTimer);
+    promptAutoRefreshTimer = null;
+  }
   /* 无权限访问的栏目自动落到首个有权限的栏目（双保险，后端同样校验） */
   if (!canView(name)) {
     const fallback = firstAllowed();
     if (fallback !== name) { name = fallback; }
+  }
+  /* 离开内容管理时清空搜索词：避免切回来还残留过滤条件，0 结果时被误读成「暂无文章」 */
+  if (state.view === "articles" && name !== "articles") {
+    artState.q = "";
   }
   state.view = name;
   /* 内容管理有子标签：进入时按 hash 还原（如 #/articles/tracked） */
@@ -5130,6 +5575,15 @@ async function switchView(name, opts = {}) {
 }
 
 document.querySelectorAll(".nav-item").forEach(el => el.addEventListener("click", () => switchView(el.dataset.view)));
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (promptAutoRefreshTimer) clearTimeout(promptAutoRefreshTimer);
+    promptAutoRefreshTimer = null;
+  } else if (state.view === "prompts") {
+    renderPrompts({ quiet: true });
+  }
+});
 
 /* 浏览器前进/后退、手改地址栏 hash 时同步视图 */
 window.addEventListener("hashchange", async () => {
