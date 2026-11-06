@@ -20,6 +20,7 @@ PLATFORM_STATUSES = {
         {"code": "deepseek", "name": "DeepSeek", "status": "success", "error": ""},
         {"code": "doubao", "name": "豆包", "status": "failed", "error": "额度紧张"},
         {"code": "kimi", "name": "Kimi", "status": "pending", "error": ""},
+        {"code": "glm", "name": "智谱", "status": "skipped", "error": "已有成功回答，补采略过"},
         {"code": "qwen", "name": "千问", "status": "success", "error": ""},
         {"code": "yuanbao", "name": "腾讯元宝", "status": "success", "error": ""},
     ]
@@ -124,7 +125,7 @@ def main() -> None:
             desktop.goto(f"{base}/desktop/ui/index.html", wait_until="networkidle")
             desktop.wait_for_selector(".prompt-chip.success")
             assert desktop.get_by_text("登录已保存 · 待校验", exact=True).is_visible()
-            assert desktop.locator(".prompt-chip.success").count() == 3
+            assert desktop.locator(".prompt-chip.success").count() == 4
             assert desktop.locator(".prompt-chip.failed").count() == 1
             assert desktop.locator(".prompt-chip.pending").count() == 1
             assert desktop.get_by_text("成功渠道", exact=True).is_visible()

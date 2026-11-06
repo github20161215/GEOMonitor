@@ -4,6 +4,8 @@
 流程：回答采集入库后，用品牌配置的大模型（OpenAI 兼容 chat/completions）
 对回答中关于该品牌的评价上下文判定情感，写回 answer_records.sentiment，
 同步更新品牌自身 mention 的 sentiment，供前台「口碑分布 / 舆论变化」展示。
+2026-11-05 起模型同时返回判定理由（正负面情况），只补进目标提及「空」的 evidence，
+不覆盖人工内容；accuracy_evidence（准确性情况）始终只由人工/MCP 写入。
 
 设计要点：
 - 判定失败/超时 → 保留原值（不动），绝不把错误结果写成 neutral
@@ -43,7 +45,10 @@ _PROMPT_TMPL = (
     "- negative：明确批评、指出该品牌明显短板，或不推荐\n"
     "- mixed：既有明显优点又有明显缺点，或在不同场景下推荐态度分裂\n"
     "- neutral：仅客观提及、罗列参数/事实，无明确褒贬（拿不准时也选 neutral）\n"
-    "只输出一个 JSON 对象，不要输出任何其他内容：{{\"sentiment\": \"positive|negative|mixed|neutral\"}}\n"
+    "同时给出判定理由 reason：只写正负面情况（对品牌的正面点/负面点，各附回答里的关键原话摘录，"
+    "可标注程度高/中/低），不超过 120 字；不要在这里判断信息是否准确、不要对照外部资料纠错。\n"
+    "只输出一个 JSON 对象，不要输出任何其他内容："
+    "{{\"sentiment\": \"positive|negative|mixed|neutral\", \"reason\": \"判定理由\"}}\n"
     "注意：sentiment 字段的值必须是上面四个英文小写单词之一，禁止输出中文（如「正面」）。\n"
     "【回答文本】\n{text}"
 )
@@ -89,6 +94,44 @@ def _parse_sen(raw: str) -> str | None:
     return None
 
 
+def _parse_result(raw: str) -> tuple[str | None, str]:
+    """从模型输出里抠出 sentiment 与 reason；sentiment 解析失败返回 (None, "")。
+
+    优先用 JSON 里的 sentiment 字段（reason 里出现「负面」等词时不会被误判），
+    解析不到再退回 _parse_sen 的宽松兜底。
+    """
+    reason = ""
+    sen: str | None = None
+    if raw:
+        mt = re.search(r"\{[\s\S]*\}", raw)
+        payload = None
+        if mt:
+            try:
+                payload = json.loads(mt.group(0))
+            except Exception:  # noqa: BLE001 - 非严格 JSON 时退回只取 sentiment
+                payload = None
+        if isinstance(payload, dict):
+            v = str(payload.get("sentiment") or "").strip().lower()
+            if v in SEN_KEYS:
+                sen = v
+            else:
+                for zh, en in _ZH_MAP.items():
+                    if zh in v:
+                        sen = en
+                        break
+            r = payload.get("reason")
+            if isinstance(r, (list, tuple)):
+                r = "；".join(str(x) for x in r if x)
+            elif isinstance(r, dict):
+                r = "；".join(f"{k}：{v2}" for k, v2 in r.items())
+            reason = str(r or "").strip()[:600]
+    if sen is None:
+        sen = _parse_sen(raw)
+        if sen is None:
+            reason = ""
+    return sen, reason
+
+
 def _chat(cfg: m.SentimentConfig, system: str, user: str) -> str:
     """OpenAI 兼容对话调用（独立于生文/采集凭据）。"""
     params = {k: v for k, v in (cfg.params or {}).items() if k != "timeout"}
@@ -122,8 +165,8 @@ def _chat(cfg: m.SentimentConfig, system: str, user: str) -> str:
 
 
 def label_record(db, brand: m.Brand, rec: m.AnswerRecord, cfg: m.SentimentConfig,
-                 competitors: list[str] | None = None) -> str | None:
-    """对单条回答打标。成功返回新情感值；失败/配置不全返回 None（调用方保持原值）。
+                 competitors: list[str] | None = None) -> tuple[str, str] | None:
+    """对单条回答打标。成功返回 (情感值, 判定理由)；失败/配置不全返回 None（调用方保持原值）。
     注意：这里不检查 enabled（enabled 只在采集链路入口控制是否自动打标，手动重打标不要求启用）。"""
     if not (cfg and cfg.endpoint and cfg.api_key and cfg.model):
         return None
@@ -140,15 +183,19 @@ def label_record(db, brand: m.Brand, rec: m.AnswerRecord, cfg: m.SentimentConfig
     except Exception as exc:  # noqa: BLE001
         log.warning("情感打标失败 answer=%s: %s", rec.id, exc)
         return None
-    sen = _parse_sen(raw)
+    sen, reason = _parse_result(raw)
     if sen is None:
         log.warning("情感打标输出无法解析 answer=%s: %r", rec.id, raw[:120])
         return None
-    return sen
+    return sen, reason
 
 
-def _apply(db, rec: m.AnswerRecord, sen: str) -> bool:
-    """写入 rec.sentiment + 已判定标记 + 目标品牌 mention.sentiment；返回是否有变化。"""
+def _apply(db, rec: m.AnswerRecord, sen: str, reason: str = "",
+           overwrite_evidence: bool = False) -> bool:
+    """写入 rec.sentiment + 已判定标记 + 目标品牌 mention.sentiment；
+    模型给出的判定理由默认只补进「空」的 evidence（正负面情况），不覆盖人工/知识库核对过的内容；
+    传 overwrite_evidence=True 时用模型理由覆盖旧 evidence（仅手动重判显式要求时使用）。
+    任何情况下都不写 accuracy_evidence（准确性情况只走人工/MCP）。返回情感是否有变化。"""
     changed = rec.sentiment != sen
     rec.sentiment = sen
     rec.sentiment_judged = True  # 只要模型判定过就置位（含判成中性的，避免下轮重复调接口）
@@ -156,11 +203,21 @@ def _apply(db, rec: m.AnswerRecord, sen: str) -> bool:
         db.query(m.AnswerMention).filter(
             m.AnswerMention.answer_id == rec.id, m.AnswerMention.is_target.is_(True)
         ).update({"sentiment": sen}, synchronize_session=False)
+    reason = (reason or "").strip()
+    if reason:
+        tgt = (db.query(m.AnswerMention)
+               .filter(m.AnswerMention.answer_id == rec.id,
+                       m.AnswerMention.is_target.is_(True))
+               .first())
+        if tgt is not None and (overwrite_evidence or not (tgt.evidence or "").strip()):
+            tgt.evidence = reason[:2000]
     return changed
 
 
-def label_answer_records(brand_id: str, answer_ids: list[str]) -> dict:
-    """给一批新采集的回答打标（后台线程调用，自建会话）。"""
+def label_answer_records(brand_id: str, answer_ids: list[str],
+                         overwrite_evidence: bool = False) -> dict:
+    """给一批新采集的回答打标（后台线程调用，自建会话）。
+    overwrite_evidence 仅手动重判（MCP relabel）显式传入时才为 True。"""
     if not answer_ids:
         return {"processed": 0, "changed": 0, "failed": 0}
     db = SessionLocal()
@@ -174,12 +231,13 @@ def label_answer_records(brand_id: str, answer_ids: list[str]) -> dict:
             rec = db.get(m.AnswerRecord, rid)
             if not rec:
                 continue
-            sen = label_record(db, brand, rec, cfg)
+            res = label_record(db, brand, rec, cfg)
             stats["processed"] += 1
-            if sen is None:
+            if res is None:
                 stats["failed"] += 1
                 continue
-            if _apply(db, rec, sen):
+            sen, reason = res
+            if _apply(db, rec, sen, reason, overwrite_evidence):
                 stats["changed"] += 1
         db.commit()
         if stats["processed"]:
@@ -247,12 +305,13 @@ def relabel_batch(db, brand_id: str, scope: str = "neutral", days: int | None = 
     ]
     stats = {"processed": 0, "changed": 0, "failed": 0}
     for rec in recs:
-        sen = label_record(db, brand, rec, cfg, competitors)
+        res = label_record(db, brand, rec, cfg, competitors)
         stats["processed"] += 1
-        if sen is None:
+        if res is None:
             stats["failed"] += 1
             continue
-        if _apply(db, rec, sen):
+        sen, reason = res
+        if _apply(db, rec, sen, reason):
             stats["changed"] += 1
     db.commit()
     remaining = max(0, total - stats["processed"])

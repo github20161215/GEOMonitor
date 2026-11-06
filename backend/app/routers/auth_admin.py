@@ -29,8 +29,8 @@ TOKEN_TTL = timedelta(days=7)
 
 # 可授权的栏目 key（对齐前端导航 data-view）。managers 仅超管，不在此列。
 PERM_ALL = [
-    "overview", "brand", "prompts", "records", "styleProfiles",
-    "knowledge", "articles", "products", "issues", "reports", "audit",
+    "overview", "brand", "prompts", "records", "metricDefs", "collectRuns",
+    "styleProfiles", "knowledge", "articles", "products", "issues", "reports", "audit",
     "aigen", "collect", "sentiment", "browser",
 ]
 
@@ -42,6 +42,8 @@ PERM_MAP: list[tuple[str, str]] = [
     ("/brands", "brand"),
     ("/competitors", "brand"),
     ("/verification-standard", "brand"),
+    ("/metric-defs", "metricDefs"),
+    ("/collection-runs", "collectRuns"),
     ("/collect-platforms", "collect"),
     ("/query-options", "articles"),
     ("/articles", "articles"),
@@ -86,6 +88,10 @@ def _me_dict(a: m.AdminUser) -> dict:
 def _resolve_token(request: Request, db: Session) -> m.AdminUser:
     auth = request.headers.get("Authorization", "")
     token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    if not token and (request.url.path.endswith("/share-shot.png")
+                      or request.url.path.endswith("/answer-shot.png")):
+        # 分享页截图下发：<img> 标签带不了 Authorization 头，仅此路径允许 ?t=<token>
+        token = (request.query_params.get("t") or "").strip()
     info = TOKENS.get(token)
     if not info or info["exp"] < now_cn():
         TOKENS.pop(token, None)
@@ -94,6 +100,26 @@ def _resolve_token(request: Request, db: Session) -> m.AdminUser:
     if not admin or not admin.enabled:
         TOKENS.pop(token, None)
         raise HTTPException(401, "账号不存在或已被停用")
+    return admin
+
+
+def resolve_optional_admin(request: Request, db: Session) -> m.AdminUser | None:
+    """公开接口用：请求带了有效的管理员 token 就返回该管理员，否则返回 None（不抛错）。
+
+    用途：同一批列表接口既要给前台站点匿名访问（看全部），
+    又要给后台按「本人名下」过滤——后台的 fetch 拦截器会自动带 Bearer token。
+    """
+    auth = request.headers.get("Authorization", "")
+    token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    if not token:
+        return None
+    info = TOKENS.get(token)
+    if not info or info["exp"] < now_cn():
+        TOKENS.pop(token, None)
+        return None
+    admin = db.get(m.AdminUser, info["id"])
+    if not admin or not admin.enabled:
+        return None
     return admin
 
 
@@ -118,6 +144,10 @@ async def guard(request: Request, db: Session = Depends(get_db)) -> None:
     if path == "/api/audit":
         if "audit" not in perms:
             raise HTTPException(403, "无权查看操作日志")
+        return
+    # MCP 接入：每个已登录管理员都能管理「自己」的令牌与调用记录；
+    # 具体接口内部再按 admin_id 过滤（超管可看全部），因此这里只做登录校验。
+    if path == "/api/admin/mcp" or path.startswith("/api/admin/mcp/"):
         return
     for prefix, perm in PERM_MAP:
         if path.startswith("/api/admin" + prefix):
@@ -305,6 +335,8 @@ def delete_manager(admin_id: int, db: Session = Depends(get_db)):
     admin = get_current_admin()
     if admin and admin.id == admin_id:
         raise HTTPException(403, "不能删除自己的账号")
+    # 连带清理该管理员的 MCP 令牌，避免留下无法追溯的孤儿令牌
+    db.query(m.McpToken).filter(m.McpToken.admin_id == admin_id).delete()
     db.delete(a)
     _log(db, "删除管理员", "admin_user", a.username, {})
     db.commit()

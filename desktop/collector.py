@@ -16,6 +16,13 @@ import re
 import subprocess
 import time
 
+try:  # 包内运行（python -m desktop.main）
+    from .stream_capture import StreamCapture
+    from .stream_parsers import parse_stream
+except ImportError:  # 直接运行（python desktop/main.py）
+    from stream_capture import StreamCapture
+    from stream_parsers import parse_stream
+
 DEFAULT_SELECTORS = {
     "new_chat": "",
     "input": "textarea",
@@ -24,6 +31,16 @@ DEFAULT_SELECTORS = {
     "answer_candidates": [],
     "cite": "a[href]",
     "stop": "",
+    # 等待参数（与服务端 collector_browser.py 同名同义，0 表示用默认行为）
+    "min_wait_secs": 0,
+    "stable_secs": 0,
+    "min_answer_chars": 0,
+    "answer_start_timeout": 0,
+    "captcha_grace_secs": 0,
+    # 网络层完成判据（2026-11-06）：命中平台完成接口的 URL 片段 / 解析器名 / 结束后的 DOM 稳定时间
+    "stream_urls": [],
+    "stream_parser": "",
+    "stream_settle_secs": 0,
 }
 
 # 平台实测预设：服务端 `_desktop_platforms` 也会下发同一份，桌面端保留一份
@@ -41,6 +58,8 @@ PLATFORM_SELECTORS = {
         "answer": ".answer-common-card",
         "cite": ".answer-common-card a[href]",
         "cite_expand": True,
+        # 千问验证码频繁：给 120 秒人工过码窗口
+        "captcha_grace_secs": 120,
     },
     "doubao": {
         "new_chat": '[data-testid="create_conversation_button"]',
@@ -48,6 +67,41 @@ PLATFORM_SELECTORS = {
         "send": "",
         "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
         "login_trigger": '[data-testid="to_login_button"]',
+        # 新版工作台 UI：思考区（data-thinking-box）会先出现，正文区在 receive_message 内
+        "answer_candidates": [
+            '[data-testid="receive_message"] [class*="md-box-root"]',
+            '[data-testid="receive_message"] [data-testid="message_text_content"]',
+        ],
+        # 生成中才可见的停止按钮；:visible 让常驻隐藏节点不参与计数
+        "stop": '[data-testid="chat_input_local_break_button"]:visible',
+        "min_wait_secs": 12,
+        "stable_secs": 6,
+        "min_answer_chars": 200,
+        "answer_start_timeout": 180,
+    },
+    # DeepSeek 前端稳定类名（其自身滚动逻辑即用 ds-assistant-message-main-content）：
+    # 正文容器天然不含 ds-think-content 思考区；推理型回答中途停顿远超 2.5s。
+    "deepseek": {
+        "new_chat": "text=新对话",
+        "input": "textarea",
+        "send": "",
+        "answer": ".ds-assistant-message-main-content",
+        "answer_candidates": [
+            ".ds-markdown",
+            "[class*='ds-assistant-message-main-content']",
+        ],
+        "min_wait_secs": 20,
+        "stable_secs": 10,
+        "min_answer_chars": 300,
+        "answer_start_timeout": 240,
+        # 生成结束以这两个 SSE 接口的请求生命周期为准；body 解析作为增强
+        "stream_urls": [
+            "/api/v0/chat/completion",
+            "/api/v0/chat/resume_stream",
+            "/api/v0/chat/continue",
+        ],
+        "stream_parser": "deepseek",
+        "stream_settle_secs": 1.0,
     },
     "kimi": {
         "new_chat": 'text=新建会话',
@@ -157,6 +211,10 @@ UI_CHROME_RES = (
     re.compile(r"^(今天|昨天|前天|刚刚|上午|下午|晚上)\s*\d{0,2}:?\d{0,2}$"),
     re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$"),
     re.compile(r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?$"),
+    # 豆包/DeepSeek 的思考/搜索状态行（不是回答正文，避免误伤以「深度思考」开头的正文）
+    re.compile(r"^(细化搜索|正在搜索|已搜索)(\s*query.*)?$"),
+    re.compile(r"^(正在思考|思考中)$"),
+    re.compile(r"^已深度思考\s*[（(].{0,40}[)）]$"),
 )
 GENERIC_CONTAINERS = ("main", "body", "#app", "#root", "div")
 
@@ -309,6 +367,11 @@ class LocalCollector:
         )
         self.log = log
         self.last_diagnostic = ""
+        self.last_complete = True          # 本轮回答是否确认生成完成（不是等超时截断）
+        self.last_stream_answer = ""       # 网络流解析出的正文（DOM 为空时的兜底）
+        self.last_completion_source = "dom"  # stream | dom | timeout
+        self.last_stream_summary: list[dict] = []
+        self._captcha_grace_used = False   # 每条提问只给一次人工过码窗口
         self._verified_logins: set[str] = set()
 
     # ---- 档案与登录态 ----
@@ -953,6 +1016,11 @@ class LocalCollector:
     def ask(self, page, cfg: dict, text: str, first: bool = False, phase_cb=None) -> tuple[str, list[str]]:
         cfg = {**cfg, "chat_url": self.chat_url_for(cfg)}
         sel = self.selectors_for(cfg)
+        self.last_complete = True
+        self.last_stream_answer = ""
+        self.last_completion_source = "dom"
+        self.last_stream_summary = []
+        self._captcha_grace_used = False
         target_url = cfg.get("chat_url") or ""
         ready_timeout = int(cfg.get("ready_timeout") or 20)
         started = time.time()
@@ -967,6 +1035,7 @@ class LocalCollector:
                 except Exception:  # noqa: BLE001
                     pass
 
+        capture = None
         try:
             if first:
                 nav_started = time.time()
@@ -1000,6 +1069,8 @@ class LocalCollector:
             # 避免把上一轮回答当成这一轮的结果。
             set_phase("typing")
             snap = self._snapshot(page, sel)
+            # 网络层捕获必须在发送前挂上，否则会漏掉第一帧
+            capture = self._start_stream_capture(page, sel)
 
             self._dismiss_transient_overlays(page, sel)
             input_ctx = self._fill_input(page, sel, text)
@@ -1008,18 +1079,24 @@ class LocalCollector:
                        code=(cfg.get("code") or "").strip())
             set_phase("waiting_answer")
             self._check_quota(page, "发送后")
-            self._wait_answer(page, sel, int(cfg.get("timeout") or 120), snap, text)
-            self._check_captcha(page, "抓取回答时")
+            self._wait_answer(page, sel, int(cfg.get("timeout") or 120), snap, text,
+                              capture=capture)
+            self._check_captcha(page, "抓取回答时", sel)
 
-            answer = self._extract_answer(page, sel, text, snap)
+            answer = self._extract_answer(page, sel, text, snap, capture=capture)
             if not answer:
                 raise RuntimeError(
                     "未抓到本轮新回答正文（页面改版或选择器失效）；"
-                    "已保留发送前快照，不会回退读取上一轮回答"
+                    "已保留当前页面快照，不会回退读取上一轮回答"
                 )
             links = self._harvest_links(page, sel)
             return answer, links
         except Exception as exc:
+            if capture is not None:
+                try:
+                    self.last_stream_summary = capture.summaries()
+                except Exception:  # noqa: BLE001
+                    pass
             existing = (getattr(exc, "diagnostic_dir", "") or "").strip()
             if existing:
                 raise
@@ -1031,6 +1108,61 @@ class LocalCollector:
                     pass
                 self.log(f"失败诊断包已保存：{diag}")
             raise
+        finally:
+            if capture is not None:
+                try:
+                    self.last_stream_summary = capture.summaries()
+                except Exception:  # noqa: BLE001
+                    pass
+                capture.stop()
+
+    # ---- 网络层完成判定 ----
+    def _start_stream_capture(self, page, sel: dict):
+        patterns = sel.get("stream_urls") or []
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if not patterns:
+            return None
+        try:
+            capture = StreamCapture(page, patterns)
+            capture.start()
+            self.log(
+                "网络层完成判定已启用："
+                + ", ".join(str(x) for x in patterns[:3])
+            )
+            return capture
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"网络层捕获启动失败（继续用 DOM 判稳）：{exc}")
+            return None
+
+    def _consume_stream(self, capture, sel: dict) -> bool:
+        """读取已完成流的正文并解析；有可用正文时返回 True。"""
+        if capture is None:
+            return False
+        try:
+            capture.read_bodies()
+            body, summary = capture.latest_body()
+            self.last_stream_summary = capture.summaries()
+            if not body:
+                return False
+            parsed = parse_stream(
+                sel.get("stream_parser") or "",
+                body,
+                (summary or {}).get("content_type") or "",
+            )
+            if parsed.errors:
+                self.log(f"网络流解析告警：{'；'.join(parsed.errors[:2])}")
+            if not parsed.ok:
+                return False
+            self.last_stream_answer = parsed.text
+            self.log(
+                f"网络流解析成功：正文 {len(parsed.text)} 字 · 思考 "
+                f"{len(parsed.thinking)} 字 · 引用 {len(parsed.citations)} 条"
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"网络流解析失败（回退 DOM）：{str(exc)[:160]}")
+            return False
 
     # ---- 页面交互 ----
     def _new_chat(self, page, sel: dict) -> bool:
@@ -1247,7 +1379,8 @@ class LocalCollector:
         return dismissed
 
     # ---- 风控 / 登录态检测 ----
-    def _check_captcha(self, page, where: str) -> None:
+    def _captcha_hit(self, page) -> str:
+        """检测验证弹窗；命中返回描述，未命中返回空字符串。"""
         try:
             srcs = page.evaluate(VISIBLE_IFRAMES_JS) or []
         except Exception:  # noqa: BLE001
@@ -1255,7 +1388,7 @@ class LocalCollector:
         for src in srcs:
             low = (src or "").lower()
             if any(h in low for h in CAPTCHA_URL_HINTS):
-                raise CaptchaError(f"{where}触发了平台风控（检测到可见的验证弹窗）")
+                return "可见的验证弹窗"
         seen = set()
         for frame in page.frames:
             try:
@@ -1271,7 +1404,33 @@ class LocalCollector:
                 continue
             hit = next((kw for kw in CAPTCHA_KEYWORDS if kw in body), None)
             if hit:
-                raise CaptchaError(f"{where}触发了平台风控（检测到「{hit}」）")
+                return f"「{hit}」"
+        return ""
+
+    def _check_captcha(self, page, where: str, sel: dict | None = None) -> None:
+        hit = self._captcha_hit(page)
+        if not hit:
+            return
+        try:
+            grace = float((sel or {}).get("captcha_grace_secs") or 0)
+        except (TypeError, ValueError):
+            grace = 0.0
+        if grace > 0 and not self._captcha_grace_used:
+            self._captcha_grace_used = True
+            self.log(
+                f"{where}检测到平台风控（{hit}）：等待人工过码，最多 {int(grace)} 秒…"
+            )
+            deadline = time.time() + grace
+            while time.time() < deadline:
+                time.sleep(2.0)
+                hit = self._captcha_hit(page)
+                if not hit:
+                    self.log("验证已通过，继续采集")
+                    return
+            raise CaptchaError(
+                f"{where}触发了平台风控（{hit}），人工过码窗口 {int(grace)} 秒已超时"
+            )
+        raise CaptchaError(f"{where}触发了平台风控（检测到{hit}）")
 
     def _check_quota(self, page, where: str) -> None:
         """只匹配当前可见的额度提示，避免历史会话或隐藏资源误报。"""
@@ -1320,7 +1479,7 @@ class LocalCollector:
         sel = self.selectors_for(cfg)
         self._dismiss_transient_overlays(page, sel)
         self._check_login(page, sel)
-        self._check_captcha(page, where)
+        self._check_captcha(page, where, sel)
         if not self._input_available(page, sel):
             raise LoginExpiredError(
                 f"{where}未检测到可用输入框，登录态可能已失效，请在小组件里重新登录"
@@ -1546,6 +1705,21 @@ class LocalCollector:
             return 0
 
     @staticmethod
+    def _visible_any(scope, target: str) -> bool:
+        """选择器命中且至少一个可见（用于停止按钮常驻 DOM 的平台）。"""
+        try:
+            loc = scope.locator(target)
+            for idx in range(min(loc.count(), 3)):
+                try:
+                    if loc.nth(idx).is_visible():
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    @staticmethod
     def _node_text(scope, target: str, idx: int, timeout: int = 2500) -> str:
         try:
             return scope.locator(target).nth(idx).inner_text(timeout=timeout) or ""
@@ -1558,7 +1732,7 @@ class LocalCollector:
         之后只认“数量增加”或“最后一条文本变化”的节点，避免把上一轮回答
         当成这一轮结果。
         """
-        snap = {"answers": {}, "activity": {}, "stop": 0}
+        snap = {"answers": {}, "activity": {}, "stop": 0, "stop_visible": 0}
         scopes = self._scope_list(page)
         answer_targets = self.specific_answer_selectors(sel)
         for si, scope in scopes:
@@ -1573,14 +1747,28 @@ class LocalCollector:
         stop = (sel.get("stop") or "").strip()
         if stop:
             snap["stop"] = sum(self._count(scope, stop) for _, scope in scopes)
+            snap["stop_visible"] = 1 if any(
+                self._visible_any(scope, stop) for _, scope in scopes
+            ) else 0
         return snap
 
     def _stop_generating(self, page, sel: dict, snap: dict) -> bool:
+        """平台是否仍在生成。
+
+        两种判定：①停止按钮数量比发送前增加（按钮运行时才插入）；
+        ②按钮常驻 DOM 时看是否可见（发送前不可见、现在可见）。
+        """
         stop = (sel.get("stop") or "").strip()
         if not stop:
             return False
-        total = sum(self._count(scope, stop) for _, scope in self._scope_list(page))
-        return total > int(snap.get("stop") or 0)
+        scopes = self._scope_list(page)
+        total = sum(self._count(scope, stop) for _, scope in scopes)
+        if total > int(snap.get("stop") or 0):
+            return True
+        # 常驻按钮：发送前本来就可见的选择器不参与判断，避免永远判“生成中”
+        if total and not int(snap.get("stop_visible") or 0):
+            return any(self._visible_any(scope, stop) for _, scope in scopes)
+        return False
 
     def _activity_seen(self, page, sel: dict, snap: dict) -> bool:
         scopes = self._scope_list(page)
@@ -1711,9 +1899,34 @@ class LocalCollector:
                 best = max(best, len(cleaned))
         return best
 
-    def _wait_answer(self, page, sel: dict, timeout: int, snap: dict, query: str) -> None:
-        """等待本轮新回答；发送已确认时只判断平台是否在限定时间开始输出。"""
-        deadline = time.time() + max(20, timeout)
+    def _wait_answer(self, page, sel: dict, timeout: int, snap: dict, query: str,
+                     capture=None) -> None:
+        """等待本轮新回答；发送已确认时只判断平台是否在限定时间开始输出。
+
+        平台可通过 selectors 覆盖等待参数（与服务端 collector_browser.py 同义）：
+        - min_wait_secs：发送后至少等待的秒数；
+        - stable_secs：正文长度需连续不变的秒数（默认 2.5）；
+        - min_answer_chars：正文少于此字数不认为渲染完成（拦截思考区/半截回答）。
+        参数不满足时等到总超时，按当前内容继续，并标记 last_complete=False。
+
+        capture 不为空时，网络层「完成接口的请求结束」优先作为完成信号；
+        DOM 判稳只作为兜底（capture 为空/未命中/失败时行为与旧版一致）。
+        """
+        started = time.time()
+        deadline = started + max(20, timeout)
+        try:
+            stable_need = max(0.5, float(sel.get("stable_secs") or 2.5))
+        except (TypeError, ValueError):
+            stable_need = 2.5
+        try:
+            min_len = max(0, int(sel.get("min_answer_chars") or 0))
+        except (TypeError, ValueError):
+            min_len = 0
+        try:
+            min_wait = max(0.0, float(sel.get("min_wait_secs") or 0))
+        except (TypeError, ValueError):
+            min_wait = 0.0
+        self.last_complete = False
         try:
             answer_start_timeout = float(sel.get("answer_start_timeout") or 60)
         except (TypeError, ValueError):
@@ -1721,8 +1934,10 @@ class LocalCollector:
         answer_start_timeout = min(
             float(max(20, timeout)), max(30.0, answer_start_timeout)
         )
-        answer_start_deadline = time.time() + answer_start_timeout
+        answer_start_timeout = max(answer_start_timeout, min_wait)
+        answer_start_deadline = started + answer_start_timeout
         seen = False
+        seen_net = False
         last_len, stable_since = -1, time.time()
         tick = 0
         last_wait_log = 0
@@ -1731,10 +1946,36 @@ class LocalCollector:
             tick += 1
             if tick % 3 == 0:
                 self._check_login(page, sel)
-                self._check_captcha(page, "发送提问后")
+                self._check_captcha(page, "发送提问后", sel)
                 self._check_quota(page, "等待回答时")
+            if capture is not None:
+                try:
+                    state = capture.poll()
+                except Exception:  # noqa: BLE001
+                    state = {}
+                if state.get("started"):
+                    seen_net = True
+                if state.get("terminal"):
+                    # 流结束前再确认一次风控/登录/额度，避免把验证码页当完成
+                    self._check_login(page, sel)
+                    self._check_captcha(page, "抓取回答时", sel)
+                    self._check_quota(page, "等待回答时")
+                    self._consume_stream(capture, sel)
+                    try:
+                        settle = max(0.0, float(sel.get("stream_settle_secs") or 0))
+                    except (TypeError, ValueError):
+                        settle = 0.0
+                    if settle:
+                        time.sleep(min(settle, 3.0))  # 等 DOM 把最后一帧渲染出来
+                    self.last_completion_source = "stream"
+                    self.last_complete = True
+                    self.log(
+                        "网络层判定生成结束"
+                        + ("，流正文已解析" if self.last_stream_answer else "，正文从 DOM 提取")
+                    )
+                    return
             if not seen:
-                if self._stop_generating(page, sel, snap) or self._activity_seen(page, sel, snap):
+                if seen_net or self._stop_generating(page, sel, snap) or self._activity_seen(page, sel, snap):
                     seen = True
                 elif time.time() >= answer_start_deadline:
                     # 发送动作已由 _send 确认；这里只说明平台迟迟没有开始输出。
@@ -1760,7 +2001,7 @@ class LocalCollector:
                 last_len, stable_since = -1, time.time()
                 continue
             cur = self._new_answer_len(page, sel, snap, query)
-            if cur <= 0 and time.time() >= answer_start_deadline:
+            if cur <= 0 and time.time() >= answer_start_deadline and not seen_net:
                 self._check_login(page, sel)
                 self._check_quota(page, "等待回答时")
                 raise AnswerTimeoutError(
@@ -1768,7 +2009,10 @@ class LocalCollector:
                     "本批将把当前平台标记为输出卡住，请重试当前条"
                 )
             if cur > 0 and cur == last_len:
-                if time.time() - stable_since >= 2.5:
+                if (time.time() - stable_since >= stable_need
+                        and cur >= min_len
+                        and time.time() - started >= min_wait):
+                    self.last_complete = True
                     return
             else:
                 last_len, stable_since = cur, time.time()
@@ -1783,9 +2027,23 @@ class LocalCollector:
                         f"平台已进入生成状态，正文尚未输出（{waited}s/"
                         f"{int(answer_start_timeout)}s）…"
                     )
+        if capture is not None and not self.last_stream_answer:
+            try:
+                if capture.poll().get("finished"):
+                    self._consume_stream(capture, sel)
+            except Exception:  # noqa: BLE001
+                pass
         cur = self._new_answer_len(page, sel, snap, query)
         if cur > 0:
-            self.log(f"等待回答超过 {int(timeout)} 秒，已检测到新正文，按当前内容继续（可能不完整）")
+            self.log(
+                f"等待回答超过 {int(timeout)} 秒，按当前内容继续（可能不完整，已标记补采）"
+            )
+            self.last_complete = False
+            return
+        if self.last_stream_answer:
+            self.log("等待回答超时，改用网络流正文继续（可能不完整，已标记补采）")
+            self.last_completion_source = "stream"
+            self.last_complete = False
             return
         raise AnswerTimeoutError(f"等待回答超时（{int(timeout)} 秒），未检测到本轮新回答正文")
 
@@ -1803,8 +2061,13 @@ class LocalCollector:
             kept.append(line)
         return "\n".join(kept).strip()
 
-    def _extract_answer(self, page, sel: dict, query: str = "", snap: dict | None = None) -> str:
-        """提取本轮新回答；有快照时绝不回退读上一轮内容。"""
+    def _extract_answer(self, page, sel: dict, query: str = "", snap: dict | None = None,
+                        capture=None) -> str:
+        """提取本轮新回答；有快照时绝不回退读上一轮内容。
+
+        DOM 仍是正文首选（渲染后的纯文本、引用展示与下游解析口径一致）；
+        只有 DOM 完全提取不到时才用网络流解析出的 Markdown 兜底。
+        """
         scopes = self._scope_list(page)
         # 有发送前快照时只认明确回答区；main/body 这类泛容器会把整页导航当回答
         selectors = self.specific_answer_selectors(sel) if snap is not None else self.answer_selectors(sel)
@@ -1870,7 +2133,15 @@ class LocalCollector:
                     score = len(cleaned) - 100  # 低于明确回答区
                     if score > best_score:
                         best, best_score = cleaned, score
-        return best
+        if best:
+            return best
+        # 最后兜底：网络流解析出的正文（DOM 改版/选择器失效时）
+        if self.last_stream_answer:
+            cleaned = self._clean_answer(self.last_stream_answer, query)
+            if len(cleaned) >= 20:
+                self.log("DOM 未提取到正文，改用网络流正文")
+                return cleaned
+        return ""
 
     # ---- 失败诊断包 ----
     def _selector_counts(self, page, sel: dict) -> dict:
@@ -1926,6 +2197,8 @@ class LocalCollector:
                 "browser_version": "",
                 "user_agent": "",
                 "selector_counts": {},
+                "completion_source": getattr(self, "last_completion_source", ""),
+                "stream_capture": getattr(self, "last_stream_summary", []),
             }
             try:
                 meta["url"] = page.url

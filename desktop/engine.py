@@ -617,8 +617,17 @@ class Engine:
                             results.append({
                                 "platform": code, "status": "success",
                                 "answer_text": text, "links": links, "error": "",
+                                # False = 等到总超时按当前内容返回，服务端标记补采
+                                "complete": bool(getattr(self._collector, "last_complete", True)),
+                                # stream = 网络层判定生成结束；dom = 正文稳定判稳；timeout = 总超时
+                                "completion_source": getattr(
+                                    self._collector, "last_completion_source", "dom"),
                             })
-                            self.log(f"  ✓ {name}：回答 {len(text)} 字 · 引用 {len(links)} 条")
+                            self.log(
+                                f"  ✓ {name}：回答 {len(text)} 字 · 引用 {len(links)} 条"
+                                + ("" if getattr(self._collector, "last_complete", True)
+                                   else "（未确认生成完成，已要求补采）")
+                            )
                         except CaptchaError as exc:
                             results.append({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})

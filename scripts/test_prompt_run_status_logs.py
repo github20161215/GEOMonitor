@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
@@ -28,7 +29,8 @@ def main() -> None:
             incomplete_reason="平台 qwen 未配置接口地址",
             single_test=False,
         )
-        admin._hydrate_prompt_run_from_db(ForbiddenDB(), "brand-a")
+        with patch.object(admin, "release_previous_day_ai_batches", return_value=[]):
+            admin._hydrate_prompt_run_from_db(ForbiddenDB(), "brand-a")
         assert admin.PROMPT_RUN_JOB["log"] == [
             "启动AI抓取任务（共 3 条提问）",
             "本条失败：平台 qwen 未配置接口地址",

@@ -74,6 +74,10 @@ DEFAULT_SELECTORS = {
     "answer_candidates": [],
     "cite": "a[href]",
     "stop": "",
+    # 桌面端网络层完成判定（2026-11-06）：命中平台完成接口的 URL 片段 / 解析器名
+    "stream_urls": [],
+    "stream_parser": "",
+    "stream_settle_secs": 0,
 }
 
 # 各平台实测过的选择器预设（用户配置的 selectors 优先级更高）
@@ -87,13 +91,52 @@ PLATFORM_SELECTORS = {
         "answer": ".answer-common-card",
         "cite": ".answer-common-card a[href]",
         "cite_expand": True,
+        # 千问验证码频繁：检测到可见验证后先给人工过码窗口，超时才按风控中止
+        "captcha_grace_secs": 120,
     },
-    # 豆包未登录时输入框也存在（这是之前采到侧边栏垃圾的原因），靠未登录标记拦截
+    # 豆包未登录时输入框也存在（这是之前采到侧边栏垃圾的原因），靠未登录标记拦截。
+    # 等待参数：流式输出前有「思考/联网搜索」阶段，正文会短暂静止，2.5s 稳定窗会提前返回
+    # 导致抓到半截回答（实测 32 字）；至少等 12s、稳定窗 6s、正文不足 200 字不认为渲染完。
+    # 2026-11-06：新版工作台 UI 的「细化搜索」思考区被误判为正文，增加停止按钮与正文容器。
     "doubao": {
         "new_chat": '[data-testid="create_conversation_button"]',
         "input": '[contenteditable="true"]',
         "send": "",
         "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
+        "answer_candidates": [
+            '[data-testid="receive_message"] [class*="md-box-root"]',
+            '[data-testid="receive_message"] [data-testid="message_text_content"]',
+        ],
+        # 生成中才可见的「停止」按钮；:visible 让常驻隐藏节点不参与计数
+        "stop": '[data-testid="chat_input_local_break_button"]:visible',
+        "min_wait_secs": 12,
+        "stable_secs": 6,
+        "min_answer_chars": 200,
+        "answer_start_timeout": 180,
+    },
+    # DeepSeek 前端使用稳定类名（其自身滚动定位也用 ds-assistant-message-main-content）：
+    # 正文容器天然不含 ds-think-content 思考区；推理型回答中途停顿远超 2.5s，必须放宽稳定窗。
+    "deepseek": {
+        "new_chat": "text=新对话",
+        "input": "textarea",
+        "send": "",
+        "answer": ".ds-assistant-message-main-content",
+        "answer_candidates": [
+            ".ds-markdown",
+            "[class*='ds-assistant-message-main-content']",
+        ],
+        "min_wait_secs": 20,
+        "stable_secs": 10,
+        "min_answer_chars": 300,
+        "answer_start_timeout": 240,
+        # 桌面端据此在发送前挂网络监听，流结束即判定生成完成
+        "stream_urls": [
+            "/api/v0/chat/completion",
+            "/api/v0/chat/resume_stream",
+            "/api/v0/chat/continue",
+        ],
+        "stream_parser": "deepseek",
+        "stream_settle_secs": 1.0,
     },
     # 元宝（2026-10 实测类名）：answer 用明确回答区，answer_candidates 供提取兜底；
     # 类名漂移时仍保留文本锚点（登录/新建对话）与结构选择器
@@ -119,6 +162,20 @@ PLATFORM_SELECTORS = {
         ),
     },
 }
+
+def merge_platform_selectors(platform_code: str, configured: dict | None) -> dict:
+    """DEFAULT → 平台预设 → 用户配置。
+
+    空字符串/空数组视为「未配置」：管理端保存时会给所有白名单键写空值，
+    若直接覆盖会把平台预设降级为空（2026-11-06 修）。
+    """
+    out = {**DEFAULT_SELECTORS, **PLATFORM_SELECTORS.get(platform_code or "", {})}
+    for key, value in (configured or {}).items():
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        out[key] = value
+    return out
+
 
 # 新消息锚点：试采诊断时统计命中数，也用于判断页面是否真的出现了新消息
 ACTIVITY_SELECTORS = [
@@ -240,11 +297,7 @@ class BrowserAdapter(PlatformAdapter):
             if not os.path.isdir(profile):
                 raise RuntimeError(f"profile 目录不存在：{profile}")
         self.cfg = ec
-        self.selectors = {
-            **DEFAULT_SELECTORS,
-            **PLATFORM_SELECTORS.get(platform_code, {}),
-            **(ec.get("selectors") or {}),
-        }
+        self.selectors = merge_platform_selectors(platform_code, ec.get("selectors"))
 
     # ---- 驱动与上下文生命周期（9.28）----
     def _load_pw(self):
@@ -671,9 +724,20 @@ class BrowserAdapter(PlatformAdapter):
         return best
 
     def _wait_answer(self, page, timeout_ms: int) -> None:
-        """判定流式输出结束。整个等待期周期性检测风控弹窗，命中立即抛错。"""
+        """判定流式输出结束。整个等待期周期性检测风控弹窗，命中立即抛错。
+
+        平台可通过 selectors 覆盖等待参数（都给默认值，不配置则维持原行为）：
+        - min_wait_secs：发送后至少等待的秒数（防刚回显就判稳定）；
+        - stable_secs：正文长度需连续不变的秒数（默认 2.5）；
+        - min_answer_chars：正文少于此字数不认为渲染完成（拦截「思考中」卡片当正文）。
+        参数不满足时等到 deadline 按当前内容落库，不会丢数据，只是多等。
+        """
         stop = self.selectors.get("stop")
-        deadline = time.time() + timeout_ms / 1000
+        stable_need = float(self.selectors.get("stable_secs") or 2.5)
+        min_len = int(self.selectors.get("min_answer_chars") or 0)
+        min_wait = float(self.selectors.get("min_wait_secs") or 0)
+        started = time.time()
+        deadline = started + timeout_ms / 1000
         last_len, stable_since = -1, time.time()
         tick = 0
         while time.time() < deadline:
@@ -684,17 +748,23 @@ class BrowserAdapter(PlatformAdapter):
                 self._check_captcha(page, "发送提问后")
             if stop:
                 try:
-                    if page.locator(stop).count() == 0:
-                        return
+                    # 生成中（stop 按钮可见）就持续重置稳定计时，绝不判完成；
+                    # 不能反过来「stop 不存在就 return」——按钮通常晚于第一轮渲染。
+                    if page.locator(stop).count() > 0:
+                        last_len, stable_since = -1, time.time()
+                        continue
                 except Exception:  # noqa: BLE001
                     pass
             cur = self._answer_len(page)
             if cur == last_len and cur > 0:
-                if time.time() - stable_since >= 2.5:
+                if (time.time() - stable_since >= stable_need
+                        and cur >= min_len
+                        and time.time() - started >= min_wait):
                     return
             else:
                 last_len, stable_since = cur, time.time()
-        log.warning("等待回答超时，按当前内容落库")
+        log.warning("等待回答超时（%s），按当前内容落库（len=%s）",
+                    int(time.time() - started), last_len)
 
     def _count_selectors(self, page) -> dict:
         """统计每个配置选择器/兜底选择器在当前页面的命中数（试采与诊断用）。"""

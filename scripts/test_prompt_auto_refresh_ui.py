@@ -69,8 +69,8 @@ def main() -> None:
             fulfill(route, {"list": []})
         elif path == "/api/admin/collector/prompt/run/status":
             fulfill(route, {
-                "status": "idle", "brand_id": "brand-test",
-                "pending_prompt_ids": [],
+                "status": "incomplete", "brand_id": "brand-test",
+                "pending_prompt_ids": ["p1"],
             })
         else:
             fulfill(route, {"detail": f"unexpected route {path}"}, 404)
@@ -84,12 +84,38 @@ def main() -> None:
                 "localStorage.setItem('ab_admin_brand','brand-test');"
             )
             page = context.new_page()
+            errors = []
+            console_errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.on(
+                "console",
+                lambda m: console_errors.append(m.text) if m.type == "error" else None,
+            )
             page.route("**/api/**", handle_api)
             page.goto(f"{base}/admin/#/prompts", wait_until="networkidle")
-            page.wait_for_selector(".pSel")
+            try:
+                page.wait_for_selector(".pSel", timeout=15000)
+            except Exception:
+                raise AssertionError({
+                    "body": page.locator("body").inner_text()[:1000],
+                    "page_errors": errors,
+                    "console_errors": console_errors,
+                })
             assert page.get_by_text("0.00%", exact=True).count() >= 1
+            assert page.get_by_role("button", name="分配采集").is_visible()
+            assert page.locator("thead").get_by_role("button", name="AI采集").count() == 0
+            assert page.get_by_role("button", name="释放AI锁").count() == 0
+            page.get_by_role("button", name="分配采集").click()
+            page.get_by_role("button", name="采集平台配置").click()
+            page.wait_for_selector("#asBody")
+            assert page.locator("#asBody").get_by_text("DeepSeek", exact=True).is_visible()
+            assert page.locator("#asBody").get_by_role("button", name="保存平台").is_visible()
+            assert page.get_by_role("button", name="AI采集", exact=True).is_visible()
+            page.get_by_role("button", name="关闭").click()
             checkbox = page.locator(".pSel").first
             assert checkbox.is_checked()
+            assert not checkbox.is_disabled()
+            assert page.get_by_role("button", name="释放AI锁").count() == 0
             checkbox.uncheck()
             page.wait_for_timeout(9000)
             assert page.get_by_text("100.00%", exact=True).count() >= 1

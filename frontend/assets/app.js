@@ -31,12 +31,27 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 async function api(path, options = {}) {
-  const res = await fetch(withAppRoot(path), {
+  const res = await fetch(withAppRoot(withBrandParam(path)), {
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     ...options,
   });
+  // 前台所有接口都要登录：会话过期直接弹回登录层
+  if (res.status === 401) {
+    showPortalLogin("登录已过期，请重新登录");
+    throw new Error("401 未登录或登录已过期");
+  }
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
+}
+
+/* 前台按品牌隔离：所有 /api 请求都带上当前 brand_id，后端据此强制校验范围。
+   /api/portal/* 与后台 /api/admin/* 不在此列。 */
+function withBrandParam(path) {
+  const p = String(path || "");
+  if (!p.startsWith("/api/") || p.startsWith("/api/portal/") || p.startsWith("/api/admin/")) return p;
+  if (/[?&]brand_id=/.test(p)) return p;
+  return p + (p.includes("?") ? "&" : "?") + "brand_id=" + encodeURIComponent(BRAND_ID);
 }
 
 function esc(v) {
@@ -453,6 +468,8 @@ async function useBrand(id) {
 
 /* 前端页也走统一管理接口（复用 adminApi） */
 async function adminApi(path, options = {}) {
+  // 前台账号只读：后台写接口一律拦在本地，避免把 401 当作"登录过期"弹回登录层
+  if (PORTAL_ME) throw new Error("前台为只读视图，请在管理后台操作");
   const res = await fetch(withAppRoot(`/api/admin${path}`), {
     headers: { "Content-Type": "application/json" },
     ...options,
@@ -2458,7 +2475,7 @@ async function recRenderDetail() {
     </div>
     ${r.screenshot_path ? `<div class="rec-evid">
       <div class="rec-evid-head"><span class="rec-evid-ico">📷</span>代表性证据 <span class="rec-evid-n">(1)</span></div>
-      <div class="rec-evid-card"><img src="${withAppRoot(`/api/answers/${r.id}/screenshot`)}" alt="回答原始页面截图" title="点击查看原图" onclick="window.open(this.src, '_blank')"></div>
+      <div class="rec-evid-card"><img src="${withAppRoot(`/api/answers/${r.id}/screenshot?brand_id=${encodeURIComponent(BRAND_ID)}`)}" alt="回答原始页面截图" title="点击查看原图" onclick="window.open(this.src, '_blank')"></div>
     </div>` : ""}`;
 }
 
@@ -2939,7 +2956,7 @@ function renderArticlesShell(listOnly = false) {
     <div class="ar2-search"><span class="faint">⌕</span><input placeholder="搜索文章标题..." value="${esc(s.search)}" oninput="arPageSearch(this.value)"></div>
     <label class="ar2-mine"><input type="checkbox" ${s.mine ? "checked" : ""} onchange="arMineToggle(this.checked)">仅看我的</label>
     <span style="flex:1"></span>
-    <button class="btn primary" onclick="openArticleEditor()">+ 文章</button>
+    ${""/* 前台只读，新增文章请到后台内容管理 */}
     <button class="btn" onclick="toast('批量操作为演示占位')">批量操作</button>
   </div>`;
   const tabs = `<div class="ar2-tabs">${AR_TABS.map(([v, t]) =>
@@ -3039,7 +3056,7 @@ function artTrackEmbedHtml() {
           <span class="faint">内容管理</span><i>/</i><b title="${esc(a.title)}">${esc(a.title)}</b>
         </div>
         <div class="atp-crumb-actions">
-          <button class="btn sm" onclick="openArticleEditor('${a.id}')">✎ 编辑</button>
+          ${""}
           <button class="btn sm" onclick="toast('分享链接已复制（演示）')">⇪ 分享</button>
           <button class="btn sm" onclick="toast('导出功能开发中')">⤓ 导出</button>
         </div>
@@ -3437,7 +3454,7 @@ async function renderBilling() {
 async function renderSettingsBrands() {
   const [list, d] = await Promise.all([api("/api/brands"), api(`/api/brands/${BRAND_ID}`)]);
   $("#page").innerHTML = `
-    ${pageHead("品牌管理", "新增、切换与管理监控品牌", `<button class="btn primary" onclick="addBrand()">＋ 新增品牌</button>`)}
+    ${pageHead("品牌管理", PORTAL_ME ? "查看品牌信息与竞品" : "新增、切换与管理监控品牌", PORTAL_ME ? "" : `<button class="btn primary" onclick="addBrand()">＋ 新增品牌</button>`)}
     <div class="card">
       <div class="section-head"><h3>全部品牌</h3><span class="hint">${list.total} 个</span></div>
       ${table(["品牌", "别名", "竞品数", "状态", "操作"], list.list.map((b) => [
@@ -3449,8 +3466,8 @@ async function renderSettingsBrands() {
         b.competitors.length,
         b.id === BRAND_ID ? '<span class="tag green">当前使用</span>' : '<span class="tag">未选中</span>',
         (b.id === BRAND_ID ? "" : `<button class="btn" style="padding:4px 10px;font-size:12px;margin-right:6px" onclick="useBrand('${b.id}')">使用</button>`)
-          + `<button class="btn" style="padding:4px 10px;font-size:12px;margin-right:6px" onclick="editBrandDialog('${b.id}')">编辑</button>`
-          + `<button class="btn" style="padding:4px 10px;font-size:12px;color:#dc2626" onclick="deleteBrand('${b.id}','${esc(b.brand_name).replace(/'/g, "&#39;")}')">删除</button>`,
+          + (PORTAL_ME ? "" : `<button class="btn" style="padding:4px 10px;font-size:12px;margin-right:6px" onclick="editBrandDialog('${b.id}')">编辑</button>`
+          + `<button class="btn" style="padding:4px 10px;font-size:12px;color:#dc2626" onclick="deleteBrand('${b.id}','${esc(b.brand_name).replace(/'/g, "&#39;")}')">删除</button>`),
       ]), { empty: "暂无品牌，点击右上角新增" })}
     </div>
     <div class="grid g2 mt">
@@ -3507,7 +3524,7 @@ async function renderSettingsModels() {
           p.capabilities?.web_search ? "✓" : "-", p.capabilities?.citation ? "✓" : "-", p.capabilities?.product_card ? "✓" : "-",
           c ? `${c.frequency_count} 次/${c.frequency_unit}` : "未配置",
           c?.enabled ? '<span class="tag green">启用</span>' : '<span class="tag">未启用</span>',
-          c ? `<button class="btn" style="padding:4px 10px;font-size:12px" onclick="togglePlatform('${BRAND_ID}','${p.code}',${c.enabled ? "false" : "true"})">${c.enabled ? "停用" : "启用"}</button>` : "-",
+          c ? (PORTAL_ME ? (c.enabled ? '<span class="tag green">启用</span>' : '<span class="tag">停用</span>') : `<button class="btn" style="padding:4px 10px;font-size:12px" onclick="togglePlatform('${BRAND_ID}','${p.code}',${c.enabled ? "false" : "true"})">${c.enabled ? "停用" : "启用"}</button>`) : "-",
         ];
       }))}
     </div>`;
@@ -3618,6 +3635,91 @@ function closeDrawer() {
   $("#drawer")?.classList.remove("show");
 }
 
+/* ---------------- 门户登录（/app 需登录才能看数据） ---------------- */
+let PORTAL_ME = null;
+
+function showPortalLogin(msg) {
+  const box = document.getElementById("portalLogin");
+  if (box) box.classList.remove("hide");
+  const shell = document.getElementById("shell");
+  if (shell) shell.style.display = "none";
+  const u = document.getElementById("qdUser");
+  if (u) u.style.display = "none";
+  const err = document.getElementById("plErr");
+  if (err) err.textContent = msg || "";
+}
+
+async function portalFetchMe() {
+  try {
+    const res = await fetch(withAppRoot("/api/portal/auth/me"), { credentials: "same-origin" });
+    if (!res.ok) return null;
+    const d = await res.json();
+    return d.user || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function startPortal(me) {
+  PORTAL_ME = me;
+  const login = document.getElementById("portalLogin");
+  if (login) login.classList.add("hide");
+  const shell = document.getElementById("shell");
+  if (shell) shell.style.display = "";
+  const u = document.getElementById("qdUser");
+  if (u) {
+    u.style.display = "flex";
+    document.getElementById("qdUserName").textContent = me.display_name || me.username;
+  }
+  // 本地记住的品牌不在授权范围内时，回落到第一个授权品牌
+  const allowed = me.brand_ids || [];
+  if (allowed.length && !allowed.includes(BRAND_ID)) {
+    BRAND_ID = allowed[0];
+    localStorage.setItem("ab_brand_id", BRAND_ID);
+  }
+  await loadMeta();
+  await renderRoute();
+}
+
+async function portalLogin() {
+  const userEl = document.getElementById("plUser");
+  const passEl = document.getElementById("plPass");
+  const err = document.getElementById("plErr");
+  const btn = document.getElementById("plBtn");
+  const username = (userEl.value || "").trim();
+  const password = passEl.value || "";
+  err.textContent = "";
+  if (!username || !password) { err.textContent = "请输入用户名和密码"; return; }
+  btn.disabled = true;
+  btn.textContent = "登录中…";
+  try {
+    const res = await fetch(withAppRoot("/api/portal/auth/login"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) { err.textContent = d.detail || "登录失败"; return; }
+    passEl.value = "";
+    await startPortal(d.user);
+    const ok = d.user && (d.user.brands || []).length;
+    if (!ok) toast("登录成功，但该账号还没有分配可查看的品牌");
+  } catch (e) {
+    err.textContent = "网络异常，请稍后重试";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "登 录";
+  }
+}
+
+async function portalLogout() {
+  try {
+    await fetch(withAppRoot("/api/portal/auth/logout"), { method: "POST", credentials: "same-origin" });
+  } catch (e) { /* 忽略网络错误，直接刷新回登录层 */ }
+  location.reload();
+}
+
 /* ---------------- init ---------------- */
 window.addEventListener("hashchange", renderRoute);
 window.addEventListener("resize", () => {
@@ -3626,8 +3728,13 @@ window.addEventListener("resize", () => {
 document.addEventListener("DOMContentLoaded", async () => {
   ensureDrawer();
   $$(".nav-item").forEach((el) => el.addEventListener("click", () => navGo(el.dataset.route)));
-  await loadMeta();
-  await renderRoute();
+  document.getElementById("plPass")?.addEventListener("keydown", (e) => { if (e.key === "Enter") portalLogin(); });
+  document.getElementById("plUser")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") document.getElementById("plPass").focus();
+  });
+  const me = await portalFetchMe();
+  if (!me) { showPortalLogin(); return; }
+  await startPortal(me);
 });
 
 /* ---------------- 域名详情抽屉（概览 · 引用域名排行榜点行弹出） ---------------- */

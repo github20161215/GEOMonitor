@@ -26,6 +26,8 @@ Ai-answerbit/
 ├── frontend/           # 运营前端
 ├── admin/index.html    # 管理后台
 ├── desktop/            # Windows 采集小组件
+├── mcp_server/         # MCP Server（stdio，供 WorkBuddy 调用）
+├── skills/             # WorkBuddy Skill（answerbit-geo）
 ├── deploy/             # Docker/Nginx 部署
 ├── scripts/            # 验收与诊断脚本
 ├── Dockerfile
@@ -142,6 +144,35 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 ```
 
 构建产物不会提交到 Git；部署时单独上传到服务器的 `data/downloads/`。
+
+## MCP / Skill 接入
+
+后台「MCP 接入」页可为每个管理员生成访问令牌（可设有效期、可停用/删除），
+WorkBuddy 通过 `mcp_server/answerbit_mcp.py` 调用，可操作四个模块：
+
+- 风格画像 `style_profiles`
+- 知识库（素材）`materials`
+- 内容管理（文章）`articles`
+- 回答记录 `answer_records`
+
+通过令牌新建的数据会写入 `owner_admin_id / owner_admin_name`，归属令牌对应的管理员；
+每次调用写入 `mcp_operation_logs`，后台可按管理员/模块/状态分页查看。
+
+快速上手见 `mcp_server/README.md`，完整设计与接口见 `文档/MCP接入说明.md`。
+Skill 在 `skills/answerbit-geo/SKILL.md`，复制到 `~/.workbuddy/skills/` 即可使用。
+
+## 生产环境
+
+线上地址 <https://geo.zs-sy.com>（geo.zs-sy.com，Docker Compose + nginx 反代）。
+发布/回滚流程见 `文档/geo.zs-sy.com部署说明.md`，也可直接用：
+
+```bash
+python scripts/deploy_geo.py deploy --dry-run   # 先看哪些文件不一致
+python scripts/deploy_geo.py deploy            # 上传 + 重建镜像 + 重启 + 健康检查
+python scripts/deploy_geo.py status            # 容器/HTTP/库表概览
+```
+
+凭据从 `E:/centerInfo/geo.zs-sy.com/` 读取（私钥 + 口令），不写在仓库里。
 
 ## 说明
 

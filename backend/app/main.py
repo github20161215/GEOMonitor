@@ -9,8 +9,13 @@ from .config import APP_NAME, APP_ROOT_PATH
 from .database import Base, engine, SessionLocal
 from .routers import router, admin_router, auth_router, managers_router, audit_router
 from .routers import collect_share_router, collect_share_admin_router
+from .routers import mcp_router, mcp_admin_router
+from .routers import portal_router, portal_admin_router, portal_gate
 
 app = FastAPI(title=APP_NAME, version="1.0.0", root_path=APP_ROOT_PATH)
+# 前台门户登录守卫：/api/* 必须带后台管理员令牌或前台用户 Cookie。
+# 先注册（内层）再注册 CORS（外层），保证 401/403 响应也带跨域头。
+app.middleware("http")(portal_gate)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -27,6 +32,12 @@ app.include_router(managers_router)
 # 分配采集：公开分享接口 + 带守卫的管理端接口（先于 /app /admin 静态挂载注册）
 app.include_router(collect_share_router)
 app.include_router(collect_share_admin_router)
+# MCP / Skill 接入：令牌鉴权（/api/mcp）+ 后台令牌管理（/api/admin/mcp）
+app.include_router(mcp_router)
+app.include_router(mcp_admin_router)
+# 前台门户：登录/会话 + 用户管理（仅超管）
+app.include_router(portal_router)
+app.include_router(portal_admin_router)
 
 
 class SafeStaticFiles(StaticFiles):
@@ -66,6 +77,10 @@ def on_startup():
 
     upgrade_safely()
     Base.metadata.create_all(engine)
+    # 历史品牌级核验标准 → 按「品牌 + 管理员」各一条（幂等，表建好后才能跑）
+    from .migrate import seed_verification_standards
+
+    seed_verification_standards()
     # 管理员表为空时种入超管 admin/admin（id=1）
     from .routers.auth_admin import ensure_super_admin
 

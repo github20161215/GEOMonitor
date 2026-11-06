@@ -3,7 +3,6 @@ from app.timeutil import now_cn
 
 from sqlalchemy import (
     JSON,
-    BigInteger,
     Boolean,
     Column,
     Date,
@@ -13,6 +12,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 
 from sqlalchemy.dialects.mysql import MEDIUMTEXT
@@ -73,6 +73,9 @@ class Brand(Base):
     default_language = Column(String(20), default="zh-CN")
     website_auto_trace = Column(Boolean, default=False)
     verification_standard = Column(Text, default="")   # 品牌级核验标准（生文注入，满分100 目标90+）
+    # 核验标准最后修改人（后台编辑 = 当前登录管理员；MCP 编辑 = 令牌所属管理员）
+    verification_owner_admin_id = Column(Integer, default=0, index=True)
+    verification_owner_admin_name = Column(String(64), default="")
     # 品牌级默认采集平台（平台 code 列表；空 = 跟随「AI 采集设置」启用的全部平台）
     collect_platforms = Column(JSON, default=list)
     # 品牌级默认生文渠道（provider_code；空 = 无默认，回退「已启用且填好 Key」的渠道）
@@ -80,6 +83,43 @@ class Brand(Base):
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
     deleted_at = Column(DateTime, nullable=True)
+
+
+class VerificationStandard(Base):
+    """核验标准：按「品牌 + 管理员」各一条。
+
+    所有管理员都能在自己名下创建/修改；生成与评分按执行人取用（后台=当前登录人，MCP=令牌所属管理员）。
+    brands.verification_standard / verification_owner_* 为历史品牌级字段，仅作迁移来源保留。
+    """
+
+    __tablename__ = "verification_standards"
+    __table_args__ = (UniqueConstraint("brand_id", "admin_id", name="uq_vs_brand_admin"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    admin_id = Column(Integer, index=True, default=0)
+    admin_name = Column(String(64), default="")
+    content = Column(Text, default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class ArticleFormat(Base):
+    """参考格式：按「品牌 + 管理员」各一条，模型同核验标准。
+
+    文章交付格式底线（备选标题 / 关键词 / 免责声明等），所有管理员都能写自己那套；
+    超管可代看 / 代改别人。"""
+
+    __tablename__ = "article_formats"
+    __table_args__ = (UniqueConstraint("brand_id", "admin_id", name="uq_af_brand_admin"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    admin_id = Column(Integer, index=True, default=0)
+    admin_name = Column(String(64), default="")
+    content = Column(Text, default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
 
 
 class Competitor(Base):
@@ -280,6 +320,25 @@ class PromptTagRel(Base):
     tag_id = Column(String(32), ForeignKey("prompt_tags.id"), primary_key=True)
 
 
+class CollectRuleConfig(Base):
+    """AI 抓取规则：每个管理员 × 平台一套覆盖参数（数值 0 = 不覆盖，跟随平台默认）。
+
+    采集时按「分配采集分享的创建人」应用其规则；MCP 令牌决定能改谁（超管可代改）。"""
+    __tablename__ = "collect_rule_configs"
+    __table_args__ = (UniqueConstraint("owner_admin_id", "platform_code", name="uq_collect_rule"),)
+
+    id = Column(String(32), primary_key=True)
+    owner_admin_id = Column(Integer, index=True, default=0)
+    owner_admin_name = Column(String(64), default="")
+    platform_code = Column(String(50), index=True, default="")
+    min_wait_secs = Column(Float, default=0)
+    stable_secs = Column(Float, default=0)
+    min_answer_chars = Column(Integer, default=0)
+    skip_today = Column(Boolean, default=True)
+    remark = Column(String(200), default="")
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
 class AnswerRecord(Base):
     __tablename__ = "answer_records"
 
@@ -309,6 +368,14 @@ class AnswerRecord(Base):
     parser_version = Column(String(16), default="")    # 解析器版本（离线重解析依据）
     raw_html_path = Column(String(500), default="")    # 原始 HTML 落盘路径
     screenshot_path = Column(String(500), default="")  # 截图落盘路径
+    # 回答是否确认完整（False = 采集超时截断/疑似半截，不计入「当天已成功」，下次补采）
+    is_complete = Column(Boolean, default=True)
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 采集器或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
+    # 分享链接登记（后台手动补录一条 AI 分享回答，先占位、后续再采集正文）
+    share_url = Column(String(1000), default="")
+    share_thumb = Column(String(1000), default="")  # 尽力抓取分享页 og:image；空 = 前端显示占位
 
 
 class AnswerMention(Base):
@@ -320,7 +387,8 @@ class AnswerMention(Base):
     is_target = Column(Boolean, default=False)
     rank = Column(Float, default=0)
     sentiment = Column(String(20), default="neutral")
-    evidence = Column(Text, default="")
+    evidence = Column(Text, default="")            # 正负面情况：情感判定依据（正面点/负面点，不混准确性内容）
+    accuracy_evidence = Column(Text, default="")   # 准确性情况：与事实/知识库口径的核对结果（2026-11-05 与 evidence 分开存）
 
 
 class Citation(Base):
@@ -385,6 +453,9 @@ class Article(Base):
     published_platforms = Column(JSON, default=list)
     ref_trends = Column(JSON, default=list)
     image_urls = Column(JSON, default=list)
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 后台人工录入或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
 
@@ -440,6 +511,9 @@ class Material(Base):
     url = Column(String(1000), default="")
     source_url = Column(String(1000), default="")
     content = Column(MEDIUMTEXT().with_variant(Text, "sqlite"), default="")
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 后台人工录入或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
 
@@ -468,6 +542,9 @@ class StyleProfile(Base):
     sample_excerpt = Column(Text, default="")          # 范文片段
     status = Column(String(32), default="active")      # active 启用 / archived 归档
     remark = Column(Text, default="")
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 后台人工录入或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
 
@@ -600,6 +677,18 @@ class ProductCard(Base):
     brand_name = Column(String(200), default="")
     shop_name = Column(String(200), default="")
     price = Column(Float, default=0)
+    # 平台商品卡原始字段（2026-11-03：按抖音商品卡 widget 真实结构补齐）
+    pid = Column(String(64), default="", index=True)      # 平台商品 ID（抖店 product_id），跨会话追踪同一商品
+    sku_id = Column(String(64), default="")
+    shop_id = Column(String(64), default="")
+    image_url = Column(String(512), default="")
+    price_label = Column(String(32), default="")          # 券后价 / 原价 / 补贴价
+    sales_text = Column(String(64), default="")           # 已售3万+
+    promo_tags = Column(String(512), default="")          # 促销标签，逗号分隔
+    shop_label = Column(String(64), default="")           # 官方正品等店铺资质
+    sku_detail = Column(String(255), default="")          # 规格/颜色
+    coupon_text = Column(String(255), default="")         # 券卡：豆包惊喜补贴券 42元 满250可用
+    widget = Column(String(64), default="")               # 采集到的卡片组件标识
     position = Column(Integer, default=0)
     card_type = Column(String(50), default="own")
     exposure_count = Column(Integer, default=0)
@@ -610,6 +699,11 @@ class ProductCard(Base):
     first_seen_at = Column(DateTime, nullable=True)
     last_seen_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=now_cn)
+    # 写入来源与归属（MCP 写入的商品卡落在令牌所属管理员名下，口径与其他四模块一致）
+    source = Column(String(32), default="")
+    owner_admin_id = Column(Integer, default=0)
+    owner_admin_name = Column(String(64), default="")
+    updated_at = Column(DateTime, nullable=True)
 
 
 class AuditLog(Base):
@@ -684,6 +778,27 @@ class AdminUser(Base):
     created_at = Column(DateTime, default=now_cn)
 
 
+class PortalUser(Base):
+    """前台门户账号（客户查看账号）。
+
+    与后台 AdminUser 完全隔离：只能登录前台 /app，只读，且只能看 brand_ids
+    里授权的品牌。由超级管理员在「设置 → 用户管理」里维护。
+    """
+
+    __tablename__ = "portal_users"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    username = Column(String(64), unique=True, nullable=False)
+    password_hash = Column(String(128), nullable=False)
+    display_name = Column(String(64), default="")
+    brand_ids = Column(JSON, default=list)  # 可查看的品牌 id 列表
+    enabled = Column(Boolean, default=True)
+    expires_at = Column(DateTime, nullable=True)  # 空 = 长期有效
+    remark = Column(String(200), default="")
+    last_login_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=now_cn)
+
+
 class CuriosityQuestion(Base):
     """十万个为什么题库：采集时随机抽一条做探针提问，回答不入业务库。"""
 
@@ -696,3 +811,53 @@ class CuriosityQuestion(Base):
     used_count = Column(Integer, default=0)
     last_used_at = Column(String(32), default="")
     created_at = Column(String(32), default="")
+
+
+class McpToken(Base):
+    """MCP / Skill 访问令牌：每个管理员可生成多个，按 token 匹配到管理员。
+
+    - 明文 token 存 token_plain（2026-11-03 起：后台列表点击 Token 可直接复制完整令牌），
+      同时保留 sha256 摘要 + 前缀用于鉴权与核对；历史令牌（无明文）点击复制会提示重新生成；
+    - 权限不单独存：直接用所属管理员的 perms（超管 = 全部），保证"token 不会越权"；
+    - expires_at 为空表示长期有效；enabled=false 立即失效；
+    - 每次 MCP 调用会刷新 last_used_at / call_count，并写一条 mcp_operation_logs。
+    """
+
+    __tablename__ = "mcp_tokens"
+
+    id = Column(String(32), primary_key=True)
+    admin_id = Column(Integer, index=True, nullable=False)
+    admin_name = Column(String(64), default="")
+    name = Column(String(128), default="")            # 令牌备注名（如「WorkBuddy 本机」）
+    token_hash = Column(String(64), unique=True, index=True, nullable=False)
+    token_prefix = Column(String(16), default="")      # 前 8 位，列表展示用
+    token_plain = Column(String(200), default="")      # 明文（后台点击 Token 复制用；历史令牌为空）
+    expires_at = Column(DateTime, nullable=True)       # 空 = 永不过期
+    enabled = Column(Boolean, default=True)
+    last_used_at = Column(DateTime, nullable=True)
+    last_used_ip = Column(String(100), default="")
+    call_count = Column(Integer, default=0)
+    remark = Column(String(200), default="")
+    created_at = Column(DateTime, default=now_cn)
+
+
+class McpOperationLog(Base):
+    """MCP 工具调用记录（带分页查询）：谁（token/管理员）在什么时候调了什么、
+    操作了哪个模块、成功与否、耗时多久、影响多少条。"""
+
+    __tablename__ = "mcp_operation_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    token_id = Column(String(32), index=True, default="")
+    admin_id = Column(Integer, index=True, default=0)
+    admin_name = Column(String(64), default="")
+    tool = Column(String(100), default="")             # MCP 工具名，如 style_profile_create
+    module = Column(String(32), default="")            # styleProfiles/knowledge/articles/records
+    action = Column(String(32), default="")            # list/get/create/update/delete/import
+    params = Column(JSON, default=dict)                # 脱敏后的入参摘要
+    status = Column(String(16), default="ok")          # ok / error
+    result_count = Column(Integer, default=0)
+    error = Column(String(500), default="")
+    duration_ms = Column(Integer, default=0)
+    ip = Column(String(100), default="")
+    created_at = Column(DateTime, default=now_cn, index=True)

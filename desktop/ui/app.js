@@ -166,14 +166,18 @@ function renderPrompts(s) {
       tag = `<span class="tag blue">${phaseText[s.phase] || "采集中"}</span>`;
     }
     const rows = channelStatuses[p.id] || [];
+    const alreadySuccess = row => (
+      row.status === "success"
+      || (row.status === "skipped" && /已有成功回答|补采略过/.test(row.error || ""))
+    );
     const chip = row => {
-      const state = row.status === "success" ? "success"
+      const state = alreadySuccess(row) ? "success"
         : row.status === "failed" || row.status === "skipped" ? "failed" : "pending";
       const title = row.error ? ` title="${esc(row.error)}"` : "";
       return `<span class="prompt-chip ${state}"${title}>${esc(row.name || row.code)}</span>`;
     };
-    const ok = rows.filter(row => row.status === "success");
-    const bad = rows.filter(row => row.status !== "success");
+    const ok = rows.filter(alreadySuccess);
+    const bad = rows.filter(row => !alreadySuccess(row));
     const channels = rows.length ? `<div class="prompt-channels">
       <div class="prompt-chline"><span class="prompt-chlabel">成功渠道</span>${ok.length
         ? ok.map(chip).join("") : '<span class="prompt-chip empty">暂无</span>'}</div>

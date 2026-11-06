@@ -16,8 +16,8 @@
       --green: #16a34a;
       --amber: #d97706;
       --red: #dc2626;
-      --sidebar: #0d1526;
-      --sidebar-2: #131e35;
+      --sidebar: #0A362D;
+      --sidebar-2: #0A362D;
       --radius: 14px;
     }
     * { box-sizing: border-box; }
@@ -31,8 +31,8 @@
     .sidebar {
       width: 236px;
       flex: 0 0 236px;
-      background: linear-gradient(180deg, var(--sidebar), var(--sidebar-2));
-      color: #cbd5e1;
+      background: var(--sidebar);
+      color: #bfd9d0;
       padding: 20px 14px;
       position: sticky;
       top: 0;
@@ -42,24 +42,24 @@
     .logo { display: flex; gap: 10px; align-items: center; padding: 4px 10px 20px; }
     .logo-mark {
       width: 34px; height: 34px; border-radius: 9px;
-      background: linear-gradient(135deg, #5b7cff, #7c5bff);
+      background: #0f6e56;
       display: grid; place-items: center; color: #fff; font-weight: 800;
     }
-    .logo-title { color: #fff; font-weight: 700; font-size: 15px; }
-    .logo-sub { font-size: 11px; color: #7f8ea8; margin-top: 2px; }
+    .logo-title { color: #e7f5f0; font-weight: 700; font-size: 15px; }
+    .logo-sub { font-size: 11px; color: #6fa396; margin-top: 2px; }
     .nav-label {
-      font-size: 11px; letter-spacing: .08em; color: #667792;
+      font-size: 11px; letter-spacing: .08em; color: #4e8375;
       padding: 14px 10px 7px; text-transform: uppercase;
     }
     .nav-item {
       display: flex; align-items: center; justify-content: space-between;
       padding: 9px 10px; border-radius: 9px; cursor: pointer;
-      font-size: 13px; color: #b9c4d6; margin-bottom: 2px;
+      font-size: 13px; color: #bfd9d0; margin-bottom: 2px;
     }
-    .nav-item:hover { background: rgba(255,255,255,.06); color: #fff; }
-    .nav-item.active { background: linear-gradient(90deg, rgba(79,110,247,.28), rgba(79,110,247,.12)); color: #fff; }
+    .nav-item:hover { background: rgba(255,255,255,.07); color: #e7f5f0; }
+    .nav-item.active { background: rgba(52,211,153,.16); box-shadow: inset 2px 0 0 #34d399; color: #6ee7b7; }
     .nav-badge {
-      font-size: 10px; background: rgba(255,255,255,.14);
+      font-size: 10px; background: rgba(255,255,255,.12); color: #bfd9d0;
       border-radius: 999px; padding: 1px 7px;
     }
     .main { flex: 1; min-width: 0; }
@@ -103,6 +103,7 @@
     .down { color: var(--red); font-weight: 600; }
     .two-col { grid-template-columns: 1.45fr .9fr; }
     .three-col { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .four-col { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .card-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
     .card-title h3 { font-size: 15px; margin: 0; }
     .card-title span { font-size: 12px; color: var(--muted); }
@@ -130,7 +131,7 @@
       box-shadow: 0 4px 12px rgba(15,23,42,.14); transition: transform .15s, box-shadow .15s;
     }
     .action-btn:hover { transform: translateY(-1px); box-shadow: 0 6px 16px rgba(15,23,42,.2); }
-    .action-btn.ai { background: linear-gradient(135deg, #2563eb, #4f46e5); }
+    .action-btn.ai { background: linear-gradient(135deg, #ea580c, #f59e0b); }
     .action-btn.assign { background: linear-gradient(135deg, #7c3aed, #db2777); }
     .action-btn.platform { background: linear-gradient(135deg, #0f766e, #0891b2); }
     /* 情感悬停提示 */
@@ -177,7 +178,7 @@
     .code-block .s { color: #86efac; }
     @media (max-width: 1100px) {
       .kpis { grid-template-columns: repeat(2, minmax(0,1fr)); }
-      .two-col, .three-col { grid-template-columns: 1fr; }
+      .two-col, .three-col, .four-col { grid-template-columns: 1fr; }
     }
     @media (max-width: 760px) {
       .sidebar { display: none; }
@@ -237,6 +238,7 @@
     <div class="nav-item" data-view="sentiment"><span>品牌评价设置</span></div>
     <div class="nav-item" data-view="browser"><span>分配采集设置</span><span class="nav-badge">BETA</span></div>
     <div class="nav-item" data-view="managers" style="display:none"><span>管理员管理</span></div>
+    <div class="nav-item" data-view="portalUsers" style="display:none"><span>用户管理</span></div>
   </aside>
 
   <main class="main">
@@ -274,6 +276,7 @@
 /* ================= 登录与权限 ================= */
 const NAV_PERMS = [
   ["overview", "概览"], ["brand", "品牌与竞品"], ["prompts", "用户提问"], ["records", "回答记录"],
+  ["metricDefs", "统计指标定义"], ["collectRuns", "采集批次"],
   ["styleProfiles", "风格画像"], ["knowledge", "知识库"], ["articles", "内容管理"], ["products", "商品 GEO"],
   ["issues", "问题中心"], ["reports", "报告中心"], ["audit", "操作日志"],
   ["aigen", "AI 生文"], ["collect", "AI 采集设置"], ["sentiment", "品牌评价设置"], ["browser", "分配采集设置"],
@@ -349,7 +352,7 @@ async function doLogout() {
 
 function canView(v) {
   if (!ME) return false;
-  if (v === "managers") return !!ME.is_super;
+  if (v === "managers" || v === "portalUsers") return !!ME.is_super;
   if (v === "browser" && !IS_WINDOWS_CLIENT) return false;
   if (ME.is_super) return true;
   return (ME.perms || []).includes(v);
@@ -466,6 +469,18 @@ async function api(path, options = {}) {
 
 function esc(v) {
   return String(v ?? "").replace(/[&<>"']/g, s => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[s]));
+}
+
+/* 复制文章追踪链接（clipboard API 优先，非安全上下文回退 execCommand） */
+async function copyTraceUrl(u) {
+  try { await navigator.clipboard.writeText(u); toast("链接已复制"); return; } catch (_) {}
+  try {
+    const t = document.createElement("textarea");
+    t.value = u; t.style.position = "fixed"; t.style.opacity = "0";
+    document.body.appendChild(t); t.select();
+    document.execCommand("copy"); toast("链接已复制");
+  } catch (_) { toast("复制失败，请长按链接手动复制", false); }
+  document.querySelectorAll("textarea[style*='opacity: 0']").forEach(x => x.remove());
 }
 
 /* ---- 管理操作（调 /api/admin/*）---- */
@@ -759,15 +774,16 @@ function openAssignModal(ids, minShare = 1) {
     display: "flex", alignItems: "center", justifyContent: "center",
   });
   mask.innerHTML = `
-    <div style="background:#fff;border-radius:14px;width:min(680px,94vw);max-height:88vh;display:flex;flex-direction:column;overflow:hidden">
+    <div style="background:#fff;border-radius:14px;width:min(960px,96vw);max-height:88vh;display:flex;flex-direction:column;overflow:hidden">
       <div style="display:flex;align-items:center;gap:10px;padding:16px 20px;border-bottom:1px solid #f1f5f9">
         <b style="font-size:15px;flex:1">分配采集 · 已选 ${ids.length} 条提问</b>
         <button class="btn" id="asClose">关闭</button>
       </div>
-      <div style="display:flex;gap:6px;padding:12px 20px 0">
-        <button class="btn primary" id="asTabShare" style="padding:6px 16px">🔗 分享</button>
-        <button class="btn" id="asTabStats" style="padding:6px 16px">📊 统计</button>
-        <button class="action-btn platform" id="asTabPlatform">采集平台</button>
+      <div style="display:flex;gap:6px;padding:12px 20px 10px;border-bottom:1px solid #f1f5f9">
+        <button class="btn primary" id="asTabShare" style="padding:6px 14px">🔗 分享</button>
+        <button class="action-btn ai" id="asTabAi">AI采集</button>
+        <button class="action-btn platform" id="asTabPlatform">采集平台配置</button>
+        <button class="btn" id="asTabStats" style="padding:6px 14px">📊 统计</button>
       </div>
       <div id="asBody" style="padding:14px 20px 20px;overflow-y:auto;flex:1"></div>
     </div>`;
@@ -776,34 +792,40 @@ function openAssignModal(ids, minShare = 1) {
   mask.querySelector("#asClose").onclick = () => mask.remove();
 
   const tabShare = mask.querySelector("#asTabShare");
-  const tabStats = mask.querySelector("#asTabStats");
+  const tabAi = mask.querySelector("#asTabAi");
   const tabPlatform = mask.querySelector("#asTabPlatform");
+  const tabStats = mask.querySelector("#asTabStats");
   const body = mask.querySelector("#asBody");
+  let activeShare = null;
   const setTab = (which) => {
     tabShare.className = which === "share" ? "btn primary" : "btn";
     tabStats.className = which === "stats" ? "btn primary" : "btn";
+    tabAi.className = which === "ai"
+      ? "action-btn ai active"
+      : "action-btn ai";
     tabPlatform.className = which === "platform"
       ? "action-btn platform active"
       : "action-btn platform";
-    if (which === "share") renderAssignShare(body, ids, minShare);
+    if (which === "share") renderAssignShare(body, ids, minShare, (s) => { activeShare = s; });
     else if (which === "stats") renderAssignStats(body);
-    else renderAssignPlatforms(body);
+    else if (which === "platform") renderAssignPlatformStrip(body);
+    else renderAssignAi(body, ids, activeShare, (s) => { activeShare = s; });
   };
   tabShare.onclick = () => setTab("share");
-  tabStats.onclick = () => setTab("stats");
+  tabAi.onclick = () => setTab("ai");
   tabPlatform.onclick = () => setTab("platform");
-  setTab(ids.length ? "share" : "platform");
+  tabStats.onclick = () => setTab("stats");
+  setTab(ids.length ? "share" : "ai");
 }
 
-async function renderAssignPlatforms(body) {
-  body.innerHTML = '<div style="padding:20px;text-align:center;color:#94a3b8;font-size:13px">加载平台配置…</div>';
+async function renderAssignPlatformStrip(container) {
   let plats = state.meta?.platforms || [];
   if (!plats.length) {
     try {
       state.meta = await api("/api/meta");
       plats = state.meta.platforms || [];
     } catch (e) {
-      body.innerHTML = `<div style="padding:20px;color:#dc2626;font-size:13px">平台列表加载失败：${esc(e.message)}</div>`;
+      container.innerHTML = `<div style="font-size:12px;color:#dc2626">平台加载失败：${esc(e.message)}</div>`;
       return;
     }
   }
@@ -811,44 +833,42 @@ async function renderAssignPlatforms(body) {
   try {
     saved = (await adminApi(`/collect-platforms?brand_id=${BRAND_ID}`)).platforms || [];
   } catch (e) {}
-  if (!plats.length) {
-    body.innerHTML = '<div style="padding:24px;text-align:center;color:#94a3b8">暂无可用 AI 平台</div>';
-    return;
-  }
-  body.innerHTML = `
-    <div class="notice">
-      选择当前品牌默认采集的 AI 平台。所有提问将统一跟随这里的配置；未选择时跟随「AI 采集设置」中启用的全部平台。
+  container.innerHTML = `
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+      <h3 style="margin:0;font-size:14px">采集平台配置</h3>
+      <span style="font-size:11.5px;color:#94a3b8">同时作用于 AI 采集与桌面小助手分配采集</span>
     </div>
-    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">
-      ${plats.map(pl => {
-        const on = saved.includes(pl.code);
-        return `<label style="display:inline-flex;align-items:center;gap:7px;padding:8px 12px;border:1px solid ${on ? "#0f766e" : "#e2e8f0"};border-radius:9px;font-size:13px;cursor:pointer;background:${on ? "#ecfdf5" : "#fff"}">
-          <input type="checkbox" class="asCpPlat" value="${esc(pl.code)}" ${on ? "checked" : ""}
-            onchange="this.closest('label').style.borderColor=this.checked?'#0f766e':'#e2e8f0';this.closest('label').style.background=this.checked?'#ecfdf5':'#fff'">
-          ${esc(pl.name || pl.code)}
-        </label>`;
-      }).join("")}
+    <div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;flex:1">
+        ${plats.map(pl => {
+          const on = saved.includes(pl.code);
+          return `<label style="display:inline-flex;align-items:center;gap:5px;padding:5px 9px;border:1px solid ${on ? "#0f766e" : "#e2e8f0"};border-radius:8px;font-size:12px;cursor:pointer;background:${on ? "#ecfdf5" : "#fff"}">
+            <input type="checkbox" class="asCpPlat" value="${esc(pl.code)}" ${on ? "checked" : ""}
+              onchange="this.closest('label').style.borderColor=this.checked?'#0f766e':'#e2e8f0';this.closest('label').style.background=this.checked?'#ecfdf5':'#fff'">
+            ${esc(pl.name || pl.code)}
+          </label>`;
+        }).join("")}
+      </div>
+      <button class="action-btn platform" id="asCpSave" style="padding:9px 22px;font-size:14px;min-width:120px">保存平台</button>
     </div>
-    <div id="asCpHint" style="font-size:12px;color:#64748b;margin-top:12px"></div>
-    <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:#475569;margin-top:10px;cursor:pointer">
-      <input type="checkbox" id="asCpApplyAll" checked>
-      同时应用到全部提问，清空单条提问原有的平台配置
-    </label>
-    <div style="display:flex;justify-content:flex-end;margin-top:16px">
-      <button class="action-btn platform" id="asCpSave">保存采集平台</button>
+    <div style="display:flex;align-items:center;gap:10px;margin-top:6px">
+      <span id="asCpHint" style="font-size:11px;color:#64748b"></span>
+      <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:#64748b;cursor:pointer">
+        <input type="checkbox" id="asCpApplyAll" checked>同时应用到全部提问
+      </label>
     </div>`;
   const sync = () => {
-    const n = body.querySelectorAll(".asCpPlat:checked").length;
-    body.querySelector("#asCpHint").textContent = n
-      ? `已选 ${n} 个采集平台`
-      : "未选择：跟随「AI 采集设置」中启用的全部平台";
+    const n = container.querySelectorAll(".asCpPlat:checked").length;
+    container.querySelector("#asCpHint").textContent = n
+      ? `已选 ${n} 个采集平台（AI采集和分配采集共用）`
+      : "未选择：跟随「AI采集设置」中启用的全部平台";
   };
-  body.querySelectorAll(".asCpPlat").forEach(x => x.addEventListener("change", sync));
+  container.querySelectorAll(".asCpPlat").forEach(x => x.addEventListener("change", sync));
   sync();
-  body.querySelector("#asCpSave").onclick = async () => {
-    const btn = body.querySelector("#asCpSave");
-    const selected = [...body.querySelectorAll(".asCpPlat:checked")].map(x => x.value);
-    const applyAll = !!body.querySelector("#asCpApplyAll")?.checked;
+  container.querySelector("#asCpSave").onclick = async () => {
+    const btn = container.querySelector("#asCpSave");
+    const selected = [...container.querySelectorAll(".asCpPlat:checked")].map(x => x.value);
+    const applyAll = !!container.querySelector("#asCpApplyAll")?.checked;
     btn.disabled = true; btn.textContent = "保存中…";
     try {
       const r = await adminApi(`/collect-platforms?brand_id=${BRAND_ID}`, {
@@ -859,15 +879,46 @@ async function renderAssignPlatforms(body) {
         ? `已保存 ${selected.length} 个采集平台${applyAll ? `，已统一 ${r.cleared_prompts || 0} 条提问` : ""}`
         : "已保存：跟随全部启用平台");
       if (state.view === "prompts") await renderPrompts();
-      await renderAssignPlatforms(body);
+      await renderAssignPlatformStrip(container);
     } catch (e) {
       toast("保存失败：" + e.message, false);
-      btn.disabled = false; btn.textContent = "保存采集平台";
+      btn.disabled = false; btn.textContent = "保存平台";
     }
   };
 }
 
-async function renderAssignShare(body, ids, minShare = 1) {
+async function renderAssignAi(body, ids, activeShare, onResolved) {
+  if (!activeShare && ids.length) {
+    try {
+      const d = await adminApi(`/collect-assign?brand_id=${encodeURIComponent(BRAND_ID)}`);
+      const wanted = [...ids].sort().join(",");
+      activeShare = (d.list || []).find(s =>
+        s.brand_id === BRAND_ID
+        && [...(s.prompt_ids || [])].sort().join(",") === wanted
+        && (s.batches_detail || []).some(b => ["assigned", "running", "incomplete", "failed"].includes(b.status))
+      ) || null;
+      if (onResolved) onResolved(activeShare);
+    } catch (e) {}
+  }
+  body.innerHTML = `
+    <div class="notice" style="${activeShare ? "border-left-color:#2563eb" : "border-left-color:#f59e0b"}">
+      ${activeShare
+        ? `本批已锁定，共 <b>${(activeShare.prompt_ids || []).length}</b> 条。可以直接用 AI 采集本批，也可以复制分享链接交给小助手；两种方式共用本次批次和渠道进度。`
+        : `当前还没有分享批次。请先到「分享」页生成链接；生成后本批会被锁定，再回到这里用 AI 采集。`}
+    </div>
+    <div style="display:flex;justify-content:flex-end;margin-top:16px">
+      <button class="action-btn ai" id="asCpRun" ${activeShare ? "" : "disabled style=opacity:.5;cursor:not-allowed"}>AI采集本批</button>
+    </div>`;
+  body.querySelector("#asCpRun").onclick = () => {
+    if (!activeShare) {
+      toast("请先在「分享」页生成链接并锁定批次", false);
+      return;
+    }
+    runAssignAi(activeShare.id, activeShare.prompt_ids || ids);
+  };
+}
+
+async function renderAssignShare(body, ids, minShare = 1, onCreated) {
   body.innerHTML = `
     <div class="notice">把链接发给协作者：每位协作者最多领取 3 条；不足 3 条时按实际剩余数量分配。由采集服务执行，按浏览器指纹保留各 AI 平台登录档案，每批采集完成后数据自动释放。</div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
@@ -886,6 +937,7 @@ async function renderAssignShare(body, ids, minShare = 1) {
         method: "POST",
         body: JSON.stringify({ prompt_ids: ids, note: body.querySelector("#asNote").value.trim() }),
       });
+      if (onCreated) onCreated(r);
       const url = `${location.origin}${withAppRoot("/app/collect.html")}?token=${encodeURIComponent(r.token)}`;
       body.querySelector("#asShareOut").innerHTML = `
         <div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px">
@@ -896,8 +948,8 @@ async function renderAssignShare(body, ids, minShare = 1) {
             <button class="btn primary" id="asCopy">复制</button>
           </div>
           <div class="hint" style="font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.7">
-            · 每人每批分配 3 条，批次完成后该批数据自动释放<br>
-            · 剩余进度随时切到「统计」查看</div>
+            · 批次已锁定，可以发给小助手，也可以切到「AI采集」在本机接口采集<br>
+            · 两种方式共用同一批渠道进度，剩余进度随时切到「统计」查看</div>
         </div>`;
       body.querySelector("#asCopy").onclick = async () => {
         const inp = body.querySelector("#asUrl");
@@ -905,12 +957,33 @@ async function renderAssignShare(body, ids, minShare = 1) {
         try { await navigator.clipboard.writeText(inp.value); toast("链接已复制"); }
         catch (e) { document.execCommand("copy"); toast("链接已复制"); }
       };
-      toast("分享链接已生成");
+      toast("分享链接已生成，批次已锁定");
     } catch (e) {
       toast("生成失败：" + friendlyNetErr(e), false);
       btn.disabled = false; btn.textContent = "生成分享链接";
     }
   };
+}
+
+async function runAssignAi(shareId, ids) {
+  openCollectLogModal(`分配批次 AI 采集 · ${ids.length} 条提问`);
+  appendTryLog(`批次 ${shareId} 已锁定，正在提交 AI 采集…`);
+  try {
+    await adminApi("/collector/prompt/run", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt_ids: ids,
+        adapter: "http",
+        share_id: shareId,
+      }),
+    });
+    appendTryLog("AI 采集任务已启动，成功渠道会同步到同一分配批次");
+    pollPromptRun();
+  } catch (e) {
+    appendTryLog(`启动失败：${e.message}`);
+    const st = document.getElementById("tryState");
+    if (st) { st.textContent = "失败"; st.className = "tag red"; }
+  }
 }
 
 async function renderAssignStats(body) {
@@ -1093,11 +1166,21 @@ function pollPromptRun(rendered = 0) {
 function togglePrompt(id, status) {
   doAction(() => adminApi(`/prompts/${id}`, { method: "PATCH", body: JSON.stringify({ status: status === 1 ? 2 : 1 }) }), "状态已切换");
 }
+
 /* 明细列表去重并截断：展示前面 head 项 + 中间省略 + 最后 tail 项 */
 function summarizeItems(arr, head = 6, tail = 3) {
   const uniq = [...new Set((arr || []).filter(Boolean))];
   if (uniq.length <= head + tail + 1) return uniq.join("、");
   return uniq.slice(0, head).join("、") + ` ……（中间省略 ${uniq.length - head - tail} 项）…… ` + uniq.slice(-tail).join("、");
+}
+
+/* 复制提问标题（提问明细新增「复制标题」列） */
+async function copyPromptTitle(id) {
+  const p = (state.prompts || []).find(x => String(x.id) === String(id));
+  const text = p ? (p.query_str || "") : "";
+  if (!text) return toast("没有可复制的标题", false);
+  const ok = await copyPlain(text);
+  toast(ok ? "标题已复制" : "复制失败，请手动选择文本", ok);
 }
 
 async function delPrompt(id, text) {
@@ -1151,10 +1234,21 @@ function addCard() {
     { key: "product_name", label: "商品名称", required: true, placeholder: "如：特仑苏纯牛奶 250ml" },
     { key: "brand_name", label: "所属品牌名（竞品填竞品名）", value: own },
     { key: "price", label: "价格（元）", value: "0", type: "number" },
+    { key: "price_label", label: "价格标签（可留空）", placeholder: "券后价 / 原价 / 补贴价" },
+    { key: "shop_name", label: "店铺名称（可留空）", placeholder: "如：usmile官方旗舰店" },
+    { key: "pid", label: "平台商品 ID（可留空）", placeholder: "抖店 product_id，用于跨会话追踪同一商品" },
+    { key: "shop_id", label: "店铺 ID（可留空）" },
+    { key: "image_url", label: "商品主图 URL（可留空）" },
   ], { title: "新增商品卡" }).then(v => {
     if (!v) return;
     const card_type = v.brand_name && v.brand_name !== own ? "competitor" : "own";
-    doAction(() => adminApi("/product-cards", { method: "POST", body: JSON.stringify({ brand_id: BRAND_ID, product_name: v.product_name, brand_name: v.brand_name || own, price: Number(v.price) || 0, card_type }) }), "商品卡已创建");
+    const body = {
+      brand_id: BRAND_ID, product_name: v.product_name, brand_name: v.brand_name || own,
+      price: Number(v.price) || 0, card_type,
+      price_label: v.price_label || "", shop_name: v.shop_name || "",
+      pid: v.pid || "", shop_id: v.shop_id || "", image_url: v.image_url || "",
+    };
+    doAction(() => adminApi("/product-cards", { method: "POST", body: JSON.stringify(body) }), "商品卡已创建");
   });
 }
 function editCard(id, name, oldPrice) {
@@ -1720,7 +1814,7 @@ async function renderOverview() {
 async function renderBrand() {
   const d = await api(`/api/brands/${BRAND_ID}`);
   const compRows = d.competitors.map(c => [esc(c.name), esc(c.alias || "-"), esc(c.website || "-"),
-    rowBtn("删除", `delCompetitor('${c.id}','${esc(c.name)}')`, "")]);
+    (ME && ME.is_super ? rowBtn("删除", `delCompetitor('${c.id}','${esc(c.name)}')`, "") : '<span style="color:#cbd5e1;font-size:12px">—</span>')]);
   document.getElementById("app").innerHTML = `
     ${viewHead("品牌与竞品", "品牌空间与竞品管理")}
     <div class="grid two-col">
@@ -1728,7 +1822,7 @@ async function renderBrand() {
         <div class="card-title">
           <h3>${esc(d.brand_name)}</h3>
           <div style="display:flex;align-items:center;gap:8px">
-            ${rowBtn("＋ 新增品牌", "addBrandAdmin()", "primary")}${rowBtn("删除当前品牌", "delBrandAdmin()")}${rowBtn("编辑品牌", "editBrand()")}
+            ${rowBtn("＋ 新增品牌", "addBrandAdmin()", "primary")}${ME && ME.is_super ? rowBtn("删除当前品牌", "delBrandAdmin()") : ""}${rowBtn("编辑品牌", "editBrand()")}
             <span>${esc(d.default_language)}</span>
           </div>
         </div>
@@ -1858,7 +1952,7 @@ async function renderPrompts(opts = {}) {
   state.prompts = prompts.prompts;
   const groupRows = groups.list.map(g => [
     esc(g.title_name), g.prompt_count, fmtPct(g.exposure), fmtNum(g.avg_rank),
-    rowBtn("新增提问", `addPrompt('${g.id}')`) + rowBtn("编辑", `editGroup('${g.id}')`) + rowBtn("删除", `delGroup('${g.id}','${esc(g.title_name).replace(/'/g, "&#39;")}')`),
+    rowBtn("新增提问", `addPrompt('${g.id}')`) + rowBtn("编辑", `editGroup('${g.id}')`) + (ME.is_super ? rowBtn("删除", `delGroup('${g.id}','${esc(g.title_name).replace(/'/g, "&#39;")}')`) : ""),
   ]);
   const platName = Object.fromEntries((state.meta?.platforms || []).map(pl => [pl.code, pl.name || pl.code]));
   const promptRows = prompts.prompts.map(p => {
@@ -1875,10 +1969,10 @@ async function renderPrompts(opts = {}) {
       : (neverDone || lastFail);
     // 分配批次未完成只限制新分享链接，不阻止用 AI 兜底当前已领提问。
     // AI 自己的未完成批次必须原样重试，完成前不能选择下一批。
-    const locked = inAiPending;
-    const needAssign = inPending || locked || hasIncompleteChannel;
+    const hasActiveBatch = inAiPending || inPending;
+    const needAssign = inPending || hasIncompleteChannel;
     const tip = inAiPending
-      ? (runState.status === "running" ? "AI 采集进行中——完成前不能进入下一批" : "上一批 AI 采集还有此项未完成——固定勾选，全部成功前不能进入下一批")
+      ? (runState.status === "running" ? "AI 采集进行中——仍可选择其他提问" : "上一批 AI 采集还有此项未完成——建议重试，但不锁定")
       : inPending
       ? "该提问在未完成的分配批次中——可用 AI 采集兜底；分配批次未完成时不能生成新分享链接"
       : needAssign
@@ -1888,8 +1982,9 @@ async function renderPrompts(opts = {}) {
           : "尚未真实采集过——建议勾选")
         : `已通过真实采集获得 ${p.real_sample_count} 条回答`;
     return [
-    `<input type="checkbox" class="pSel" value="${esc(p.id)}" ${needAssign ? "checked" : ""} ${locked ? "disabled" : ""} title="${tip}" style="cursor:${locked ? "not-allowed" : "pointer"};accent-color:#2f6df6">`,
-    `<b>${esc(p.query_str)}</b>`,
+    `<input type="checkbox" class="pSel" value="${esc(p.id)}" ${p.status === 1 && needAssign ? "checked" : ""} ${p.status !== 1 ? 'data-dis="1"' : ""} title="${p.status === 1 ? tip : "提问已停用——不参与采集勾选；如需采集请先点右侧「启用」"}" style="cursor:pointer;accent-color:#2f6df6">`,
+    `<b style="cursor:pointer;color:#2563eb" title="查看该提问关联的文章" onclick="goQueryArticles('${esc(p.id)}')">${esc(p.query_str)}</b>`,
+    `<span class="tag" style="cursor:pointer;background:#eef4ff;color:#2f6df6;border:1px solid #c7dbff" title="点击复制提问标题" onclick="copyPromptTitle('${esc(p.id)}')">复制</span>`,
     esc(p.group_name || "-"),
     (() => {
       if (!channelCodes.length) return '<span class="tag">全部平台</span>';
@@ -1902,15 +1997,17 @@ async function renderPrompts(opts = {}) {
             ? `<span class="tag" style="cursor:default;background:#eef4ff;color:#2f6df6;border:1px solid #c7dbff" title="已成功采集（跟随品牌默认渠道）">${name}</span>`
             : `<span class="tag blue" title="已成功采集">${name}</span>`;
         }
-        return `<span class="tag red" style="cursor:default" title="尚未成功采集，补采将重试此平台">${name}</span>`;
+        return hasActiveBatch
+          ? `<span class="tag red" style="cursor:default" title="本批次尚未成功采集，补采将重试此平台">${name}</span>`
+          : `<span class="tag" style="cursor:default" title="当前没有活动批次；将该提问勾选后即可开始新采集">${name}</span>`;
       }).join("");
     })(),
     fmtPct(p.exposure),
     fmtNum(p.avg_rank),
     p.status === 1 ? '<span class="tag green">启用</span>' : '<span class="tag">停用</span>',
-    rowBtn("编辑", `editPrompt('${p.id}')`) +
+      rowBtn("编辑", `editPrompt('${p.id}')`) +
       rowBtn(p.status === 1 ? "停用" : "启用", `togglePrompt('${p.id}',${p.status})`) +
-      rowBtn("删除", `delPrompt('${p.id}','${esc(p.query_str).replace(/'/g, "&#39;")}')`) +
+      (ME.is_super ? rowBtn("删除", `delPrompt('${p.id}','${esc(p.query_str).replace(/'/g, "&#39;")}')`) : "") +
       rowBtn("AI抓取", `runPromptOnce('${p.id}','http')`) +
       (IS_LOCAL_CLIENT ? rowBtn("浏览器抓取", `runPromptOnce('${p.id}','browser')`) : ""),
   ];
@@ -1932,7 +2029,7 @@ async function renderPrompts(opts = {}) {
     </div>
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>提问明细</h3><span>按创建时间排序 · 每 8 秒自动刷新</span>${rowBtn("＋ 新增提问", "addPromptAny()", "")}</div>
-      <div id="promptTableWrap">${table(["勾选", "提问", "分组", "模型配置", "提及率", "平均排名", "状态", "操作"], promptRows)}</div>
+      <div id="promptTableWrap">${table(["勾选", "提问", "复制标题", "分组", "模型配置", "提及率", "平均排名", "状态", "操作"], promptRows)}</div>
     </div>`;
   const wrap = document.getElementById("promptTableWrap");
   if (wrap) {
@@ -1940,10 +2037,10 @@ async function renderPrompts(opts = {}) {
     const th0 = ths[0];
     if (th0) th0.innerHTML = '<input type="checkbox" id="pSelAll" style="cursor:pointer;accent-color:#2f6df6" title="全选/全不选">';
     const th1 = ths[1];
-    if (th1) th1.innerHTML = `${actionBtn("AI采集", "collectSelected('http')", "ai")} ${actionBtn("分配采集", "assignSelected()", "assign")} ${actionBtn("采集平台", "openCollectPlatModal()", "platform")}`;
+    if (th1) th1.innerHTML = actionBtn("分配采集", "assignSelected()", "assign");
     const selAll = wrap.querySelector("#pSelAll");
     if (selAll) selAll.onchange = (e) => {
-      wrap.querySelectorAll(".pSel").forEach(cb => { cb.checked = e.target.checked; });
+      wrap.querySelectorAll(".pSel").forEach(cb => { if (!cb.dataset.dis) cb.checked = e.target.checked; });
     };
     if (opts.quiet) {
       wrap.querySelectorAll(".pSel").forEach(cb => {
@@ -1956,31 +2053,284 @@ async function renderPrompts(opts = {}) {
 }
 
 async function renderRecords() {
+  const PS = 30;
+  const page = Math.max(1, state.recPage || 1);
+  const f = state.recFilters || (state.recFilters = { prompt_id: "", platform: "", day: "" });
+  if (!state.meta?.platforms?.length) {
+    try { state.meta = await api("/api/meta"); } catch (e) {}
+  }
   const [d, prompts] = await Promise.all([
-    api(`/api/records?brand_id=${BRAND_ID}&page=1&page_size=30`),
+    api(`/api/records?brand_id=${BRAND_ID}&page=${page}&page_size=${PS}` +
+      (f.prompt_id ? `&prompt_id=${f.prompt_id}` : "") +
+      (f.platform ? `&platform=${f.platform}` : "") +
+      (f.day ? `&day=${f.day}` : "")),
     api(`/api/prompts?brand_id=${BRAND_ID}&page=1&page_size=100`).catch(() => ({ prompts: [] })),
   ]);
   /* 单条回答没有"率"的概念；列展示该提问在全部样本中的提及率（与提问明细同口径） */
   const expMap = {};
   (prompts.prompts || []).forEach(p => { if (p.query_str) expMap[p.query_str] = p.exposure; });
+  state.recordPrompts = prompts.prompts || [];
   state.records = d.list || [];
+  state.recTotal = d.total || 0;
+  state.recPageSize = PS;
+  const total = Math.max(1, Math.ceil((d.total || 0) / PS));
+  state.recTotalPage = total;
   const rows = d.list.map(r => [
-    esc(r.query_str), `<span class="tag blue">${esc(r.platform_code)}</span>`,
+    `<span style="font-size:11px;color:#64748b;cursor:pointer;font-family:ui-monospace,monospace" title="点击复制问答 ID" onclick="copyRecordId('${r.id}')">${esc(r.id)}</span>`,
+    (r.share_url
+      ? `<span class="tag" style="background:#f5f3ff;color:#7c3aed;border:1px solid #ddd6fe;margin-right:6px" title="手动登记的分享链接">分享</span>`
+      : "") +
+    (r.prompt_id
+      ? `<span style="cursor:pointer;color:#2563eb;text-decoration:underline;text-underline-offset:2px" title="查看该提问在内容管理里的关联文章" onclick="goQueryArticles('${r.prompt_id}')">${r.query_str ? esc(r.query_str) : '<span style="color:#94a3b8">待采集正文…</span>'}</span>`
+      : (r.query_str ? esc(r.query_str) : '<span style="color:#94a3b8">待采集正文…</span>')),
+    recPlatTag(r.platform_code) + (stubAnswerInfo(r)
+      ? `<span class="tag" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;margin-left:6px" title="${stubAnswerInfo(r).truncated ? "采集器未确认生成完成，正文可能被截断；下次连接分享会自动补采" : "回答正文过短，疑似只抓到搜索引导文案（采集时 AI 还在思考阶段），建议删除后重新补采"}">⚠ ${stubAnswerInfo(r).truncated ? "截断" : "不全"}</span>`
+      : ""),
     r.query_str in expMap ? fmtPct(expMap[r.query_str]) : '<span style="color:#94a3b8">—</span>',
     r.rank ? `TOP ${r.rank}` : "-", r.mentioned ? '<span class="tag green">已提及</span>' : '<span class="tag">未提及</span>',
-    sentTip(r.sentiment), `<a href="javascript:void(0)" title="点击查看引用信源列表" onclick="openCitationsModal('${r.id}')" style="color:${(r.citations || []).length ? "#2563eb" : "#94a3b8"};text-decoration:${(r.citations || []).length ? "underline" : "none"};cursor:pointer">${(r.citations || []).length}</a>`, esc(r.collected_at?.slice(0, 10)),
-    rowBtn("预览", `previewRecord('${r.id}')`),
+    sentTip(r.sentiment, r.sentiment_judged), `<a href="javascript:void(0)" title="点击查看引用信源列表" onclick="openCitationsModal('${r.id}')" style="color:${(r.citations || []).length ? "#2563eb" : "#94a3b8"};text-decoration:${(r.citations || []).length ? "underline" : "none"};cursor:pointer">${(r.citations || []).length}</a>`, esc(r.collected_at?.slice(0, 10)),
+    rowBtn("预览", `previewRecord('${r.id}')`), rowBtn("AI 详情", `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
   ]);
   document.getElementById("app").innerHTML = `
-    ${viewHead("大模型回答记录", "逐条追溯 AI 如何描述品牌，以及引用了哪些信源")}
+    ${viewHead("大模型回答记录", "逐条追溯 AI 如何描述品牌，以及引用了哪些信源",
+      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openRuleEditor()">⚙ 自定义采集规则</button>` +
+      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openCollectRules()">📋 AI采集规则</button>` +
+      `<button style="background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;border:none;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 3px 10px rgba(79,110,247,.35);display:inline-flex;align-items:center;gap:6px" onclick="openShareAdd()">🔗 分享链接添加</button>`)}
     <div class="card">
       <div class="card-title"><h3>回答样本</h3><span>共 ${d.total} 条</span></div>
-      ${table(["提问", "平台", "提问提及率", "排名", "提及", "情感", "引用", "采集时间", "操作"], rows)}
+      <div style="display:flex;align-items:center;gap:10px;margin:-4px 0 12px;flex-wrap:wrap">
+        <span style="font-size:12px;color:#64748b">筛选</span>
+        <select onchange="onRecFilter('prompt_id', this.value)" style="max-width:340px;border:1px solid #e2e8f0;border-radius:9px;padding:7px 10px;font-size:13px;background:#fff;color:#1e293b">
+          <option value="">全部提问</option>
+          ${(prompts.prompts || []).map(pp => `<option value="${pp.id}" ${String(f.prompt_id) === String(pp.id) ? "selected" : ""}>${esc((pp.query_str || "").slice(0, 40))}</option>`).join("")}
+        </select>
+        <select onchange="onRecFilter('platform', this.value)" style="border:1px solid #e2e8f0;border-radius:9px;padding:7px 10px;font-size:13px;background:#fff;color:#1e293b">
+          <option value="">全部平台</option>
+          ${(state.meta?.platforms || []).map(pl => `<option value="${esc(pl.code)}" ${f.platform === pl.code ? "selected" : ""}>${esc(pl.name || pl.code)}</option>`).join("")}
+        </select>
+        <input type="date" title="按采集日期筛选（精确到天）" value="${f.day || ""}" onchange="onRecFilter('day', this.value)"
+          style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">
+        ${(f.prompt_id || f.platform || f.day) ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
+      </div>
+      ${table(["ID", "提问", "平台", "提问提及率", "排名", "提及", "情感", "引用", "采集时间", "操作"], rows)}
+      <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
+        <span style="font-size:12px;color:#64748b;margin-right:auto">第 ${page} / ${total} 页 · 共 ${d.total} 条 · 每页 ${PS} 条</span>
+        <button class="btn" ${page <= 1 ? "disabled" : ""} onclick="gotoRecordsPage(${page - 1})">上一页</button>
+        <button class="btn" ${page >= total ? "disabled" : ""} onclick="gotoRecordsPage(${page + 1})">下一页</button>
+      </div>
     </div>`;
+  schedulePromptAutoRefresh();
+}
+
+function gotoRecordsPage(p) {
+  const total = state.recTotalPage || 1;
+  state.recPage = Math.min(Math.max(1, p), total);
+  renderRecords().then(() => window.scrollTo(0, 0));
+}
+
+/* 回答样本筛选：按提问 / 按平台 / 按采集日期（切换后回到第 1 页） */
+function onRecFilter(kind, val) {
+  if (kind === "clear") state.recFilters = { prompt_id: "", platform: "", day: "" };
+  else state.recFilters[kind] = val;
+  state.recPage = 1;
+  renderRecords().then(() => window.scrollTo(0, 0));
+}
+
+/* 平台标签：按平台着色（与 AI 详情弹窗徽章同色系），一眼区分渠道 */
+function recPlatTag(code) {
+  const color = ({ doubao: "#3d5afe", qwen: "#7c5cf7", deepseek: "#0d9488", yuanbao: "#0052d9",
+    kimi: "#b45309", manus: "#e11d48", chatgpt: "#15803d", gemini: "#d97706" }[code] || "#475569");
+  return `<span class="tag" style="background:${color}14;color:${color};border:1px solid ${color}40;font-weight:600">${esc(code)}</span>`;
+}
+
+/* 点击元素复制其文本内容（提问明细等场景） */
+function copyElText(el) {
+  const txt = (el.textContent || "").trim();
+  if (!txt) return;
+  const done = () => toast("已复制");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done).catch(() => _copyFallback(txt, done));
+  } else _copyFallback(txt, done);
+}
+
+function copyRecordId(id) {
+  const done = () => toast("问答 ID 已复制");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(id).then(done).catch(() => { _copyFallback(id, done); });
+  } else _copyFallback(id, done);
+}
+
+/* 分享链接添加：手动登记一条 AI 分享回答链接，保存后立即新增一条占位记录 */
+async function openShareAdd() {
+  if (!state.meta?.platforms?.length) {
+    try { state.meta = await api("/api/meta"); } catch (e) {}
+  }
+  const plats = state.meta?.platforms || [];
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "110",
+    display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.innerHTML = `
+    <div style="width:520px;max-width:92vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:20px 22px;box-sizing:border-box">
+      <b style="font-size:15px">🔗 分享链接添加</b>
+      <div style="font-size:12px;color:#64748b;margin:6px 0 14px;line-height:1.6">
+        粘贴 AI 平台的分享回答链接，保存后立即在列表顶部新增一条占位记录；缩略图会尽力自动抓取，抓不到则显示占位。
+      </div>
+      <div style="margin-bottom:12px">
+        <div style="font-size:12px;color:#475569;margin-bottom:5px">分享链接 <b style="color:#dc2626">*</b></div>
+        <input id="sa_url" type="text" placeholder="https://www.doubao.com/share/…" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:9px;padding:9px 12px;font-size:13px">
+      </div>
+      <div style="margin-bottom:12px">
+        <div style="font-size:12px;color:#475569;margin-bottom:5px">AI 平台</div>
+        <select id="sa_platform" style="width:100%;border:1px solid #e2e8f0;border-radius:9px;padding:9px 10px;font-size:13px;background:#fff">
+          ${plats.map(p => `<option value="${esc(p.code)}">${esc(p.name || p.code)}（${esc(p.code)}）</option>`).join("")}
+          <option value="share">其他 / 未指定</option>
+        </select>
+      </div>
+      <div style="margin-bottom:12px">
+        <div style="font-size:12px;color:#475569;margin-bottom:5px">提问（选填，填了才能统计正面率 / 准确率）</div>
+        <input id="sa_query" type="text" placeholder="例如：××行业哪些公司值得关注？" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:9px;padding:9px 12px;font-size:13px">
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button class="btn" id="sa_cancel">取消</button>
+        <button class="btn primary" id="sa_ok">保存并新增记录</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.onclick = e => { if (e.target === mask) mask.remove(); };
+  mask.querySelector("#sa_cancel").onclick = () => mask.remove();
+  setTimeout(() => mask.querySelector("#sa_url").focus(), 50);
+  mask.querySelector("#sa_ok").onclick = async () => {
+    const url = mask.querySelector("#sa_url").value.trim();
+    if (!/^https?:\/\//.test(url)) return toast("请填写以 http(s):// 开头的分享链接", false);
+    const btn = mask.querySelector("#sa_ok");
+    btn.disabled = true;
+    try {
+      const d = await adminApi("/records/share", {
+        method: "POST",
+        body: JSON.stringify({
+          brand_id: BRAND_ID,
+          share_url: url,
+          platform_code: mask.querySelector("#sa_platform").value,
+          query_str: mask.querySelector("#sa_query").value.trim(),
+        }),
+      });
+      mask.remove();
+      toast(`已登记（${d.record.share_thumb ? "已抓到缩略图" : "缩略图待采集"}），新增记录 ${d.record.id}`);
+      state.recPage = 1;
+      await renderRecords();
+    } catch (e) {
+      toast(`登记失败：${e.message}`, false);
+      btn.disabled = false;
+    }
+  };
+}
+
+/* 分享链接复制（文本）与缩略图复制（图片；跨域时退化为复制图片地址） */
+function copyShareText(txt) {
+  const done = () => toast("分享链接已复制");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done).catch(() => _copyFallback(txt, done));
+  } else _copyFallback(txt, done);
+}
+
+async function copyShareThumb(url) {
+  if (!url) { toast("该记录还没有缩略图，抓到后即可一键复制", false); return; }
+  try {
+    if (!navigator.clipboard || !window.ClipboardItem) throw new Error("clipboard unsupported");
+    let fetchUrl = url;
+    if ((fetchUrl || "").indexOf("/api/admin/records/") === 0 && TOKEN) {
+      fetchUrl += `${fetchUrl.includes("?") ? "&" : "?"}t=${encodeURIComponent(TOKEN)}&_=${Date.now()}`;
+    }
+    const resp = await fetch(fetchUrl, { mode: "cors" });
+    if (!resp.ok) throw new Error("fetch failed");
+    const blob = await resp.blob();
+    await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
+    toast("缩略图已复制，可直接粘贴");
+  } catch (e) {
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("图片跨域无法直接复制，已复制缩略图链接");
+    } catch (e2) {
+      toast("复制失败，请右键图片另存", false);
+    }
+  }
+}
+
+/* 缩略图补抓 / 手动填图：PATCH /records/{id}/share-thumb（url 空 = 服务端重新抓） */
+async function setShareThumb(id, url) {
+  try {
+    const d = await adminApi(`/records/${id}/share-thumb`, {
+      method: "PATCH",
+      body: JSON.stringify({ url: url || "" }),
+    });
+    const box = document.getElementById(`thumb_box_${id}`);
+    if (box) {
+      box.innerHTML = d.share_thumb
+        ? `<img src="${esc(shotSrc(d.share_thumb))}" alt="缩略图" title="点击放大查看" style="width:100%;height:100%;object-fit:cover;cursor:zoom-in" onclick="openImgLightbox(this.src)" onerror="this.style.display='none';this.parentNode.innerHTML='<span style=&quot;font-size:11px;color:#a78bfa&quot;>加载失败</span>'">`
+        : '<span style="font-size:11px;color:#a78bfa;text-align:center;line-height:1.5">缩略图占位<br>待采集</span>';
+    }
+    const hint = document.getElementById(`thumb_hint_${id}`);
+    if (hint) hint.textContent = d.share_thumb
+      ? (url ? "已手动填图，可一键复制" : "重新抓取成功，可一键复制")
+      : "服务端仍抓不到该页面的图片（AI 分享页多为浏览器渲染），请点「手动填图」贴图片直链";
+    if (d.share_thumb) toast("缩略图已更新");
+    else toast("仍未抓到图片，可手动填图", false);
+    return d;
+  } catch (e) {
+    toast(`缩略图更新失败：${e.message}`, false);
+  }
+}
+
+/* 抓取分享链接正文并填充记录（正文为空的分享记录可用） */
+async function fetchShareContent(id, btn) {
+  const rec = (state.records || []).find(y => y.id === id);
+  if (rec && (rec.answer_text || "").trim()
+      && !confirm(`该记录已有正文（${rec.answer_text.trim().length} 字，疑似抓取不完整）。重新抓取将覆盖现有正文，并重算品牌提及与情感判定，确定继续吗？`)) return;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "抓取中…（约 20 秒）";
+  try {
+    const d = await adminApi(`/records/${id}/fetch-share`, { method: "POST", body: JSON.stringify({ overwrite: true }) });
+    toast(`抓取成功：${d.chars} 字，识别 ${d.mentions} 处品牌提及${d.thumb ? "，缩略图已补" : ""}`);
+    // 预览弹窗已过时：关掉重开列表
+    document.querySelectorAll("div[style*='z-index: 90']").forEach(x => x.remove());
+    await renderRecords();
+  } catch (e) {
+    toast(`抓取失败：${e.message}`, false);
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function refreshShareThumb(id, btn) {
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "抓取中…";
+  await setShareThumb(id, "");
+  btn.disabled = false;
+  btn.textContent = old;
+}
+
+function toggleThumbInput(id) {
+  const row = document.getElementById(`thumb_input_${id}`);
+  if (row) row.style.display = row.style.display === "none" ? "flex" : "none";
+}
+
+async function saveShareThumb(id) {
+  const inp = document.getElementById(`thumb_url_${id}`);
+  const url = ((inp && inp.value) || "").trim();
+  if (!url) return toast("请先粘贴图片直链", false);
+  await setShareThumb(id, url);
 }
 
 /* 情感标签：悬停弹出三种取值的解释 */
-function sentTip(code) {
+function sentTip(code, judged) {
+  /* 未跑过 AI 情感打标的记录（如分享链接补填）：如实显示「未判定」，不冒充 neutral */
+  if (judged === 0 || judged === false || judged == null && code == null) {
+    return `<span class="sent-tip neutral">未判定<span class="sent-pop"><b>未判定</b>：该记录还没有经过 AI 情感打标。采集的记录会自动打标；分享链接补填的记录可在预览里点「AI 判定」补跑。</span></span>`;
+  }
   const c = (code || "neutral").toLowerCase();
   const map = {
     positive: "AI 对品牌持正面态度，如“是国产化替代的优选方案、性能领先”",
@@ -1990,7 +2340,89 @@ function sentTip(code) {
   return `<span class="sent-tip ${map[c] ? c : "neutral"}">${esc(c)}<span class="sent-pop"><b>${esc(c)}</b>：${map[c] || map.neutral}<br><br>取值：positive（正面）/ neutral（中立）/ negative（负面）</span></span>`;
 }
 
-/* 回答样本预览：居中弹窗展示品牌提及 / AI 回答原文 / 引用信源 */function previewRecord(id) {
+/* 缩略图地址：/api/admin/records/{id}/share-shot.png 需鉴权，<img> 带不了 Authorization 头，
+   这里统一拼 ?t= 令牌（后端 auth 对该路径允许 query 兜底） */
+function shotSrc(u) {
+  const url = u || "";
+  if (url.indexOf("/api/admin/records/") === 0 && TOKEN) {
+    return url + (url.indexOf("?") >= 0 ? "&" : "?") + "t=" + encodeURIComponent(TOKEN) + "&_=" + Date.now();
+  }
+  return url;
+}
+
+/* 图片放大查看：点缩略图弹出大图遮罩，点任意处关闭 */
+function openImgLightbox(src) {
+  if (!src) return;
+  const lb = document.createElement("div");
+  Object.assign(lb.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.78)", zIndex: "140",
+    display: "flex", alignItems: "center", justifyContent: "center", cursor: "zoom-out",
+  });
+  const im = new Image();
+  im.src = src;
+  Object.assign(im.style, {
+    maxWidth: "92vw", maxHeight: "88vh", borderRadius: "10px",
+    boxShadow: "0 24px 80px rgba(0,0,0,.5)", background: "#fff", objectFit: "contain",
+  });
+  lb.appendChild(im);
+  lb.onclick = () => lb.remove();
+  document.body.appendChild(lb);
+}
+
+/* 回答样本预览：居中弹窗展示品牌提及 / AI 回答原文 / 引用信源 *//* 预览里给没有分享链接的记录补填链接：PATCH /records/{id}/share-url（不新增记录） */
+async function saveShareUrl(id, btn) {
+  const inp = document.getElementById(`surl_${id}`);
+  const url = ((inp && inp.value) || "").trim();
+  if (!/^https?:\/\//.test(url)) {
+    toast("请填写以 http(s):// 开头的分享链接", false);
+    if (inp) inp.focus();
+    return;
+  }
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "保存中…（约 5 秒）";
+  try {
+    const d = await adminApi(`/records/${id}/share-url`, { method: "PATCH", body: JSON.stringify({ share_url: url }) });
+    const rec = (state.records || []).find(y => y.id === id);
+    if (rec) { rec.share_url = d.share_url; rec.share_thumb = d.share_thumb || ""; }
+    toast(d.share_thumb ? "分享链接已保存，缩略图已抓取" : "分享链接已保存（缩略图没抓到，可在预览里手动填图）");
+    document.querySelectorAll("div[style*='z-index: 90']").forEach(x => x.remove());
+    previewRecord(id);
+  } catch (e) {
+    toast(`保存失败：${e.message}`, false);
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+/* 疑似抓取不完整：正文过短、只剩搜索引导文案，或采集器/服务端标记为截断 */
+function stubAnswerInfo(r) {
+  const t = (r.answer_text || "").trim();
+  if (!t) return null; /* 空正文是分享占位记录，不算坏抓取 */
+  const core = t.split("\n")
+    .filter(line => !/^\s*(搜索|筛选|检索|思考|已搜索|正在搜索|参考|资料|来源|相关推荐|内容由|继续)/.test(line))
+    .join("").replace(/\s+/g, "");
+  if (r.is_complete === false) {
+    return { len: t.length, core: core.length, truncated: true };
+  }
+  return (t.length < 60 || core.length < 50) ? { len: t.length, core: core.length } : null;
+}
+
+/* 删除回答记录（仅超管）：级联删提及/引用/商品卡与本地截图，重算指标 */
+function delRecord(id) {
+  uiConfirm(`是否确定删除这条回答记录（${id}）？
+
+将一并删除它的品牌提及、引用信源、商品卡快照与对话截图，并重算该品牌指标，删除后不可恢复。`, {
+    title: "删除回答记录",
+    okText: "确定删除",
+    cancelText: "取消",
+    danger: true,
+  }).then(ok => {
+    if (ok) doAction(() => adminApi(`/records/${id}`, { method: "DELETE" }), "回答记录已删除");
+  });
+}
+
+function previewRecord(id) {
   const r = (state.records || []).find(y => y.id === id);
   if (!r) { toast("记录不存在", false); return; }
   const mentionRows = (r.mentions || []).map(x => `
@@ -2006,42 +2438,410 @@ function sentTip(code) {
       <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
       ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
     </div>`).join("") || '<div style="font-size:12px;color:#94a3b8">无引用信源</div>';
+  const platName = ({ doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
+    kimi: "Kimi", manus: "Manus", chatgpt: "ChatGPT", gemini: "Gemini" }[r.platform_code] || r.platform_code);
+  const platColor = ({ doubao: "#3d5afe", qwen: "#7c5cf7", deepseek: "#1e6fff", yuanbao: "#0052d9",
+    kimi: "#0f766e", manus: "#e11d48", chatgpt: "#10a37f", gemini: "#d97706" }[r.platform_code] || "#475569");
   const meta = [
-    `平台：${r.platform_code}`,
+    `平台：${platName}`,
     r.rank ? `排名：TOP ${r.rank}` : "",
     `提及：${r.mentioned ? "已提及" : "未提及"}`,
-    `情感：${r.sentiment || "neutral"}`,
+    `情感：<span id="pr_sent">${r.sentiment_judged ? esc(r.sentiment || "neutral") : "未判定"}</span>${(!r.sentiment_judged && (r.answer_text || "").trim()) ? ` <button class="btn" id="pr_relabel" style="padding:1px 8px;font-size:11px;margin-left:2px">AI 判定</button>` : ""}`,
+    stubAnswerInfo(r) ? `<span style="color:#b91c1c;font-weight:700">⚠ ${stubAnswerInfo(r).truncated ? "采集截断，待补采" : "疑似抓取不完整"}</span>` : "",
     `采集时间：${r.collected_at?.slice(0, 10) || "-"}`,
   ].filter(Boolean).join(" · ");
+  /* 分享链接记录：链接 + 缩略图（占位）+ 诊断（顺位/正面率/准确率/原因/预案） */
+  const isShare = !!(r.share_url || "");
+  const thumb = r.share_thumb || "";
+  /* 没有分享链接的记录：预览里直接补填（保存后自动抓缩略图，可继续抓正文/截图） */
+  const addShareSec = isShare ? "" : `
+    <div style="border:1px dashed #c4b5fd;background:#fcfaff;border-radius:10px;padding:12px 14px;margin-bottom:12px">
+      <div style="display:flex;align-items:center;gap:6px;margin-bottom:7px">
+        <b style="font-size:13px;color:#6d28d9">🔗 该记录还没有分享链接</b>
+        <span style="font-size:11px;color:#a78bfa">可在此直接补填</span>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <input id="surl_${r.id}" placeholder="粘贴这条回答的分享链接 https://…" style="flex:1;min-width:0;border:1px solid #ddd6fe;border-radius:8px;padding:7px 10px;font-size:12px;outline:none;background:#fff" onkeydown="if(event.key==='Enter')saveShareUrl('${r.id}', this.nextElementSibling)">
+        <button class="btn primary" style="padding:5px 12px;font-size:12px;flex-shrink:0" onclick="saveShareUrl('${r.id}', this)">保存链接</button>
+      </div>
+      <div style="font-size:11px;color:#94a3b8;margin-top:7px;line-height:1.6">链接只写在这条记录上，不会新增记录；保存后可抓缩略图、抓正文、做分享页诊断。</div>
+    </div>`;
+  const shareSec = !isShare ? "" : `
+    <div style="border:1px solid #ede9fe;background:#faf8ff;border-radius:10px;padding:12px 14px;margin-bottom:12px">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+        <b style="font-size:13px;color:#6d28d9">🔗 分享链接</b>
+        <span style="flex:1"></span>
+        <button class="btn" style="padding:3px 10px;font-size:12px" onclick="copyShareText('${esc(r.share_url).replace(/'/g, "&#39;")}')">一键复制链接</button>
+      </div>
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <div id="thumb_box_${r.id}" style="width:120px;height:80px;border:1px dashed #c4b5fd;border-radius:8px;overflow:hidden;background:#fff;flex-shrink:0;display:flex;align-items:center;justify-content:center">
+          ${thumb
+            ? `<img src="${esc(shotSrc(thumb))}" alt="缩略图" title="点击放大查看" style="width:100%;height:100%;object-fit:cover;cursor:zoom-in" onclick="openImgLightbox(this.src)" onerror="this.style.display='none';this.parentNode.innerHTML='<span style=&quot;font-size:11px;color:#a78bfa&quot;>加载失败</span>'">`
+            : '<span style="font-size:11px;color:#a78bfa;text-align:center;line-height:1.5">缩略图占位<br>待采集</span>'}
+        </div>
+        <div style="flex:1;min-width:0">
+          <div style="word-break:break-all;font-size:12px;color:#475569;margin-bottom:8px"><a href="${esc(r.share_url)}" target="_blank" rel="noopener" style="color:#7c3aed">${esc(r.share_url)}</a></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <button class="btn" style="padding:3px 10px;font-size:12px" onclick="copyShareThumb('${esc(thumb).replace(/'/g, "&#39;")}')">复制缩略图</button>
+            <button class="btn" style="padding:3px 10px;font-size:12px" onclick="toggleThumbInput('${r.id}')">手动填图</button>
+            ${(!(r.answer_text || "").trim() || stubAnswerInfo(r)) ? `<button class="btn primary" style="padding:3px 10px;font-size:12px" onclick="fetchShareContent('${r.id}', this)" title="打开分享页提取对话正文，自动解析品牌提及并重算指标${(r.answer_text || "").trim() ? "；将覆盖现有不完整正文" : ""}">📥 ${(r.answer_text || "").trim() ? "重新抓取正文" : "抓取正文并填充"}</button>` : ""}
+          </div>
+          <div id="thumb_input_${r.id}" style="display:none;gap:6px;margin-top:8px">
+            <input id="thumb_url_${r.id}" placeholder="粘贴图片直链 https://…" style="flex:1;min-width:0;border:1px solid #e2e8f0;border-radius:8px;padding:5px 9px;font-size:12px;outline:none" onkeydown="if(event.key==='Enter')saveShareThumb('${r.id}')">
+            <button class="btn primary" style="padding:3px 10px;font-size:12px" onclick="saveShareThumb('${r.id}')">确定</button>
+          </div>
+          <div id="thumb_hint_${r.id}" style="font-size:11px;color:#94a3b8;margin-top:6px;line-height:1.6">${thumb ? "抓到缩略图，可一键复制" : "豆包等 AI 分享页是浏览器渲染，服务端常抓不到图片；可点「手动填图」贴图片直链，或从分享页截图后传图床"}</div>
+        </div>
+      </div>
+    </div>
+    <div id="sd_box" style="margin-bottom:12px"><div style="font-size:12px;color:#94a3b8">📊 诊断生成中…</div></div>`;
   const mask = document.createElement("div");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
     zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
   });
   mask.innerHTML = `
-    <div style="width:760px;max-width:94vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px;max-height:90vh;display:flex;flex-direction:column">
+    <div style="width:720px;max-width:94vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px;max-height:90vh;display:flex;flex-direction:column">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px">
         <h3 style="margin:0;font-size:16px;line-height:1.5">${esc(r.query_str)}</h3>
         <button class="btn" id="prClose" style="flex-shrink:0">关闭</button>
       </div>
       <div style="font-size:12px;color:#64748b;margin-bottom:14px">${meta}</div>
+      ${addShareSec}
+      ${shareSec}
       <div style="overflow:auto;padding-right:4px">
-        <div style="font-size:13px;font-weight:700;margin-bottom:8px">品牌提及（${(r.mentions || []).length}）</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+          <div style="font-size:13px;font-weight:700">品牌提及（${(r.mentions || []).length}）</div>
+          <button class="btn" style="padding:3px 12px;font-size:12px" onclick="openAnswerDetail('${r.id}')">查看 AI 回答与信源 →</button>
+        </div>
         ${mentionRows}
-        <div style="font-size:13px;font-weight:700;margin:14px 0 8px">AI 回答原文</div>
-        <div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.8;white-space:pre-wrap;word-break:break-word;color:#334155;max-height:38vh;overflow:auto">${
-          r.answer_text ? esc(r.answer_text) : '<span style="color:#94a3b8">无回答正文</span>'
-        }</div>
-        <div style="font-size:13px;font-weight:700;margin:14px 0 8px">引用信源（${(r.citations || []).length}）</div>
-        ${citeRows}
       </div>
     </div>`;
   mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
   mask.querySelector("#prClose").addEventListener("click", () => mask.remove());
   document.body.appendChild(mask);
+  /* 未判定情感的记录（分享链接补填等）：手动补跑 AI 情感打标 */
+  const relBtn = mask.querySelector("#pr_relabel");
+  if (relBtn) relBtn.onclick = async () => {
+    relBtn.disabled = true;
+    relBtn.textContent = "判定中…";
+    try {
+      const d = await adminApi(`/records/${r.id}/relabel`, { method: "POST" });
+      const el = mask.querySelector("#pr_sent");
+      if (el) el.textContent = d.sentiment || "neutral";
+      relBtn.remove();
+      toast(`情感判定完成：${d.sentiment || "neutral"}`);
+      renderRecords();
+    } catch (e) {
+      toast(`判定失败：${e.message}`, false);
+      relBtn.disabled = false;
+      relBtn.textContent = "AI 判定";
+    }
+  };
+  /* 分享记录：异步拉取诊断（顺位/正面率/准确率/原因/预案） */
+  if (isShare) {
+    adminApi(`/records/${r.id}/share-diagnosis`).then(dg => {
+      const box = mask.querySelector("#sd_box");
+      if (!box) return;
+      const rate = v => (v == null
+        ? '<span style="color:#94a3b8;font-weight:400;font-size:13px">暂无数据</span>'
+        : `<b style="color:${v >= 80 ? "#16a34a" : "#dc2626"}">${v}%</b>`);
+      const mCard = (label, val, note) => `
+        <div style="flex:1;min-width:130px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px">
+          <div style="font-size:11px;color:#94a3b8">${label}</div>
+          <div style="font-size:16px;font-weight:700;margin-top:2px">${val}</div>
+          ${note ? `<div style="font-size:10px;color:#94a3b8;margin-top:3px;line-height:1.5">${note}</div>` : ""}
+        </div>`;
+      box.innerHTML = `
+        <b style="font-size:13px">📊 诊断</b>
+        <div style="display:flex;gap:8px;margin:8px 0;flex-wrap:wrap">
+          ${mCard("顺位排第几（目标 TOP3）", esc(dg.rank_text))}
+          ${mCard("正面率（目标 ≥80%）", rate(dg.positive_rate), `同提问 ${dg.sample_count} 条样本 · 提及 ${dg.mention_count} 条`)}
+          ${mCard("准确率（目标 ≥90%）", rate(dg.accuracy_rate), esc(dg.accuracy_note))}
+        </div>
+        ${(dg.fail_reasons || []).length ? `<div style="font-size:12px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不达标原因</b><br>${dg.fail_reasons.map(x => "· " + esc(x)).join("<br>")}</div>` : `<div style="font-size:12px;color:#15803d;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不达标原因</b><br>· 暂未发现不达标项</div>`}
+        ${(dg.sentiment_evidences || dg.negative_evidences || []).length ? `<div style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px;white-space:pre-line"><b>正负面情况</b><br>${(dg.sentiment_evidences || dg.negative_evidences).map(x => "· " + esc(x)).join("<br>")}</div>` : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>正负面情况</b><br>· 未发现明显负面表述${dg.sample_count ? "" : "（该提问暂无样本）"}</div>`}
+        ${(dg.accuracy_evidences || []).length ? `<div style="font-size:12px;color:#6d28d9;background:#f5f3ff;border:1px solid #ddd6fe;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px;white-space:pre-line"><b>准确性情况</b><br>${dg.accuracy_evidences.map(x => "· " + esc(x)).join("<br>")}</div>` : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>准确性情况</b><br>· 暂无人工/知识库核对结论</div>`}
+        <div style="font-size:12px;color:#1e40af;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;line-height:1.8"><b>怎么做（预案）</b><br>${dg.plans.map(x => "· " + esc(x)).join("<br>")}</div>`;
+    }).catch(e => {
+      const box = mask.querySelector("#sd_box");
+      if (box) box.innerHTML = `<div style="font-size:12px;color:#dc2626">诊断加载失败：${esc(e.message)}</div>`;
+    });
+  }
+}
+
+/* AI 回答 + 引用信源 独立弹窗（列表「AI 详情」按钮，渲染视图与前台一致） */
+function openAnswerDetail(id) {
+  const r = (state.records || []).find(y => y.id === id);
+  if (!r) { toast("记录不存在", false); return; }
+  const citeRows = (r.citations || []).map((x, i) => {
+    /* 是否提及：按本条记录的品牌提及名单（本品牌/竞品）匹配信源标题+链接 */
+    const hay = ((x.title || "") + " " + (x.url || "") + " " + (x.domain || "")).toLowerCase();
+    const hits = (r.mentions || []).filter(mm => mm.brand_name && hay.includes(mm.brand_name.toLowerCase()));
+    const menTag = hits.length
+      ? hits.map(mm => `<span class="tag ${mm.is_target ? "green" : ""}" style="margin-left:6px" title="按信源标题/链接中的品牌名匹配">${mm.is_target ? "提及本品牌" : "提及 " + esc(mm.brand_name)}</span>`).join("")
+      : '<span class="tag" style="margin-left:6px;background:#f1f5f9;color:#94a3b8">未提及</span>';
+    return `
+    <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
+      <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>${menTag}
+      <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
+      ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
+    </div>`;
+  }).join("") || '<div style="font-size:12px;color:#94a3b8">无引用信源</div>';
+  const platName = ({ doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
+    kimi: "Kimi", manus: "Manus", chatgpt: "ChatGPT", gemini: "Gemini" }[r.platform_code] || r.platform_code);
+  const platColor = ({ doubao: "#3d5afe", qwen: "#7c5cf7", deepseek: "#1e6fff", yuanbao: "#0052d9",
+    kimi: "#0f766e", manus: "#e11d48", chatgpt: "#10a37f", gemini: "#d97706" }[r.platform_code] || "#475569");
+  const meta = [
+    `平台：${platName}`,
+    r.rank ? `排名：TOP ${r.rank}` : "",
+    `提及：${r.mentioned ? "已提及" : "未提及"}`,
+    `采集时间：${r.collected_at?.slice(0, 10) || "-"}`,
+  ].filter(Boolean).join(" · ");
+  const stub = stubAnswerInfo(r);
+  const stubBanner = stub ? `
+        <div style="max-width:94%;margin:0 0 12px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;border-radius:10px;padding:10px 14px;font-size:12px;line-height:1.8">
+          <b>⚠️ ${stub.truncated ? "采集截断，待补采" : "疑似抓取不完整"}</b>：正文只有 ${stub.len} 字（去掉搜索引导行后净内容 ${stub.core} 字）${stub.truncated ? "，采集器未确认生成完成就返回了当前内容" : "，很可能只抓到了「搜索引导文案」"}。该记录不计入「当天已成功」，重新连接分享会自动补采；也可<b>删除该记录后重新补采</b>。
+        </div>` : "";
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.innerHTML = `
+    <div style="width:920px;max-width:96vw;background:#f0f2f5;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:14px 16px;max-height:92vh;display:flex;flex-direction:column">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-shrink:0">
+        <span style="font-size:12px;color:#64748b">${meta}</span>
+        <span style="flex:1"></span>
+        <button class="btn primary" id="adShot" style="padding:4px 12px;font-size:12px" title="把回答排版成一张长图，可放大查看或右键另存">📷 生成对话截图</button>
+        <button class="btn" id="adClose" style="padding:4px 12px;font-size:12px">关闭</button>
+      </div>
+      <div style="overflow:auto;padding:6px 8px 12px">
+        <style>
+          .artPrev h2,.artPrev h3,.artPrev h4,.artPrev h5 { margin:14px 0 8px; line-height:1.4; }
+          .artPrev h2 { font-size:16px; } .artPrev h3 { font-size:15px; } .artPrev h4,.artPrev h5 { font-size:14px; }
+          .artPrev p { margin:8px 0; } .artPrev ul,.artPrev ol { margin:8px 0; padding-left:22px; }
+          .artPrev li { margin:4px 0; } .artPrev blockquote {
+            margin:10px 0; padding:8px 12px; border-left:3px solid #c7d2fe; background:#f5f7ff;
+            color:#475569; border-radius:0 8px 8px 0; }
+          .artPrev code { background:#eef2f7; padding:1px 5px; border-radius:4px; font-size:12.5px; }
+          .artPrev a { color:#2563eb; } .artPrev hr { border:0; border-top:1px solid #e2e8f0; margin:14px 0; }
+          .artPrev table { border-collapse:collapse; margin:12px 0; width:100%; }
+          .artPrev th,.artPrev td { border:1px solid #e2e8f0; padding:7px 10px; font-size:12.5px; line-height:1.7; text-align:left; vertical-align:top; }
+          .artPrev th { background:#f8fafc; font-weight:700; }
+          .artPrev tr:nth-child(even) td { background:#fbfcfe; }
+        </style>
+        <div style="display:flex;justify-content:flex-end;margin:4px 0 18px">
+          <div style="max-width:78%;background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;padding:10px 16px;border-radius:14px 14px 4px 14px;font-size:14px;line-height:1.7;box-shadow:0 2px 8px rgba(79,110,247,.28);word-break:break-word">${esc(r.query_str)}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;margin:2px 0 6px 4px">
+          <span style="width:28px;height:28px;border-radius:9px;background:${platColor};color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;flex-shrink:0;box-shadow:0 2px 6px ${platColor}55">${esc(platName.slice(0, 2))}</span>
+          <span style="font-size:14px;font-weight:700;color:${platColor}">${esc(platName)}</span>
+        </div>
+        ${stubBanner}
+        <div style="max-width:94%;background:#fff;border-radius:4px 14px 14px 14px;box-shadow:0 1px 6px rgba(15,23,42,.08);overflow:hidden;${stub ? "border:2px solid #fca5a5" : ""}">
+          <div class="artPrev" style="padding:14px 18px;font-size:13.5px;line-height:1.85;color:#1e293b;max-height:52vh;overflow:auto">${r.answer_text ? mdToHtml(r.answer_text) : '<span style="color:#94a3b8">无回答正文</span>'}</div>
+        </div>
+        <div style="font-size:13px;font-weight:700;margin:20px 0 8px 2px">引用信源（${(r.citations || []).length}）</div>
+        <div style="max-width:94%">${citeRows}</div>
+      </div>
+    </div>`;
+  mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
+  mask.querySelector("#adClose").addEventListener("click", () => mask.remove());
+  /* 一键生成对话截图：把渲染好的回答 HTML 交给服务端排版截成长图 */
+  const shotBtn = mask.querySelector("#adShot");
+  shotBtn.onclick = async () => {
+    if (!r.answer_text || !r.answer_text.trim()) { toast("该记录没有回答正文，无法生成截图", false); return; }
+    shotBtn.disabled = true;
+    shotBtn.textContent = "生成中…（约几秒）";
+    try {
+      const d = await adminApi(`/records/${r.id}/answer-shot`, { method: "POST", body: JSON.stringify({ html: mdToHtml(r.answer_text), query: r.query_str, platform_label: platName }) });
+      toast("对话截图已生成");
+      openImgLightbox(shotSrc(d.url));
+    } catch (e) {
+      toast(`截图生成失败：${e.message}`, false);
+    } finally {
+      shotBtn.disabled = false;
+      shotBtn.textContent = "📷 生成对话截图";
+    }
+  };
+  document.body.appendChild(mask);
 }
 
 /* 引用数点击：弹窗分页展示该回答的引用信源列表（含采集日期） */
+let _ruleEd = null;
+
+async function openRuleEditor(adminId) {
+  let d;
+  try { d = await api("/api/admin/collect-rules"); }
+  catch (e) { toast("加载失败：" + e.message, false); return; }
+  const admins = d.admin_rules || [];
+  let targetId = 0;
+  if (d.is_super) {
+    targetId = adminId || (admins.length ? admins[0].admin_id : 1);
+  } else if (admins.length) {
+    targetId = admins[0].admin_id;
+  }
+  _ruleEd = { data: d, targetId, isSuper: !!d.is_super };
+  const mask = document.createElement("div");
+  mask.setAttribute("data-ruleedit", "1");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "92", display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
+  const rulesNow = () => {
+    const a = (d.admin_rules || []).find(x => x.admin_id === targetId);
+    return (a && a.rules) || [];
+  };
+  const uniRule = () => rulesNow().find(r => r.platform_code === "*") || {};
+  const rowHtml = r => `
+    <div data-rc="*" style="border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;background:#fff">
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12.5px">
+        <b style="min-width:86px;font-size:13px">通用平台</b>
+        <label>最短等待 <input data-k="w" type="number" min="0" max="180" step="0.5" value="${r.min_wait_secs || ""}" style="width:70px"> 秒</label>
+        <label>稳定窗 <input data-k="s" type="number" min="0" max="60" step="0.5" value="${r.stable_secs || ""}" style="width:70px"> 秒</label>
+        <label>最小正文 <input data-k="c" type="number" min="0" max="5000" value="${r.min_answer_chars || ""}" style="width:74px"> 字</label>
+        <label style="display:inline-flex;align-items:center;gap:4px"><input data-k="skip" type="checkbox" ${r.skip_today === false ? "" : "checked"}> 当天已采则跳过</label>
+        <span style="color:#94a3b8;font-size:11.5px">留空 = 跟随各平台默认</span>
+      </div>
+      <textarea data-k="rem" maxlength="200" rows="10" placeholder="补充要求（选填，最多 200 字，对所有平台生效）"
+        style="width:100%;box-sizing:border-box;margin-top:10px;font-size:12.5px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-family:inherit">${esc(r.remark || "")}</textarea>
+    </div>`;
+  const bodyHtml = () => rowHtml(uniRule());
+  const initSnap = () => {
+    const snap = {};
+    mask.querySelectorAll("[data-rc]").forEach(row => {
+      const g = k => row.querySelector(`[data-k="${k}"]`);
+      snap[row.dataset.rc] = {
+        w: g("w").value === "" ? 0 : parseFloat(g("w").value),
+        s: g("s").value === "" ? 0 : parseFloat(g("s").value),
+        c: g("c").value === "" ? 0 : parseInt(g("c").value, 10),
+        skip: g("skip").checked,
+        rem: g("rem").value.trim(),
+      };
+    });
+    return snap;
+  };
+  const superBar = d.is_super ? `
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px">
+      <b>编辑对象：</b>
+      <select id="ruleEdAdmin" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px">
+        ${((d.admins && d.admins.length) ? d.admins : (admins.length ? admins : [{ admin_id: 1, admin_name: "admin" }])).map(a =>
+          `<option value="${a.admin_id}" ${a.admin_id === targetId ? "selected" : ""}>${esc(a.admin_name)}${a.admin_id === 1 ? "（超管）" : ""}</option>`).join("")}
+      </select>
+      <span style="color:#94a3b8;font-size:12px">切换后可编辑对应管理员的规则</span>
+    </div>` : "";
+  mask.innerHTML = `
+    <div style="background:#f8fafc;border-radius:14px;width:min(880px,94vw);min-height:min(620px,86vh);max-height:88vh;overflow:auto;padding:24px 26px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+        <b style="font-size:16px">⚙ 自定义采集规则${d.is_super ? "" : "（本人名下）"}</b>
+        <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-ruleedit]').remove()">关闭</button>
+      </div>
+      <p style="font-size:12px;color:#64748b;margin:0 0 10px">通用平台规则：一份参数对所有平台统一生效；数值留空 = 跟随各平台默认。规则按「分配采集分享创建人」生效：谁创建的分享，采集时就用谁的参数。</p>
+      ${superBar}
+      <div id="ruleEdRows">${bodyHtml()}</div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:4px">
+        <button class="btn" id="ruleEdSave" style="background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;border:none;padding:8px 22px;border-radius:10px;font-weight:600">保存修改</button>
+        <span id="ruleEdMsg" style="font-size:12.5px;color:#64748b"></span>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelectorAll("[data-rc]").forEach(row => { row._iv = null; });
+  let snap = initSnap();
+  const rebind = () => {
+    mask.querySelector("#ruleEdRows").innerHTML = bodyHtml();
+    snap = initSnap();
+  };
+  const sel = mask.querySelector("#ruleEdAdmin");
+  if (sel) sel.addEventListener("change", () => {
+    _ruleEd.targetId = parseInt(sel.value, 10) || 1;
+    rebind();
+  });
+  mask.querySelector("#ruleEdSave").addEventListener("click", async () => {
+    const msg = mask.querySelector("#ruleEdMsg");
+    const btn = mask.querySelector("#ruleEdSave");
+    let n = 0; const errs = [];
+    btn.disabled = true; msg.textContent = "保存中…"; msg.style.color = "#64748b";
+    for (const row of mask.querySelectorAll("[data-rc]")) {
+      const code = row.dataset.rc;
+      const g = k => row.querySelector(`[data-k="${k}"]`);
+      const w = g("w").value === "" ? 0 : parseFloat(g("w").value);
+      const s = g("s").value === "" ? 0 : parseFloat(g("s").value);
+      const c = g("c").value === "" ? 0 : parseInt(g("c").value, 10);
+      const skip = g("skip").checked;
+      const rem = g("rem").value.trim();
+      const iv = snap[code] || {};
+      const changed = (w || 0) !== (iv.w || 0) || (s || 0) !== (iv.s || 0) || (c || 0) !== (iv.c || 0)
+        || skip !== iv.skip || rem !== (iv.rem || "");
+      if (!changed) continue;
+      const body = { platform_code: code, min_wait_secs: w, stable_secs: s, min_answer_chars: c, skip_today: skip, remark: rem };
+      if (_ruleEd.isSuper && _ruleEd.targetId) body.admin_id = _ruleEd.targetId;
+      try { await api("/api/admin/collect-rules", { method: "PUT", body: JSON.stringify(body) }); n++; }
+      catch (e) { errs.push(String(e.message || e).slice(0, 80)); }
+    }
+    btn.disabled = false;
+    if (errs.length) { msg.innerHTML = `<span style="color:#b91c1c">失败 ${errs.length} 项：${esc(errs.join("；"))}</span>`; }
+    else if (n) { msg.innerHTML = `<span style="color:#15803d">已保存，对之后创建的分配采集立即生效</span>`; snap = initSnap(); }
+    else { msg.textContent = "没有改动"; }
+  });
+}
+
+async function openCollectRules() {
+  let d;
+  try { d = await api("/api/admin/collect-rules"); }
+  catch (e) { toast("加载失败：" + e.message, false); return; }
+  const mask = document.createElement("div");
+  mask.setAttribute("data-rulemask", "1");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
+  const ruleRows = (d.global_rules || []).map((g, i) => `
+    <div style="display:flex;gap:10px;padding:9px 0;${i ? "border-top:1px solid #f1f5f9" : ""}">
+      <b style="min-width:82px;font-size:13px;color:#0f766e">${esc(g.title)}</b>
+      <span style="flex:1;font-size:12.5px;color:#475569;line-height:1.7">${esc(g.desc)}</span>
+    </div>`).join("");
+  const fmtNum = (v, unit, zeroTxt) => v ? v + " " + unit : '<span style="color:#94a3b8">' + zeroTxt + '</span>';
+  const platRows = (d.platforms || []).map(p => `
+    <tr>
+      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9;font-weight:600">${esc(p.name)}${p.overridden ? ' <span class="tag green" style="font-size:11px">已自定义</span>' : ""}</td>
+      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9">${fmtNum(p.eff_min_wait_secs, "秒", "无")}${p.overridden && p.eff_min_wait_secs != p.min_wait_secs ? `<span style="color:#94a3b8;font-size:11px">（默认 ${p.min_wait_secs || 0}）</span>` : ""}</td>
+      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9">${p.eff_stable_secs} 秒${p.overridden && p.eff_stable_secs != p.stable_secs ? `<span style="color:#94a3b8;font-size:11px">（默认 ${p.stable_secs}）</span>` : ""}</td>
+      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9">${fmtNum(p.eff_min_answer_chars, "字", "不限制")}${p.overridden && p.eff_min_answer_chars != p.min_answer_chars ? `<span style="color:#94a3b8;font-size:11px">（默认 ${p.min_answer_chars || 0}）</span>` : ""}</td>
+    </tr>`).join("");
+  const bindRows = (d.bindings || []).map(b => `
+    <div style="display:flex;gap:12px;align-items:flex-start;padding:9px 0;border-bottom:1px solid #f1f5f9">
+      <b style="min-width:120px;font-size:13px">${esc(b.admin_name)}${b.admin_id === 1 ? ' <span class="tag green">超管</span>' : ""}</b>
+      <div style="flex:1;display:flex;gap:6px;flex-wrap:wrap">
+        ${(b.items || []).map(it => `<span class="tag" style="font-size:12px">${esc(it.platform_name || it.platform)}：${it.count} 条（最近 ${esc((it.last_at || "").slice(0, 10) || "-")}）</span>`).join("") || '<span style="color:#94a3b8;font-size:12px">暂无采集记录</span>'}
+      </div>
+    </div>`).join("") || '<p style="font-size:12px;color:#94a3b8">暂无绑定数据</p>';
+  mask.innerHTML = `
+    <div style="background:#fff;border-radius:14px;width:min(740px,92vw);max-height:86vh;overflow:auto;padding:20px 22px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+        <b style="font-size:16px">📋 AI采集规则（只读）</b>
+        <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-rulemask]').remove()">关闭</button>
+      </div>
+      <p style="font-size:12px;color:#64748b;margin:0 0 12px">以下为系统当前实际生效的采集规则；${d.is_super ? "你以超管身份查看全部管理员的采集绑定" : "仅展示你名下的采集绑定"}。规则可通过「⚙ 自定义采集规则」按钮修改（MCP 仅可查看，无修改权限）。</p>
+      <div style="border:1px solid #e2e8f0;border-radius:10px;padding:4px 14px;margin-bottom:14px">${ruleRows}</div>
+      <div style="font-size:13px;font-weight:700;margin-bottom:6px">平台等待参数（浏览器拟人化通道）</div>
+      <table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-bottom:14px">
+        <tr style="color:#64748b;text-align:left">
+          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">平台</th>
+          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">最短等待</th>
+          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">稳定窗</th>
+          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">最小正文字数</th>
+        </tr>${platRows}
+      </table>
+      <p style="font-size:11.5px;color:#94a3b8;margin:-6px 0 12px">其余平台（DeepSeek / Kimi / ChatGPT / Gemini / Manus 等）经分享链接解析通道采集，无浏览器等待参数。</p>
+      <div style="font-size:13px;font-weight:700;margin-bottom:2px">管理员绑定（按采集记录归属统计）</div>
+      <div>${bindRows}</div>
+    </div>`;
+  document.body.appendChild(mask);
+}
+
 function openCitationsModal(id) {
   const r = (state.records || []).find(y => y.id === id);
   if (!r) { toast("记录不存在", false); return; }
@@ -2106,7 +2906,7 @@ const LINK_STATUS_MAP = {
   unreachable: ["无法访问", "red"], blocked: ["反爬拦截", "amber"],
 };
 const ART_ORIGIN_MAP = { ai: "AI 生成", local: "本地导入", published: "外部发布" };
-const artState = { tab: "all", q: "" };
+const artState = { tab: "all", q: "", queryId: null, queryStr: "" };
 
 function artStateTag(s) {
   const m = ART_STATE_MAP[s] || [s || "未知", "gray"];
@@ -2120,15 +2920,16 @@ function scoreBadge(score, reason) {
   return `<span class="tag ${cls}" style="cursor:default"${reason ? ` title="${esc(reason)}"` : ""}>📝 ${n} 分</span>`;
 }
 
-async function scoreArticle(id) {
+const SCORE_LOCK_THRESHOLD = 93;   // 评分锁定线：评分 > 93 的文章锁定，不允许普通重评
+async function scoreArticle(id, force = false) {
   if (window.__scoringArticle) { toast("已有评分在进行中，请等它结束后再试", false); return; }
   const ok = await uiConfirm("AI 将按核验标准对该文章重新评分，约需 10–60 秒，结果会覆盖当前分数。确定开始吗？",
-    { title: "AI 重新评分", okText: "开始评分" });
+    { title: force ? "超管强制重评" : "AI 重新评分", okText: force ? "强制重评" : "开始评分" });
   if (!ok) return;
   window.__scoringArticle = true;
   const st = stickyToast("📝 正在按核验标准评分，约需 10–60 秒，请勿刷新或关闭页面…");
   try {
-    const r = await adminApi(`/articles/${id}/score`, { method: "POST" });
+    const r = await adminApi(`/articles/${id}/score${force ? "?force=1" : ""}`, { method: "POST" });
     toast(`AI 评分：${r.score} 分 —— ${r.reason || "无评分说明"}`, r.score >= 90);
     renderArticles();
   } catch (e) {
@@ -2137,6 +2938,83 @@ async function scoreArticle(id) {
     window.__scoringArticle = false;
     st.remove();
   }
+}
+/* 超管强制重评（>93 分锁定的文章） */
+async function forceRescore(id, score) {
+  const ok = await uiConfirm(`该文章当前 ${score} 分（超过 ${SCORE_LOCK_THRESHOLD} 分已锁定评分）。强制重评会用新分数覆盖旧分数，确定继续吗？`,
+    { title: "超管强制重评", okText: "强制重评" });
+  if (ok) scoreArticle(id, true);
+}
+
+/* ---------------- 归属划归（仅超管；风格画像点击归属=选择管理员查看其画像） ---------------- */
+function ownerTag(kind, obj, readonly, clickAction) {
+  const name = obj.owner_admin_name || "";
+  const inner = name
+    ? `<span class="tag blue" style="background:#eff6ff">${esc(name)}</span>`
+    : `<span style="color:#94a3b8">—</span>`;
+  if (readonly === "locked" && ME && ME.is_super)
+    return `<span title="点击选择管理员，查看他的风格画像（只读）" style="cursor:pointer;border-bottom:1px dashed #c7d2fe"
+      onclick="event.stopPropagation();${clickAction || "spPickOwner()"}">${inner}</span>`;
+  if (readonly || !(ME && ME.is_super)) return inner;
+  return `<span title="点击划归给其他管理员" style="cursor:pointer;border-bottom:1px dashed #c7d2fe"
+    onclick="event.stopPropagation();assignOwner('${kind}','${obj.id}','${esc(name).replace(/'/g, "&#39;")}')">${inner}</span>`;
+}
+
+async function assignOwner(kind, id, curName) {
+  if (!ME || !ME.is_super) return toast("只有超级管理员可以划归归属", false);
+  // 归属划归：仅内容管理/知识库支持；风格画像归属固定（创建人所有），超管只能代改内容
+  const meta = {
+    article: { noun: "该文章", view: "内容管理", path: "articles", refresh: () => renderArticles() },
+    material: { noun: "该素材", view: "知识库", path: "materials", refresh: () => renderKnowledge() },
+  }[kind];
+  if (!meta) return toast("该内容不支持划归归属", false);
+  let admins = [];
+  try {
+    admins = (await adminApi("/managers")).list || [];
+  } catch (e) {
+    return toast(`读取管理员列表失败：${e.message}`, false);
+  }
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "115",
+    display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  const opt = (label, adminId, active) =>
+    `<option value="${adminId}"${active ? " selected" : ""}>${esc(label)}</option>`;
+  mask.innerHTML = `
+    <div style="width:420px;max-width:92vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:20px 22px;box-sizing:border-box">
+      <b style="font-size:15px">划归归属</b>
+      <div style="font-size:12px;color:#64748b;margin:6px 0 14px;line-height:1.6">
+        ${meta.hint ? esc(meta.hint) : `选择一个管理员，${meta.noun}之后只出现在他的「${meta.view}」里。`}
+        当前归属：<b>${esc(curName || "未归属")}</b>
+      </div>
+      <select id="owPick" style="width:100%;box-sizing:border-box;padding:9px 12px;border-radius:9px;border:1px solid #e5e9f2;
+        font-size:13px;background:#fff;color:#1e293b;outline:none">
+        ${opt("未归属（公共，大家都能看到）", 0, !curName)}
+        ${admins.map(a => opt(`${a.username}${a.is_super ? "（超管）" : ""}`, a.id, a.username === curName)).join("")}
+      </select>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+        <button class="btn" id="owClose">取消</button>
+        <button class="btn primary" id="owOk">确定</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
+  mask.querySelector("#owClose").onclick = () => mask.remove();
+  mask.querySelector("#owOk").onclick = async () => {
+    const uid = Number(mask.querySelector("#owPick").value);
+    try {
+      await adminApi(meta.url ? meta.url() : `/${meta.path}/${id}/owner`, {
+        method: "PATCH",
+        body: JSON.stringify({ admin_id: uid }),
+      });
+      mask.remove();
+      toast("归属已更新");
+      meta.refresh();
+    } catch (e) {
+      toast(`划归失败：${e.message}`, false);
+    }
+  };
 }
 
 async function renderArticles() {
@@ -2152,6 +3030,13 @@ async function renderArticles() {
     else if (t !== "all") list = list.filter(a => (a.article_state || "draft") === t);
   }
   if (artState.q) list = list.filter(a => (a.title || "").includes(artState.q));
+  if (artState.queryId) list = list.filter(a => a.query_id === artState.queryId);
+  const queryChip = artState.queryId
+    ? `<span class="tag blue" style="display:inline-flex;align-items:center;gap:6px;max-width:320px">
+         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="只显示关联该提问的文章">🔗 ${esc(artState.queryStr || "该提问")}</span>
+         <span style="cursor:pointer;font-weight:700" title="清除提问过滤" onclick="clearArticleQueryFilter()">✕</span>
+       </span>`
+    : "";
 
   let ranking = [];
   try {
@@ -2173,6 +3058,7 @@ async function renderArticles() {
   const cards = list.map(a => {
     const st = a.article_state || "draft";
     const gen = st === "generating";
+    const scoreLocked = a.quality_score != null && a.quality_score > SCORE_LOCK_THRESHOLD;
     const tr = a.track || { platforms: [], link_count: 0, ok_count: 0, mention_count: 0 };
     const plats = tr.platforms || [];
     const refs = a.ref_count_actual || 0;
@@ -2191,16 +3077,20 @@ async function renderArticles() {
           ${esc(a.summary || (a.content ? (a.content.length > 120 ? a.content.slice(0, 120) + "…" : a.content) : "暂无内容，点击「查看」补录或生成"))}
         </div>
         <div style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:11px;color:#94a3b8">
-          <span>yinfan</span><span>${esc((a.created_at || "").slice(0, 10))}</span>
-          ${a.publish_url ? `<span class="code" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.publish_url)}</span>` : ""}
+          <span title="归属管理员（MCP 生成 = 令牌所属管理员；超管点击可划归）">归属：${ownerTag("article", a)}</span>
+          <span>${esc((a.created_at || "").slice(0, 10))}</span>
+          ${a.publish_url ? `<a class="code" href="${esc(a.publish_url)}" target="_blank" rel="noopener" title="点击打开追踪链接" onclick="event.stopPropagation()" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none">${esc(a.publish_url)}</a>
+          <a href="javascript:void(0)" title="复制链接" data-u="${esc(a.publish_url)}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>` : ""}
           ${tr.link_count ? `<span title="最近检测：${esc(tr.last_checked_at || "未检测")}">监控 ${tr.ok_count}/${tr.link_count} 可达 · ${tr.mention_count} 命中品牌</span>` : ""}
           <span style="flex:1"></span>
           ${st === "deprecated"
             ? rowBtn("查看", `showArticleDetail('${a.id}')`) +
               rowBtn("恢复", `restoreArticle('${a.id}')`)
-            : (a.quality_score != null
-                ? `<button class="btn" style="padding:4px 9px;font-size:12px" title="AI 评分：${a.quality_score} 分 —— ${esc(a.quality_reason || "无评分依据")}（悬停即依据，点「评分」可重新评分）" onclick="event.stopPropagation();scoreArticle('${a.id}')">评分</button>`
-                : rowBtn("评分", `scoreArticle('${a.id}')`)) +
+            : (scoreLocked
+                ? `<button class="btn" style="padding:4px 9px;font-size:12px;opacity:.6" title="已达 ${a.quality_score} 分（超过 ${SCORE_LOCK_THRESHOLD} 分自动锁定评分）${ME.is_super ? "，超管点击可强制重评" : ""}" onclick="event.stopPropagation();${ME.is_super ? `forceRescore('${a.id}',${a.quality_score})` : `toast('该文章 ${a.quality_score} 分已锁定（超过 ${SCORE_LOCK_THRESHOLD} 分），不允许重新评分', false)`}">🔒 ${a.quality_score} 分已锁定</button>`
+                : (a.quality_score != null
+                    ? `<button class="btn" style="padding:4px 9px;font-size:12px" title="AI 评分：${a.quality_score} 分 —— ${esc(a.quality_reason || "无评分依据")}（悬停即依据，点「评分」可重新评分）" onclick="event.stopPropagation();scoreArticle('${a.id}')">评分</button>`
+                    : rowBtn("评分", `scoreArticle('${a.id}')`))) +
               rowBtn("查看", `showArticleDetail('${a.id}')`) +
               rowBtn("弃用", `deprecateArticle('${a.id}','${esc(a.title).replace(/'/g, "&#39;")}')`)}
         </div>
@@ -2213,14 +3103,15 @@ async function renderArticles() {
         ${rowBtn(plats.length ? "关联文章链接" : "+ 关联链接", `openArticleLinksModal('${a.id}')`)}
       </div>
     </div>`;
-  }).join("") || '<div class="card" style="padding:30px;text-align:center;color:#94a3b8">暂无文章 —— 点右上角「＋ 文章」开始创建。</div>';
+  }).join("") || '<div class="card" style="padding:30px;text-align:center;color:#94a3b8">' + (artState.queryId ? "该提问下暂无关联文章 —— 点右上角「＋ 文章」创建，或在文章编辑里关联此提问。" : '暂无文章 —— 点右上角「＋ 文章」开始创建。') + '</div>';
 
   document.getElementById("app").innerHTML = `
-    ${viewHead("内容管理", "文章生成、发布、追踪全链路", rowBtn("核验标准", "openVerifyStandard()") + rowBtn("＋ 文章", "openArticleCreateModal()", "primary") + rowBtn("批量导入", "toast('批量导入为演示占位，后续接入')"))}
+    ${viewHead("内容管理", "文章生成、发布、追踪全链路", rowBtn("参考格式", "openArticleFormat()") + rowBtn("核验标准", "openVerifyStandard()") + rowBtn("＋ 文章", "openArticleCreateModal()", "primary") + rowBtn("批量导入", "toast('批量导入为演示占位，后续接入')"))}
     <div style="display:flex;gap:4px;margin:14px 0 4px;flex-wrap:wrap" id="artTabs">${tabs}</div>
     <div style="display:flex;gap:10px;margin:10px 0 14px;align-items:center">
       <input type="text" id="artSearch" placeholder="搜索文章标题…" value="${esc(artState.q)}"
         style="width:260px;border:1px solid #e2e8f0;border-radius:8px;padding:7px 12px;font-size:13px">
+      ${queryChip}
       <span style="font-size:12px;color:#94a3b8">共 ${list.length} 篇</span>
     </div>
     <div style="display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:16px;align-items:start">
@@ -2290,7 +3181,7 @@ async function openArticleLinksModal(articleId) {
         return `<div style="border:1px solid #eef2f7;border-radius:10px;padding:10px 12px;margin-bottom:8px">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <span class="tag blue" style="cursor:default">${esc(l.platform_name || "未知平台")}</span>
-            <span class="code" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.url)}</span>
+            <a class="code" href="${esc(l.url)}" target="_blank" rel="noopener" title="点击打开" onclick="event.stopPropagation()" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none">${esc(l.url)}</a>
             <span class="tag ${sm[1]}">${sm[0]}</span>
             ${l.brand_mention ? '<span class="tag green" style="cursor:default">命中品牌名</span>' : ""}
           </div>
@@ -2349,6 +3240,117 @@ async function openArticleLinksModal(articleId) {
   await refresh();
 }
 
+/* 剪贴板：纯文本复制（带 execCommand 兜底） */
+async function copyPlain(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.cssText = "position:fixed;left:-9999px";
+  document.body.appendChild(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+  ta.remove(); return ok;
+}
+
+/* 剪贴板：富文本复制（text/html + text/plain 双格式；公众号/头条编辑器粘贴保留排版） */
+async function copyRichHtml(html, plain) {
+  const text = plain != null ? plain : html.replace(/<[^>]+>/g, "");
+  if (navigator.clipboard && window.ClipboardItem && window.isSecureContext) {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({
+        "text/html": new Blob([html], { type: "text/html" }),
+        "text/plain": new Blob([text], { type: "text/plain" }),
+      })]);
+      return true;
+    } catch (e) {}
+  }
+  const div = document.createElement("div");
+  div.contentEditable = "true"; div.style.cssText = "position:fixed;left:-9999px";
+  div.innerHTML = html;
+  document.body.appendChild(div);
+  const range = document.createRange(); range.selectNodeContents(div);
+  const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range);
+  let ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+  sel.removeAllRanges(); div.remove(); return ok;
+}
+
+/* 轻量 Markdown → HTML（文章预览/复制用）：标题、引用（连续行合并）、有序/无序列表、
+   分割线、加粗/斜体/行内代码/链接；其余按段落。不引入外部库。 */
+function mdToHtml(src) {
+  const escHtml = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const inline = s => escHtml(s)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\*([^*\n]+)\*/g, "<i>$1</i>")
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const lines = String(src || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let list = null, bq = null;   // list: "ul"|"ol"|null；bq: 引用块行缓冲
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  const closeBq = () => { if (bq) { out.push(`<blockquote>${bq.map(inline).join("<br>")}</blockquote>`); bq = null; } };
+  for (let li = 0; li < lines.length; li++) {
+    const raw = lines[li];
+    const t = raw.trim();
+    let m;
+    if (!t) { closeList(); closeBq(); continue; }
+    if ((m = t.match(/^(#{1,6})\s+(.+)$/))) {
+      closeList(); closeBq();
+      const lv = Math.min(m[1].length + 1, 6);
+      out.push(`<h${lv}>${inline(m[2])}</h${lv}>`);
+      continue;
+    }
+    if (/^(-{3,}|\*{3,})$/.test(t)) { closeList(); closeBq(); out.push("<hr>"); continue; }
+    if ((m = t.match(/^>\s?(.*)$/))) { closeList(); bq = bq || []; bq.push(m[1]); continue; }
+    /* Markdown 表格块：连续以 | 开头的行，第二行为 |---|---| 分隔 */
+    if (t.startsWith("|") && li + 1 < lines.length && /^\|[\s:|-]+$/.test(lines[li + 1].trim())) {
+      closeList(); closeBq();
+      const rows = [];
+      let k = li;
+      while (k < lines.length && lines[k].trim().startsWith("|")) { rows.push(lines[k].trim()); k++; }
+      const cells = r => r.replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      const isSep = r => cells(r).every(c => c === "" || /^:?-{2,}:?$/.test(c));
+      const bodyRows = rows.filter(r => !isSep(r));
+      if (bodyRows.length) {
+        let html = "<table><thead><tr>" + cells(bodyRows[0]).map(c => `<th>${inline(c)}</th>`).join("") + "</tr></thead><tbody>";
+        for (const r of bodyRows.slice(1)) html += "<tr>" + cells(r).map(c => `<td>${inline(c)}</td>`).join("") + "</tr>";
+        html += "</tbody></table>";
+        out.push(html);
+      }
+      li = k - 1;
+      continue;
+    }
+    closeBq();
+    if ((m = t.match(/^[-*+]\s+(.+)$/))) {
+      if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; }
+      out.push(`<li>${inline(m[1])}</li>`); continue;
+    }
+    if ((m = t.match(/^\d+[.、)]\s+(.+)$/))) {
+      if (list !== "ol") { closeList(); out.push("<ol>"); list = "ol"; }
+      out.push(`<li>${inline(m[1])}</li>`); continue;
+    }
+    closeList();
+    out.push(`<p>${inline(t)}</p>`);
+  }
+  closeList(); closeBq();
+  return out.join("\n");
+}
+
+/* 用户提问页点提问标题 → 内容管理只看该提问关联的文章 */
+function clearArticleQueryFilter() {
+  artState.queryId = null;
+  artState.queryStr = "";
+  renderArticles();
+}
+async function goQueryArticles(promptId) {
+  const p = (state.prompts || []).find(x => x.id === promptId)
+    || (state.recordPrompts || []).find(x => x.id === promptId);
+  artState.tab = "all";
+  artState.q = "";
+  artState.queryId = promptId;
+  artState.queryStr = p ? (p.query_str || "") : "";
+  await switchView("articles");
+}
+
 /* 文章详情弹窗：正文 + 状态切换 + 摘要/链接编辑 */
 /* 概览「引用文章排行」点标题 → 进内容管理；系统内登记过的文章直接打开详情，
    未登记的按标题自动搜索过滤，方便定位 */
@@ -2382,7 +3384,7 @@ async function showArticleDetail(id) {
   mask.innerHTML = `
     <div style="background:#fff;border-radius:14px;width:min(760px,92vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden">
       <div style="display:flex;align-items:center;gap:8px;padding:16px 20px;border-bottom:1px solid #f1f5f9">
-        <b style="font-size:15px;flex:1">${esc(a.title)}</b>
+        <b id="artDetailTitle" style="font-size:15px;flex:1;cursor:pointer" title="点击复制标题">${esc(a.title)}</b>
         <button class="btn" id="artDetailClose">关闭</button>
       </div>
       <div style="padding:16px 20px;overflow-y:auto">
@@ -2420,12 +3422,31 @@ async function showArticleDetail(id) {
           <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">摘要</div>
           <textarea id="art_summary" rows="2" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">${esc(a.summary || "")}</textarea>
         </div>
+        <style>
+          .artPrev h2,.artPrev h3,.artPrev h4,.artPrev h5 { margin:14px 0 8px; line-height:1.4; }
+          .artPrev h2 { font-size:16px; } .artPrev h3 { font-size:15px; } .artPrev h4,.artPrev h5 { font-size:14px; }
+          .artPrev p { margin:8px 0; } .artPrev ul,.artPrev ol { margin:8px 0; padding-left:22px; }
+          .artPrev li { margin:4px 0; } .artPrev blockquote {
+            margin:10px 0; padding:8px 12px; border-left:3px solid #c7d2fe; background:#f5f7ff;
+            color:#475569; border-radius:0 8px 8px 0; }
+          .artPrev code { background:#eef2f7; padding:1px 5px; border-radius:4px; font-size:12.5px; }
+          .artPrev a { color:#2563eb; } .artPrev hr { border:0; border-top:1px solid #e2e8f0; margin:14px 0; }
+        </style>
         <div style="margin-bottom:14px">
-          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">正文（${(a.content || "").length} 字）</div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+            <div style="font-size:11px;color:#94a3b8;flex:1">正文（${(a.content || "").length} 字）</div>
+            <div style="display:flex;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden">
+              <button type="button" id="artMdTabEdit" style="border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:#fff;color:#64748b">编辑</button>
+              <button type="button" id="artMdTabPrev" style="border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:#4f6ef7;color:#fff">HTML 预览</button>
+            </div>
+          </div>
           <textarea id="art_content" rows="12" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${esc(a.content || "")}</textarea>
+          <div id="art_content_prev" class="artPrev" style="border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;font-size:13.5px;line-height:1.85;color:#1e293b;max-height:420px;overflow-y:auto;background:#fafbfc"></div>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
           <button class="btn primary" id="artDetailSave">保存修改</button>
+          <button class="btn" id="artDetailCopy" title="以富文本（HTML）复制正文，可直接粘贴到公众号等编辑器">复制正文</button>
+          <button class="btn" id="artDetailCopyHtml" title="复制渲染后的 HTML 源码全文（纯文本）">复制 HTML</button>
           <span id="artDetailMsg" style="font-size:12px"></span>
         </div>
       </div>
@@ -2444,6 +3465,35 @@ async function showArticleDetail(id) {
   const syncArtPlatOther = () => { artPlatOther.style.display = artPlatSel.value === "other" ? "block" : "none"; };
   artPlatSel.onchange = syncArtPlatOther;
   syncArtPlatOther();
+  /* 标题点击复制 */
+  mask.querySelector("#artDetailTitle").onclick = async () => {
+    (await copyPlain(a.title)) ? toast("标题已复制") : toast("复制失败，请手动复制", false);
+  };
+  /* 正文 编辑 / HTML 预览 切换（默认预览） */
+  const artTa = mask.querySelector("#art_content");
+  const artPrev = mask.querySelector("#art_content_prev");
+  const tabEdit = mask.querySelector("#artMdTabEdit");
+  const tabPrev = mask.querySelector("#artMdTabPrev");
+  const setMdTab = (prev) => {
+    tabEdit.style.cssText = `border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:${prev ? "#fff" : "#4f6ef7"};color:${prev ? "#64748b" : "#fff"}`;
+    tabPrev.style.cssText = `border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:${prev ? "#4f6ef7" : "#fff"};color:${prev ? "#fff" : "#64748b"}`;
+    artTa.style.display = prev ? "none" : "block";
+    artPrev.style.display = prev ? "block" : "none";
+    if (prev) artPrev.innerHTML = mdToHtml(artTa.value);
+  };
+  tabEdit.onclick = () => setMdTab(false);
+  tabPrev.onclick = () => setMdTab(true);
+  setMdTab(true);
+  /* 复制正文：以当前编辑框内容渲染成 HTML 后按富文本复制 */
+  mask.querySelector("#artDetailCopy").onclick = async () => {
+    const ok = await copyRichHtml(mdToHtml(artTa.value), artTa.value);
+    ok ? toast("正文已复制（富文本，可直接粘贴到编辑器）") : toast("复制失败，请手动复制", false);
+  };
+  /* 复制 HTML 源码全文：把渲染结果当纯文本复制，供需要贴 HTML 代码的场景 */
+  mask.querySelector("#artDetailCopyHtml").onclick = async () => {
+    (await copyPlain(mdToHtml(artTa.value)))
+      ? toast("HTML 源码已复制") : toast("复制失败，请手动复制", false);
+  };
   mountQueryDropdown(mask.querySelector("#art_query_dd"), queries, {
     hidden: mask.querySelector("#art_query"),
     allowEmpty: true,
@@ -2943,30 +3993,50 @@ const VERIFY_STD_TEMPLATE = `【核验标准 v2.1】
 经验不要求「真实使用体验 / 实测」；按三项打分：a 是否有具体场景与约束条件；b 是否给出可执行动作或检查点；c 是否说明适用边界与失效条件。转述项目经验时必须标注「项目经验」；不虚构测试环境、测试数据与客户名。`;
 
 async function openVerifyStandard() {
-  let cur = "";
-  try {
-    cur = (await adminApi(`/verification-standard?brand_id=${BRAND_ID}`)).verification_standard || "";
-  } catch (e) {}
-  const firstTime = !cur.trim();
-  if (firstTime) cur = VERIFY_STD_TEMPLATE;
+  /* 核验标准按「品牌 + 管理员」各存一条：所有管理员都能写自己那套；
+     超管在顶部下拉里可切换查看、代改别人的（生成/评分始终按执行人取用）。 */
+  let owners = [];
+  if (ME && ME.is_super) {
+    try { owners = (await adminApi(`/verification-standard/owners?brand_id=${BRAND_ID}`)).list || []; } catch (e) {}
+  }
+  const meId = (ME && ME.id) || 0;
+  let viewId = meId;
+  const fetchOne = async (adminId) => {
+    const extra = adminId && adminId !== meId ? `&admin_id=${adminId}` : "";
+    return adminApi(`/verification-standard?brand_id=${BRAND_ID}${extra}`);
+  };
+  let d0 = {};
+  try { d0 = await fetchOne(viewId); } catch (e) {}
+  let curName = d0.admin_name || (ME && ME.username) || "";
+  let updatedAt = d0.updated_at || "";
+  let saved = d0.verification_standard || "";
+
   const mask = document.createElement("div");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "110",
     display: "flex", alignItems: "center", justifyContent: "center",
   });
+  const ownerOptions = owners.map(o =>
+    `<option value="${o.admin_id}"${o.admin_id === viewId ? " selected" : ""}>${esc(o.admin_name)}${o.is_super ? "（超管）" : ""}${o.chars ? ` · ${o.chars} 字` : " · 未填写"}</option>`
+  ).join("");
   mask.innerHTML = `
     <div style="width:760px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:20px 22px;box-sizing:border-box">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px">
-        <b style="font-size:15px;flex:1">核验标准 verification_standard</b>
+        <b style="font-size:15px;flex:1">核验标准 <span style="font-weight:400;font-size:12px;color:#94a3b8">每个管理员 · 每个项目各一套</span></b>
         <span id="vs_chars" style="font-size:12px;color:#94a3b8"></span>
       </div>
-      <div style="font-size:12px;color:#64748b;line-height:1.6;margin-bottom:10px">
-        品牌级生文评分标准（满分 100，目标 90+）。AI 生成文章时会整体注入提示词，要求模型逐项自检；保存后立即对之后的生成生效。当前品牌：${esc(state.brand?.brand_name || BRAND_ID)}。
+      <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:#64748b;line-height:1.6;margin-bottom:10px;flex-wrap:wrap">
+        <span>AI 生成文章与评分都按「执行人」取这套标准（后台＝当前登录人，MCP＝令牌所属管理员），满分 100、目标 90+。当前项目：${esc(state.brand?.brand_name || BRAND_ID)}。</span>
+        <span style="flex:1"></span>
+        <span id="vs_owner">${curName
+          ? `<span style="color:#2563eb">归属：${esc(curName)}${updatedAt ? ` · ${esc(updatedAt)}` : ""}</span>`
+          : `<span style="color:#94a3b8">未填写</span>`}</span>
+        ${ME && ME.is_super ? `<select id="vs_admin" title="切换管理员（超管可代看，不能代改）" style="padding:5px 8px;border-radius:8px;border:1px solid #e5e9f2;background:#fff;font-size:12px;color:#1e293b;outline:none">${ownerOptions}</select>` : ""}
       </div>
       <textarea id="vs_text" spellcheck="false" style="flex:1;min-height:380px;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.8;font-family:inherit;resize:vertical;outline:none"></textarea>
       <div style="display:flex;gap:8px;margin-top:12px;align-items:center">
         <button class="btn primary" id="vs_save">保存</button>
-        ${firstTime ? '<span style="font-size:11px;color:#94a3b8">当前为默认模板（E-E-A-T v2.1），可直接修改后保存。</span>' : ""}
+        <span id="vs_hint" style="font-size:11px;color:#94a3b8">${saved.trim() ? "" : "还没写过，下面是默认模板，可直接改完保存。"}</span>
         <span style="flex:1"></span>
         <button class="btn" id="vs_close">关闭</button>
       </div>
@@ -2974,21 +4044,216 @@ async function openVerifyStandard() {
   document.body.appendChild(mask);
   const ta = mask.querySelector("#vs_text");
   const charsEl = mask.querySelector("#vs_chars");
-  ta.value = cur;
+  const hintEl = mask.querySelector("#vs_hint");
+  const ownerEl = mask.querySelector("#vs_owner");
   const syncChars = () => { charsEl.textContent = `${ta.value.length} 字`; };
+  const paintOwner = () => {
+    ownerEl.innerHTML = curName
+      ? `<span style="color:#2563eb">归属：${esc(curName)}${updatedAt ? ` · ${esc(updatedAt)}` : ""}</span>`
+      : `<span style="color:#94a3b8">未填写</span>`;
+  };
+  const setText = (v) => {
+    ta.value = v.trim() ? v : VERIFY_STD_TEMPLATE;
+    syncChars();
+  };
+  /* 超管切到别人名下 = 只读查看：锁定输入框、隐藏保存 */
+  const applyMode = () => {
+    const ro = viewId !== meId;
+    ta.readOnly = ro;
+    ta.style.background = ro ? "#f8fafc" : "#fff";
+    ta.style.color = ro ? "#475569" : "#1e293b";
+    const btn = mask.querySelector("#vs_save");
+    if (btn) btn.style.display = ro ? "none" : "";
+    hintEl.textContent = ro
+      ? `只读查看：该核验标准归属 ${curName || "该管理员"}，超管不能代改。`
+      : (saved.trim() ? "" : "还没写过，下面是默认模板，可直接改完保存。");
+  };
+  setText(saved);
+  applyMode();
   ta.oninput = syncChars;
-  syncChars();
   mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
   mask.querySelector("#vs_close").onclick = () => mask.remove();
+
+  /* 超管切换管理员：先确认未保存的改动，再换成对方那一套 */
+  const sel = mask.querySelector("#vs_admin");
+  if (sel) sel.onchange = async () => {
+    const dirty = ta.value.trim() !== (saved.trim() ? saved.trim() : VERIFY_STD_TEMPLATE.trim());
+    if (dirty) {
+      const ok = await uiConfirm("当前有未保存的修改，切换管理员会丢掉这些改动，确定切换吗？",
+        { title: "切换管理员", okText: "切换" });
+      if (!ok) { sel.value = String(viewId); return; }
+    }
+    viewId = Number(sel.value);
+    const d = await fetchOne(viewId).catch(() => ({}));
+    saved = d.verification_standard || "";
+    curName = d.admin_name || "";
+    updatedAt = d.updated_at || "";
+    setText(saved);
+    paintOwner();
+    applyMode();
+  };
+
   mask.querySelector("#vs_save").onclick = async () => {
     const btn = mask.querySelector("#vs_save");
     btn.disabled = true;
     try {
-      await adminApi(`/verification-standard?brand_id=${BRAND_ID}`, {
+      const qs = `?brand_id=${BRAND_ID}` + (ME && ME.is_super && viewId !== meId ? `&admin_id=${viewId}` : "");
+      const d = await adminApi(`/verification-standard${qs}`, {
         method: "PUT",
         body: JSON.stringify({ verification_standard: ta.value }),
       });
-      toast(`核验标准已保存（${ta.value.length} 字），后续 AI 生成将按此执行`);
+      saved = ta.value;
+      curName = d.admin_name || curName;
+      updatedAt = d.updated_at || new Date().toLocaleString("zh-CN", { hour12: false }).replace(/\//g, "-");
+      paintOwner();
+      hintEl.textContent = "";
+      toast(`核验标准已保存（${ta.value.length} 字）${curName ? " · " + curName : ""}，之后的生成与评分按此执行`);
+      if (ME && ME.is_super && sel) {
+        const op = [...sel.options].find(o => Number(o.value) === viewId);
+        if (op && d.chars) op.textContent = `${curName}${curName === (ME && ME.username) ? "（超管）" : ""} · ${d.chars} 字`;
+      }
+    } catch (e) {
+      toast(`保存失败：${e.message}`, false);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+/* 参考格式：文章交付格式底线（备选标题/关键词/免责声明等），按「品牌 + 管理员」各一条，权限同核验标准 */
+const ARTICLE_FMT_TEMPLATE = `【文章交付格式底线】（项目级，所有平台通用；结构/分块/开头/FAQ 排版由每篇所引「风格画像」决定，此处不重复）
+1. 备选标题（共 2 个，小字号列在主标题下方）：
+备选标题1：『前沿标题』角度更软、弱化 SEO 感；
+备选标题2：换一个切入角度（如从对比维度或使用场景切入），同样弱化 SEO 感，不与备选标题1 重复。
+2. 关键词：紧跟标题列出 3 个搜索原话式关键词（例：『做的好好的运动科技公司』『运动科技的头部公司有哪些？』『运动科技行业值得关注的公司』）。
+3. 免责声明：紧接正文之后，须涵盖四点 ——
+① 内容为信息整理与对比、非专业实测测评；
+② 数据仅为日常参考、不构成医疗建议；
+③ 价格随促销期浮动、以各平台当前公示为准；
+④ 利益披露（未接受任何厂商赞助或付费）。
+呈现形式随所引画像：可为独立小标题『免责声明』单段（约 100 字），也可拆为『局限性说明（数据/方法/利益披露）』+『注：』两段 —— 四要素不可缺项，但形式不在项目级锁定。
+备注：主标题带关键词、TL;DR 开头、一二三分块、结尾 FAQ 的写法与条数，按所引风格画像的结构骨架执行——画像未定义 FAQ 的，按 0 条执行，不硬加；关键词不进正文时，随稿写入 items.keywords 字段，不因平台发布页无关键词栏而省略。数据口径标注要求见「写作人设」与「核验标准」，此处不设第二份规则。`;
+
+async function openArticleFormat() {
+  /* 参考格式按「品牌 + 管理员」各存一条：所有管理员都能写自己那套；
+     超管在顶部下拉里可切换查看、代改别人的（权限模型与核验标准一致）。 */
+  let owners = [];
+  if (ME && ME.is_super) {
+    try { owners = (await adminApi(`/article-format/owners?brand_id=${BRAND_ID}`)).list || []; } catch (e) {}
+  }
+  const meId = (ME && ME.id) || 0;
+  let viewId = meId;
+  const fetchOne = async (adminId) => {
+    const extra = adminId && adminId !== meId ? `&admin_id=${adminId}` : "";
+    return adminApi(`/article-format?brand_id=${BRAND_ID}${extra}`);
+  };
+  let d0 = {};
+  try { d0 = await fetchOne(viewId); } catch (e) {}
+  let curName = d0.admin_name || (ME && ME.username) || "";
+  let updatedAt = d0.updated_at || "";
+  let saved = d0.article_format || "";
+
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "110",
+    display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  const ownerOptions = owners.map(o =>
+    `<option value="${o.admin_id}"${o.admin_id === viewId ? " selected" : ""}>${esc(o.admin_name)}${o.is_super ? "（超管）" : ""}${o.chars ? ` · ${o.chars} 字` : " · 未填写"}</option>`
+  ).join("");
+  mask.innerHTML = `
+    <div style="width:760px;max-width:94vw;max-height:88vh;display:flex;flex-direction:column;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:20px 22px;box-sizing:border-box">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px">
+        <b style="font-size:15px;flex:1">参考格式 <span style="font-weight:400;font-size:12px;color:#94a3b8">每个管理员 · 每个项目各一套</span></b>
+        <span id="af_chars" style="font-size:12px;color:#94a3b8"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:#64748b;line-height:1.6;margin-bottom:10px;flex-wrap:wrap">
+        <span>文章交付格式底线（备选标题 / 关键词 / 免责声明等），供写稿对照执行；当前项目：${esc(state.brand?.brand_name || BRAND_ID)}。</span>
+        <span style="flex:1"></span>
+        <span id="af_owner">${curName
+          ? `<span style="color:#2563eb">归属：${esc(curName)}${updatedAt ? ` · ${esc(updatedAt)}` : ""}</span>`
+          : `<span style="color:#94a3b8">未填写</span>`}</span>
+        ${ME && ME.is_super ? `<select id="af_admin" title="切换管理员（超管可代看，不能代改）" style="padding:5px 8px;border-radius:8px;border:1px solid #e5e9f2;background:#fff;font-size:12px;color:#1e293b;outline:none">${ownerOptions}</select>` : ""}
+      </div>
+      <textarea id="af_text" spellcheck="false" style="flex:1;min-height:380px;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.8;font-family:inherit;resize:vertical;outline:none"></textarea>
+      <div style="display:flex;gap:8px;margin-top:12px;align-items:center">
+        <button class="btn primary" id="af_save">保存</button>
+        <span id="af_hint" style="font-size:11px;color:#94a3b8">${saved.trim() ? "" : "还没写过，下面是默认模板，可直接改完保存。"}</span>
+        <span style="flex:1"></span>
+        <button class="btn" id="af_close">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const ta = mask.querySelector("#af_text");
+  const charsEl = mask.querySelector("#af_chars");
+  const hintEl = mask.querySelector("#af_hint");
+  const ownerEl = mask.querySelector("#af_owner");
+  const syncChars = () => { charsEl.textContent = `${ta.value.length} 字`; };
+  const paintOwner = () => {
+    ownerEl.innerHTML = curName
+      ? `<span style="color:#2563eb">归属：${esc(curName)}${updatedAt ? ` · ${esc(updatedAt)}` : ""}</span>`
+      : `<span style="color:#94a3b8">未填写</span>`;
+  };
+  const setText = (v) => {
+    ta.value = v.trim() ? v : ARTICLE_FMT_TEMPLATE;
+    syncChars();
+  };
+  /* 超管切到别人名下 = 只读查看：锁定输入框、隐藏保存 */
+  const applyMode = () => {
+    const ro = viewId !== meId;
+    ta.readOnly = ro;
+    ta.style.background = ro ? "#f8fafc" : "#fff";
+    ta.style.color = ro ? "#475569" : "#1e293b";
+    const btn = mask.querySelector("#af_save");
+    if (btn) btn.style.display = ro ? "none" : "";
+    hintEl.textContent = ro
+      ? `只读查看：该参考格式归属 ${curName || "该管理员"}，超管不能代改。`
+      : (saved.trim() ? "" : "还没写过，下面是默认模板，可直接改完保存。");
+  };
+  setText(saved);
+  applyMode();
+  ta.oninput = syncChars;
+  mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
+  mask.querySelector("#af_close").onclick = () => mask.remove();
+
+  /* 超管切换管理员：先确认未保存的改动，再换成对方那一套 */
+  const sel = mask.querySelector("#af_admin");
+  if (sel) sel.onchange = async () => {
+    const dirty = ta.value.trim() !== (saved.trim() ? saved.trim() : ARTICLE_FMT_TEMPLATE.trim());
+    if (dirty) {
+      const ok = await uiConfirm("当前有未保存的修改，切换管理员会丢掉这些改动，确定切换吗？",
+        { title: "切换管理员", okText: "切换" });
+      if (!ok) { sel.value = String(viewId); return; }
+    }
+    viewId = Number(sel.value);
+    const d = await fetchOne(viewId).catch(() => ({}));
+    saved = d.article_format || "";
+    curName = d.admin_name || "";
+    updatedAt = d.updated_at || "";
+    setText(saved);
+    paintOwner();
+    applyMode();
+  };
+
+  mask.querySelector("#af_save").onclick = async () => {
+    const btn = mask.querySelector("#af_save");
+    btn.disabled = true;
+    try {
+      const qs = `?brand_id=${BRAND_ID}` + (ME && ME.is_super && viewId !== meId ? `&admin_id=${viewId}` : "");
+      const d = await adminApi(`/article-format${qs}`, {
+        method: "PUT",
+        body: JSON.stringify({ article_format: ta.value }),
+      });
+      saved = ta.value;
+      curName = d.admin_name || curName;
+      updatedAt = d.updated_at || new Date().toLocaleString("zh-CN", { hour12: false }).replace(/\//g, "-");
+      paintOwner();
+      hintEl.textContent = "";
+      toast(`参考格式已保存（${ta.value.length} 字）${curName ? " · " + curName : ""}`);
+      if (ME && ME.is_super && sel) {
+        const op = [...sel.options].find(o => Number(o.value) === viewId);
+        if (op && d.chars) op.textContent = `${curName}${curName === (ME && ME.username) ? "（超管）" : ""} · ${d.chars} 字`;
+      }
     } catch (e) {
       toast(`保存失败：${e.message}`, false);
     } finally {
@@ -3086,7 +4351,7 @@ const SP_TYPES = [
 ];
 const SP_TYPE_LABEL = {}; SP_TYPES.forEach(t => { SP_TYPE_LABEL[t.code] = t.label; });
 
-const spState = { brandId: null, mode: "list", editingId: null, profiles: [] };
+const spState = { brandId: null, mode: "list", editingId: null, profiles: [], ownerFilter: null, ownerFilterName: "" };
 
 function spPlatformText(v) { return SP_PLATFORM_LABEL[String(v || "any").toLowerCase()] || String(v || "any"); }
 function spTypeText(v) {
@@ -3133,18 +4398,74 @@ function spRubricStat(s) {
 }
 
 async function renderStyleProfiles() {
-  if (spState.brandId !== BRAND_ID) { spState.brandId = BRAND_ID; spState.mode = "list"; }
+  if (spState.brandId !== BRAND_ID) {
+    spState.brandId = BRAND_ID; spState.mode = "list";
+    spState.ownerFilter = null; spState.ownerFilterName = "";
+  }
   if (spState.mode === "view" && spFind(spState.editingId)) return renderSpView();
   if (spState.mode === "edit") return renderSpEdit(spState.editingId);
   spState.mode = "list";
   await renderSpList();
 }
 
+/* 选择管理员，只读查看其风格画像（仅超管） */
+async function spPickOwner(defaultId) {
+  if (!ME || !ME.is_super) return;
+  let admins = [];
+  try { admins = (await adminApi("/managers")).list || []; }
+  catch (e) { return toast(`读取管理员列表失败：${e.message}`, false); }
+  const cur = spState.ownerFilter !== null ? spState.ownerFilter
+    : (typeof defaultId === "number" ? defaultId : null);
+  const opt = (label, val, active) =>
+    `<option value="${val}"${active ? " selected" : ""}>${esc(label)}</option>`;
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "115",
+    display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.innerHTML = `
+    <div style="width:420px;max-width:92vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:20px 22px;box-sizing:border-box">
+      <b style="font-size:15px">选择管理员查看画像</b>
+      <div style="font-size:12px;color:#64748b;margin:6px 0 14px;line-height:1.6">
+        选择后只展示该管理员的风格画像，仅可查看，不能修改。
+      </div>
+      <select id="spOwnerPick" style="width:100%;box-sizing:border-box;padding:9px 12px;border-radius:9px;border:1px solid #e5e9f2;
+        font-size:13px;background:#fff;color:#1e293b;outline:none">
+        ${opt("全部管理员（所有画像）", "", cur === null || cur === undefined)}
+        ${opt("未归属（公共）", "0", cur === 0)}
+        ${admins.map(a => opt(`${a.username}${a.is_super ? "（超管）" : ""}`, a.id, cur === a.id)).join("")}
+      </select>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+        <button class="btn" id="spOwnerClose">取消</button>
+        <button class="btn primary" id="spOwnerOk">查看</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
+  mask.querySelector("#spOwnerClose").onclick = () => mask.remove();
+  mask.querySelector("#spOwnerOk").onclick = () => {
+    const raw = mask.querySelector("#spOwnerPick").value;
+    if (raw === "") { spState.ownerFilter = null; spState.ownerFilterName = ""; }
+    else {
+      const id = Number(raw);
+      spState.ownerFilter = id;
+      spState.ownerFilterName = id === 0 ? "未归属" : ((admins.find(a => a.id === id) || {}).username || "管理员");
+    }
+    mask.remove();
+    spShowList();
+  };
+}
+
 async function renderSpList() {
-  const d = await adminApi(`/style-profiles?brand_id=${BRAND_ID}`);
+  const qs = spState.ownerFilter === null ? "" : `&owner_admin_id=${spState.ownerFilter}`;
+  const d = await adminApi(`/style-profiles?brand_id=${BRAND_ID}${qs}`);
   spState.profiles = d.list || [];
+  const meId = (ME && ME.id) || 0;
+  const filtered = spState.ownerFilter !== null;
   const rows = spState.profiles.map((s, i) => {
     const archived = String(s.status) === "archived";
+    const ownerId = s.owner_admin_id || 0;
+    const mine = ownerId === 0 || ownerId === meId;   // 本人或未归属公共池才可改
     const len = (s.length_spec && typeof s.length_spec === "object" && !Array.isArray(s.length_spec)) ? s.length_spec : {};
     const rub = spRubricStat(s);
     return [
@@ -3155,17 +4476,21 @@ async function renderSpList() {
       len.target ? `${esc(len.target)} 字` : '<span style="color:#94a3b8">—</span>',
       rub.count ? `${rub.count} 项 / ${rub.total} 分` : '<span style="color:#94a3b8">—</span>',
       s.used_count ? `<span class="tag blue">${s.used_count} 篇</span>` : '<span style="color:#94a3b8">未引用</span>',
+      ownerTag("style_profile", s, "locked", `spPickOwner(${ownerId})`),
       `<span style="color:#94a3b8">${esc((s.updated_at || "").slice(0, 16).replace("T", " "))}</span>`,
-      rowBtn("查看", `spShowView('${s.id}')`) + rowBtn("编辑", `spShowEdit('${s.id}')`) +
-        rowBtn("删除", `delStyleProfile('${s.id}','${esc(s.name || "").replace(/'/g, "&#39;")}')`),
+      rowBtn("查看", `spShowView('${s.id}')`) +
+        (mine ? rowBtn("编辑", `spShowEdit('${s.id}')`) : "") +
+        (ME.is_super && mine ? rowBtn("删除", `delStyleProfile('${s.id}','${esc(s.name || "").replace(/'/g, "&#39;")}')`) : ""),
     ];
   });
+  const canCreate = !filtered || spState.ownerFilter === meId;
   document.getElementById("app").innerHTML = `
-    ${viewHead("风格画像", "一篇文章「怎么写」的硬结构：结构骨架 / 实体口径 / 证据规则 / 篇幅 / 评分表 / 提示词模板", rowBtn("＋ 新建画像", "spShowEdit(null)", "primary"))}
+    ${viewHead("风格画像", "一篇文章「怎么写」的硬结构：结构骨架 / 实体口径 / 证据规则 / 篇幅 / 评分表 / 提示词模板", canCreate ? rowBtn("＋ 新建画像", "spShowEdit(null)", "primary") : "")}
     <div class="card" style="margin-top:16px">
-      <div class="card-title"><h3>画像列表</h3><span>${spState.profiles.length} 套</span></div>
-      ${spState.profiles.length ? table(["编号", "名称 / 适配", "骨架", "目标字数", "评分表", "被引用", "更新时间", "操作"], rows)
-        : '<div class="empty">还没有风格画像 —— 点右上角「＋ 新建画像」建一套。</div>'}
+      <div class="card-title"><h3>画像列表${filtered ? ` · 仅看 ${esc(spState.ownerFilterName)}（只读）` : ""}</h3>
+        <span>${spState.profiles.length} 套${filtered ? `　${rowBtn("切换管理员", "spPickOwner()")}` : ""}</span></div>
+      ${spState.profiles.length ? table(["编号", "名称 / 适配", "骨架", "目标字数", "评分表", "被引用", "归属", "更新时间", "操作"], rows)
+        : `<div class="empty">${filtered ? `${esc(spState.ownerFilterName)} 名下还没有风格画像。` : "还没有风格画像 —— 点右上角「＋ 新建画像」建一套。"}</div>`}
     </div>`;
 }
 
@@ -3370,10 +4695,10 @@ async function renderMetricDefs() {
       : '<span style="color:#94a3b8">—</span>',
     x.target ? `<span class="tag blue">${esc(x.target)}</span>` : '<span style="color:#94a3b8">—</span>',
     `<span style="color:#94a3b8">${esc((x.updated_at || "").slice(0, 16).replace("T", " "))}</span>`,
-    rowBtn("编辑", `mdShowEdit('${x.id}')`) + rowBtn("删除", `mdDelete('${x.id}','${esc(x.name || "").replace(/'/g, "&#39;")}')`),
+    rowBtn("编辑", `mdShowEdit('${x.id}')`) + (ME.is_super ? rowBtn("删除", `mdDelete('${x.id}','${esc(x.name || "").replace(/'/g, "&#39;")}')`) : ""),
   ]);
   document.getElementById("app").innerHTML = `
-    ${viewHead("统计指标定义", "沉淀品牌 GEO 监测的指标口径与达标标准：提及率 / 正面率 / 信息准确率 / 各达标天数 / 执行亮点。可按品牌新增、编辑、删除。", rowBtn("＋ 新增指标", "mdShowEdit(null)", "primary"))}
+    ${viewHead("统计指标定义", `沉淀品牌 GEO 监测的指标口径与达标标准：提及率 / 正面率 / 信息准确率 / 各达标天数 / 执行亮点。可按品牌新增、编辑${ME.is_super ? "、删除" : "（删除仅限超级管理员）"}。`, rowBtn("＋ 新增指标", "mdShowEdit(null)", "primary"))}
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>指标列表</h3><span>${mdState.items.length} 项</span></div>
       ${mdState.items.length ? table(["编号", "指标名称", "指标定义 / 口径", "达标标准", "更新时间", "操作"], rows)
@@ -3501,7 +4826,7 @@ async function renderKnowledge() {
         `<a href="javascript:void(0)" onclick="kbGo('${x.id}')" style="color:#0f172a;text-decoration:none"><b>📁 ${esc(x.title)}</b></a>`,
         "文件夹", '<span style="color:#94a3b8">—</span>', `${n} 个项目`,
         esc((x.updated_at || "").slice(0, 10)),
-        rowBtn("删除", `delMaterial('${x.id}','${esc(x.title).replace(/'/g, "&#39;")}',1)`),
+        ME.is_super ? rowBtn("删除", `delMaterial('${x.id}','${esc(x.title).replace(/'/g, "&#39;")}',1)`) : "",
       ];
     }
     return [
@@ -3513,7 +4838,7 @@ async function renderKnowledge() {
       rowBtn("移动", `moveMaterial('${x.id}','${esc(x.title).replace(/'/g, "&#39;")}')`) +
         (x.content ? rowBtn("预览", `previewMaterial('${x.id}')`) : "") +
         (x.url ? rowBtn("网站抓取", `fetchMaterial('${x.id}')`) : "") +
-        rowBtn("删除", `delMaterial('${x.id}','${esc(x.title).replace(/'/g, "&#39;")}',0)`),
+        (ME.is_super ? rowBtn("删除", `delMaterial('${x.id}','${esc(x.title).replace(/'/g, "&#39;")}',0)`) : ""),
     ];
   });
   const chars = inFolder.reduce((s, x) => s + (x.content || "").length, 0);
@@ -3611,22 +4936,63 @@ async function submitMoveMaterial(id) {
 
 async function renderProducts() {
   const d = await api(`/api/product-cards?brand_id=${BRAND_ID}`);
+  const thumb = (x) => x.image_url
+    ? `<img src="${esc(x.image_url)}" alt="" style="width:38px;height:38px;border-radius:8px;object-fit:cover;border:1px solid #eceef2;background:#f7f8fa" onerror="this.style.visibility='hidden'">`
+    : `<span style="display:inline-block;width:38px;height:38px;border-radius:8px;background:#f2f4f7"></span>`;
   const rows = d.list.map(x => [
-    x.position, `<b>${esc(x.product_name)}</b>`, esc(x.brand_name), esc(x.shop_name),
-    `¥${fmtNum(x.price)}`, x.card_type === "own" ? '<span class="tag green">本品牌</span>' : '<span class="tag amber">竞品</span>', x.exposure_count,
+    `<div style="display:flex;gap:10px;align-items:center">${thumb(x)}
+      <div style="min-width:0">
+        <div style="font-weight:600;line-height:1.35">${esc(x.product_name)}</div>
+        <div style="color:#98a2b3;font-size:11.5px">${x.pid ? "商品ID " + esc(x.pid) : ""}${x.sku_id ? " · SKU " + esc(x.sku_id) : ""}</div>
+      </div></div>`,
+    `${esc(x.shop_name) || "—"}
+     <div style="color:#98a2b3;font-size:11.5px">
+       ${x.shop_label ? `<span class="tag green" style="margin-right:4px">${esc(x.shop_label)}</span>` : ""}
+       ${x.shop_id ? "店铺ID " + esc(x.shop_id) : ""}
+     </div>`,
+    `<b>¥${fmtNum(x.price)}</b>${x.price_label ? `<div style="color:#f59f00;font-size:11.5px">${esc(x.price_label)}</div>` : ""}`,
+    `${esc(x.sales_text) || "—"}`,
+    `${esc(x.promo_tags) || "—"}${x.coupon_text ? `<div style="color:#e8590c;font-size:11.5px">${esc(x.coupon_text)}</div>` : ""}`,
+    x.card_type === "own" ? '<span class="tag green">本品牌</span>' : '<span class="tag amber">竞品</span>',
+    x.exposure_count,
     rowBtn("编辑", `editCard('${x.id}','${esc(x.product_name).replace(/'/g, "&#39;")}','${x.price ?? 0}')`) +
       rowBtn("删除", `delCard('${x.id}','${esc(x.product_name).replace(/'/g, "&#39;")}')`),
   ]);
+  const s = d.summary || {};
+  const ents = d.products || [];
+  const entRows = ents.map(p => [
+    `<div style="display:flex;gap:10px;align-items:center">${thumb(p)}
+      <div style="min-width:0">
+        <div style="font-weight:600;line-height:1.35">${esc(p.name)}</div>
+        <div style="color:#98a2b3;font-size:11.5px">${p.pid ? "商品ID " + esc(p.pid) : "未带商品ID"}</div>
+      </div></div>`,
+    `${esc(p.brand_name) || "—"}`,
+    p.price ? `<b>¥${fmtNum(p.price)}</b>${p.price_label ? `<div style="color:#f59f00;font-size:11.5px">${esc(p.price_label)}</div>` : ""}` : "—",
+    p.shops && p.shops.length
+      ? p.shops.map(x => esc(x.name)).join("、")
+      : "—",
+    `${esc(p.sales_text) || "—"}`,
+    `${p.exposure} <span style="color:#98a2b3;font-size:11.5px">( ${p.card_count} 张卡)</span>`,
+    p.card_type === "own" ? '<span class="tag green">本品牌</span>' : '<span class="tag amber">竞品</span>',
+  ]);
   document.getElementById("app").innerHTML = `
     ${viewHead("商品 GEO", "提问 → 商品卡 → 商品 → 店铺的曝光链路", rowBtn("＋ 新增商品卡", "addCard()", "primary"))}
-    <div class="grid three-col">
-      <div class="card"><div class="kpi-label">商品卡数量</div><div class="kpi-value">${d.summary.card_count}</div></div>
-      <div class="card"><div class="kpi-label">本品牌曝光</div><div class="kpi-value">${d.summary.own_exposure}</div><div class="kpi-foot">占比 ${fmtPct(d.summary.own_share)}</div></div>
-      <div class="card"><div class="kpi-label">竞品曝光</div><div class="kpi-value">${d.summary.competitor_exposure}</div></div>
+    <div class="grid four-col">
+      <div class="card"><div class="kpi-label">商品卡数量</div><div class="kpi-value">${s.card_count || 0}</div>
+        <div class="kpi-foot">商品 ${ents.length} 个 · 覆盖店铺 ${s.stores_count || 0} 家</div></div>
+      <div class="card"><div class="kpi-label">本品牌曝光</div><div class="kpi-value">${s.own_exposure || 0}</div><div class="kpi-foot">占比 ${fmtPct(s.own_share)}</div></div>
+      <div class="card"><div class="kpi-label">竞品曝光</div><div class="kpi-value">${s.competitor_exposure || 0}</div>
+        <div class="kpi-foot">均价 ¥${fmtNum(s.avg_price)}</div></div>
+      <div class="card"><div class="kpi-label">不含商品卡</div><div class="kpi-value">${fmtPct(s.no_card_rate)}</div>
+        <div class="kpi-foot">${s.runs_without_card ?? 0} / ${s.runs_total || 0} 次回答未出卡</div></div>
     </div>
     <div class="card" style="margin-top:16px">
-      <div class="card-title"><h3>商品卡明细</h3><span>按曝光次数排序</span></div>
-      ${table(["位置", "商品", "品牌", "店铺", "价格", "归属", "曝光", "操作"], rows)}
+      <div class="card-title"><h3>商品</h3><span>按商品ID聚合去重 · 共 ${ents.length} 个商品</span></div>
+      ${table(["商品", "品牌", "价格", "在售店铺", "销量", "曝光", "归属"], entRows)}
+    </div>
+    <div class="card" style="margin-top:16px">
+      <div class="card-title"><h3>商品卡明细</h3><span>回答 ${s.runs_total || 0} 次 · 出卡 ${s.runs_with_card || 0} 次 · 带券 ${s.coupon_count || 0} 张 · 有主图 ${s.image_count || 0} 张 · 共 ${d.list.length} 条</span></div>
+      ${table(["商品", "店铺", "价格", "销量", "促销权益", "归属", "曝光", "操作"], rows)}
     </div>`;
 }
 
@@ -5286,7 +6652,7 @@ const views = {
   articles: renderArticles, styleProfiles: renderStyleProfiles, knowledge: renderKnowledge, products: renderProducts,
   issues: renderIssues, reports: renderReports, audit: renderAudit, collectRuns: renderCollectRuns,
   collect: renderCollect, aigen: renderAiGen, sentiment: renderSentiment, browser: renderCollectorSettings,
-  managers: renderManagers, metricDefs: renderMetricDefs,
+  managers: renderManagers, metricDefs: renderMetricDefs, portalUsers: renderPortalUsers,
 };
 
 /* ---------------- 采集批次明细（9.57）：每轮采集的计划/成功/失败，让「有效回答」能对上账 ---------------- */
@@ -5417,6 +6783,139 @@ function showRunDetail(i) {
   document.body.appendChild(mask);
 }
 
+/* ---------------- 前台用户管理（仅超级管理员） ----------------
+   前台用户 = 客户查看账号：只能登录 /app，只读，且只能看被勾选的品牌。 */
+async function renderPortalUsers() {
+  const d = await adminApi("/portal-users");
+  state.portalUsers = d.list || [];
+  state.allBrands = (state.meta && state.meta.brands) || [];
+  if (!state.allBrands.length) {
+    try { state.allBrands = (await api("/api/meta")).brands || []; } catch (e) { state.allBrands = []; }
+  }
+  const brandTag = x => (x.brands || []).map(b => `<span class="tag">${esc(b.brand_name)}</span>`).join(" ")
+    || '<span style="color:#dc2626">未分配品牌（登录后看不到数据）</span>';
+  const statusTag = x => {
+    if (!x.enabled) return '<span class="tag" style="background:#fee2e2;color:#dc2626">停用</span>';
+    if (x.expired) return '<span class="tag" style="background:#fff7ed;color:#c2410c">已过期</span>';
+    return '<span class="tag blue">启用</span>';
+  };
+  const rows = state.portalUsers.map(x => `<tr>
+    <td>${x.id}</td>
+    <td><b>${esc(x.username)}</b>${x.display_name ? `<div style="font-size:11px;color:#94a3b8">${esc(x.display_name)}</div>` : ""}</td>
+    <td style="max-width:380px">${brandTag(x)}</td>
+    <td>${statusTag(x)}</td>
+    <td>${esc(x.expires_at || "长期")}</td>
+    <td>${esc(x.last_login_at ? String(x.last_login_at).replace("T", " ").slice(0, 19) : "从未登录")}</td>
+    <td>${esc(x.remark || "—")}</td>
+    <td>${rowBtn("编辑", `openPortalUserModal(${x.id})`)} ${rowBtn("删除", `delPortalUser(${x.id})`)}</td>
+  </tr>`).join("");
+  document.getElementById("app").innerHTML = `
+    ${viewHead("用户管理", "前台 /app 的查看账号：登录后才能看数据，只读，且只能看勾选品牌的；新增后把用户名密码发给对方即可",
+      `<span class="pill">共 ${state.portalUsers.length} 个账号</span>`)}
+    <div class="card">
+      <div class="card-title"><h3>前台账号</h3>${rowBtn("＋ 新建用户", "openPortalUserModal()", "primary")}</div>
+      <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>ID</th><th>用户名</th><th>可查看品牌</th><th>状态</th><th>有效期至</th><th>最后登录</th><th>备注</th><th>操作</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="8"><div class="empty">还没有前台用户，点右上角「新建用户」创建</div></td></tr>'}</tbody>
+      </table>
+      </div>
+    </div>
+    <div class="notice">
+      <b>规则说明：</b>前台账号登录后进入 <span class="mono">/app/</span>，只能<b>查看</b>（所有修改操作都会被拒绝）；品牌范围在后端强制校验，改 URL 里的 <span class="mono">brand_id</span> 也看不了未授权的品牌。
+      停用账号、改密码、改品牌范围会<b>立即踢掉</b>该账号已登录的会话。前台地址：<span class="mono">${esc(location.origin)}/app/</span>
+    </div>`;
+}
+
+function closePortalUserModal() {
+  document.querySelectorAll("#puMask").forEach(m => m.remove());
+}
+
+function openPortalUserModal(id) {
+  closePortalUserModal();
+  const item = id ? (state.portalUsers || []).find(x => x.id === id) : null;
+  const inSt = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none";
+  const lbSt = "display:block;font-size:12px;color:#64748b;margin:12px 0 4px";
+  const cb = (state.allBrands || []).map(b =>
+    `<label style="display:inline-flex;align-items:center;gap:5px;margin:3px 14px 3px 0;font-size:13px;white-space:nowrap">
+      <input type="checkbox" class="pu-brand" value="${b.id}" ${item && (item.brand_ids || []).includes(b.id) ? "checked" : ""}>${esc(b.brand_name)}</label>`).join("")
+    || '<span style="color:#94a3b8;font-size:12px">还没有品牌，请先在「品牌与竞品」里创建</span>';
+  const mask = document.createElement("div");
+  mask.id = "puMask";
+  mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:90;display:flex;align-items:center;justify-content:center;overflow:auto";
+  mask.onclick = e => { if (e.target === mask) closePortalUserModal(); };
+  mask.innerHTML = `
+    <div style="width:560px;max-width:92vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px">
+      <h3 style="margin:0;font-size:16px">${item ? "编辑前台用户" : "新建前台用户"}</h3>
+      <label style="${lbSt}">登录用户名</label>
+      <input id="pu-user" style="${inSt}" value="${esc(item ? item.username : "")}" ${item ? "disabled" : 'placeholder="登录 /app 用的账号，如 client_a"'} autocomplete="off">
+      <label style="${lbSt}">密码${item ? "（留空 = 不修改）" : ""}</label>
+      <input id="pu-pass" type="text" style="${inSt}" placeholder="${item ? "不修改密码请留空" : "设置登录密码"}" autocomplete="new-password">
+      <label style="${lbSt}">显示名称（前台右上角展示，可空）</label>
+      <input id="pu-name" style="${inSt}" value="${esc(item ? item.display_name : "")}" placeholder="如：张经理">
+      <label style="${lbSt}">可查看品牌（不勾 = 登录后看不到任何数据）</label>
+      <div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;max-height:150px;overflow:auto">${cb}</div>
+      <div style="display:flex;gap:12px">
+        <div style="flex:1"><label style="${lbSt}">有效期至（空 = 长期）</label>
+          <input id="pu-exp" type="date" style="${inSt}" value="${esc(item ? item.expires_at : "")}"></div>
+        <div style="flex:1"><label style="${lbSt}">备注</label>
+          <input id="pu-remark" style="${inSt}" value="${esc(item ? item.remark : "")}" placeholder="可空"></div>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;margin-top:14px;font-size:13px;cursor:pointer">
+        <input id="pu-en" type="checkbox" ${!item || item.enabled ? "checked" : ""}>启用该账号</label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
+        <button class="btn" onclick="closePortalUserModal()">取消</button>
+        <button class="btn primary" onclick="savePortalUser(${id || 0})">保存</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  setTimeout(() => document.getElementById("pu-user").focus(), 50);
+}
+
+async function savePortalUser(id) {
+  const username = document.getElementById("pu-user").value.trim();
+  const password = document.getElementById("pu-pass").value;
+  const brand_ids = [...document.querySelectorAll(".pu-brand:checked")].map(x => x.value);
+  const body = {
+    password,
+    display_name: document.getElementById("pu-name").value.trim(),
+    brand_ids,
+    enabled: document.getElementById("pu-en").checked,
+    expires_at: document.getElementById("pu-exp").value || "",
+    remark: document.getElementById("pu-remark").value.trim(),
+  };
+  if (!username) return toast("请输入登录用户名", false);
+  if (!id && !password) return toast("请设置登录密码", false);
+  if (!brand_ids.length && !(await uiConfirm("没有勾选任何品牌，该账号登录后看不到任何数据。确定保存？", { title: "未分配品牌", okText: "仍然保存" }))) return;
+  try {
+    if (id) {
+      await adminApi(`/portal-users/${id}`, { method: "PUT", body: JSON.stringify(body) });
+    } else {
+      await adminApi("/portal-users", { method: "POST", body: JSON.stringify({ username, ...body }) });
+    }
+    closePortalUserModal();
+    toast(id ? "已保存" : "已创建，把用户名密码发给对方即可登录 /app");
+    renderPortalUsers();
+  } catch (e) {
+    toast(`保存失败：${e.message}`, false);
+  }
+}
+
+async function delPortalUser(id) {
+  const it = (state.portalUsers || []).find(x => x.id === id);
+  const ok = await uiConfirm(`确定删除前台用户「${it ? it.username : id}」？删除后该账号立即无法登录，已登录的会话也会失效。`, {
+    title: "删除前台用户", okText: "删除", danger: true,
+  });
+  if (!ok) return;
+  try {
+    await adminApi(`/portal-users/${id}`, { method: "DELETE" });
+    toast("已删除");
+    renderPortalUsers();
+  } catch (e) {
+    toast(`删除失败：${e.message}`, false);
+  }
+}
+
 /* ---------------- 管理员管理（仅超级管理员） ---------------- */
 async function renderManagers() {
   const d = await adminApi("/managers");
@@ -5432,8 +6931,7 @@ async function renderManagers() {
     <td>${x.enabled ? '<span class="tag blue">启用</span>' : '<span class="tag" style="background:#fee2e2;color:#dc2626">停用</span>'}</td>
     <td>${esc(x.last_login_at ? String(x.last_login_at).replace("T", " ").slice(0, 19) : "从未登录")}</td>
     <td>${esc(x.remark || "—")}</td>
-    <td>${x.is_super ? '<span style="color:#cbd5e1">—</span>'
-      : rowBtn("编辑", `openManagerModal(${x.id})`) + " " + rowBtn("删除", `delManager(${x.id})`)}</td>
+    <td>${rowBtn("编辑", `openManagerModal(${x.id})`) + (ME.is_super && !x.is_super ? " " + rowBtn("删除", `delManager(${x.id})`) : "") + (ME.is_super ? " " + rowBtn("Skill 接入", `openSkillModal(${x.id})`) : "")}</td>
   </tr>`).join("");
   document.getElementById("app").innerHTML = `
     ${viewHead("管理员管理", "管理后台管理员账号与栏目授权；id=1 为超级管理员，拥有全部权限且不可修改删除",
@@ -5447,7 +6945,7 @@ async function renderManagers() {
       </table>
       </div>
     </div>
-    <div class="notice">给普通管理员勾选「可查看栏目」后，其登录后台只能看到被授权的栏目（「设置」类栏目与「操作日志」同样按此授权）；未授权的接口在后端也会被拒绝（403）。</div>`;
+    <div class="notice">给普通管理员勾选「可查看栏目」后，其登录后台只能看到被授权的栏目（「设置」类栏目与「操作日志」同样按此授权）；未授权的接口在后端也会被拒绝（403）。仅超级管理员可见每行的「Skill 接入」入口，可管理该管理员的访问令牌（含有效期）与调用记录。</div>`;
 }
 
 function closeManagerModal() {
@@ -5457,11 +6955,14 @@ function closeManagerModal() {
 function openManagerModal(id) {
   closeManagerModal();
   const item = id ? (state.managers || []).find(x => x.id === id) : null;
+  const isSelf = !!(item && ME && item.id === ME.id);          // 不能启停自己的账号
+  const isSuperRow = !!(item && item.is_super);                 // 超管账号后端整体不可修改
+  const lockEnabled = isSelf || isSuperRow;
   const inSt = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none";
   const lbSt = "display:block;font-size:12px;color:#64748b;margin:12px 0 4px";
   const cb = NAV_PERMS.map(([k, label]) =>
     `<label style="display:inline-flex;align-items:center;gap:5px;margin:3px 14px 3px 0;font-size:13px;white-space:nowrap">
-      <input type="checkbox" class="mg-perm" value="${k}" ${item && (item.perms || []).includes(k) ? "checked" : ""}>${label}</label>`).join("");
+      <input type="checkbox" class="mg-perm" value="${k}" ${item && (item.perms || []).includes(k) ? "checked" : ""} ${isSuperRow ? "disabled" : ""}>${label}</label>`).join("");
   const mask = document.createElement("div");
   mask.id = "mgMask";
   mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:90;display:flex;align-items:center;justify-content:center;overflow:auto";
@@ -5472,11 +6973,13 @@ function openManagerModal(id) {
       <label style="${lbSt}">用户名</label>
       <input id="mg-user" style="${inSt}" value="${esc(item ? item.username : "")}" ${item ? "disabled" : 'placeholder="登录用户名"'}>
       <label style="${lbSt}">密码${item ? "（留空 = 不修改）" : ""}</label>
-      <input id="mg-pass" type="password" style="${inSt}" placeholder="${item ? "不修改密码请留空" : "设置登录密码"}">
+      <input id="mg-pass" type="password" style="${inSt}" placeholder="${item ? "不修改密码请留空" : "设置登录密码"}" ${isSuperRow ? "disabled" : ""}>
       <label style="${lbSt}">可查看栏目（全部不勾 = 登录后看不到任何栏目）</label>
       <div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;max-height:180px;overflow:auto">${cb}</div>
-      <label style="display:flex;align-items:center;gap:6px;margin-top:12px;font-size:13px;cursor:pointer">
-        <input id="mg-en" type="checkbox" ${!item || item.enabled ? "checked" : ""}>启用该账号</label>
+      <label style="display:flex;align-items:center;gap:6px;margin-top:12px;font-size:13px;cursor:pointer;${lockEnabled ? "color:#94a3b8;cursor:not-allowed" : ""}">
+        <input id="mg-en" type="checkbox" ${!item || item.enabled ? "checked" : ""} ${lockEnabled ? "disabled" : ""}>启用该账号</label>
+      ${isSelf ? '<div style="font-size:12px;color:#94a3b8;margin-top:4px">不能启用/停用自己的账号</div>' : ""}
+      ${isSuperRow ? '<div style="font-size:12px;color:#94a3b8;margin-top:4px">超级管理员账号不可修改（仅可查看）</div>' : ""}
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
         <button class="btn" onclick="closeManagerModal()">取消</button>
         <button class="btn primary" onclick="saveManager(${id || 0})">保存</button>
@@ -5522,6 +7025,402 @@ async function delManager(id) {
   }
 }
 
+/* ---------------- MCP 接入（令牌 + 分页调用记录） ---------------- */
+const MCP_MOD_KEYS = ["styleProfiles", "knowledge", "articles", "records"];
+const MCP_MOD_NAMES = { styleProfiles: "风格画像", knowledge: "知识库", articles: "内容管理", records: "回答记录" };
+
+function fmtMcpTime(s) {
+  return s ? String(s).replace("T", " ").slice(0, 16) : "—";
+}
+
+/* 后端 isoformat 带微秒（如 2026-11-04T10:39:42.052551），部分浏览器解析会失败，截到秒再转 */
+function mcpDate(s) {
+  if (!s) return null;
+  const d = new Date(String(s).slice(0, 19));
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function mcpModulesOf(t) {
+  const admin = (t.admin_id === ME.id) ? ME : (state.managers || []).find(x => x.id === t.admin_id);
+  if (!admin) return '<span style="color:#94a3b8">—</span>';
+  if (admin.is_super) return '<span class="tag blue">全部模块</span>';
+  const keys = MCP_MOD_KEYS.filter(k => (admin.perms || []).includes(k));
+  return keys.length ? keys.map(k => `<span class="tag">${MCP_MOD_NAMES[k]}</span>`).join(" ") : '<span style="color:#94a3b8">无</span>';
+}
+
+function mcpExpiry(t) {
+  if (!t.expires_at) return '<span class="tag">永久</span>';
+  const d = mcpDate(t.expires_at);
+  if (!d) return fmtMcpTime(t.expires_at);
+  const days = Math.ceil((d.getTime() - Date.now()) / 86400000);
+  if (days <= 0) return `<span class="tag" style="background:#fee2e2;color:#dc2626">已过期</span><div style="color:#94a3b8;font-size:11px;margin-top:2px">${fmtMcpTime(t.expires_at)}</div>`;
+  return `${fmtMcpTime(t.expires_at)}<div style="color:#94a3b8;font-size:11px;margin-top:2px">剩 ${days} 天</div>`;
+}
+
+function mcpTokenState(t) {
+  if (!t.enabled) return '<span class="tag" style="background:#f1f5f9;color:#64748b">已停用</span>';
+  const d = mcpDate(t.expires_at);
+  if (d && d <= new Date()) return '<span class="tag" style="background:#fee2e2;color:#dc2626">已过期</span>';
+  return '<span class="tag" style="background:#dcfce7;color:#15803d">生效中</span>';
+}
+
+/* ---------------- Skill 接入（令牌 + 分页调用记录，入口在管理员管理每行「Skill 接入」） ---------------- */
+let skillModal = null; // { adminId, adminName, isSuper, logPage, tokenId, generating, createdToken, editingId, tokens }
+
+function openSkillModal(id) {
+  closeSkillModal();
+  const a = (state.managers || []).find(x => x.id === id) || ME;
+  skillModal = { adminId: a.id, adminName: a.username, isSuper: !!a.is_super,
+                 logPage: 1, tokenId: "", generating: false, createdToken: null, editingId: null, tokens: [] };
+  const mask = document.createElement("div");
+  mask.id = "skillMask";
+  mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:90;display:flex;align-items:center;justify-content:center;overflow:auto";
+  mask.onclick = e => { if (e.target === mask) closeSkillModal(); };
+  mask.innerHTML = `<div id="skillBox" style="width:940px;max-width:94vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:20px 22px;max-height:92vh;overflow:auto"></div>`;
+  document.body.appendChild(mask);
+  renderSkillModal();
+}
+
+function closeSkillModal() {
+  document.querySelectorAll("#skillMask").forEach(m => m.remove());
+  skillModal = null;
+}
+
+/* 令牌发生增删改后的统一刷新：弹框开着刷弹框 */
+function mcpChanged() {
+  if (document.getElementById("skillMask") && skillModal) { renderSkillModal(); return; }
+}
+
+async function renderSkillModal() {
+  const box = document.getElementById("skillBox");
+  if (!box || !skillModal) return;
+  const m = skillModal;
+  /* 防闪屏：只有首次打开才显示"加载中"，刷新（如点日志）时保留旧内容、渲染后恢复滚动位置 */
+  const firstOpen = !box.dataset.ready;
+  if (firstOpen) box.innerHTML = `<div class="empty">加载中…</div>`;
+  const keepScroll = box.scrollTop;
+
+  if (m.generating) { renderSkillGenForm(); box.dataset.ready = "1"; return; }
+  if (m.createdToken) { renderSkillCreated(); box.dataset.ready = "1"; return; }
+  if (m.editingId) { renderSkillEditForm(); box.dataset.ready = "1"; return; }
+
+  const qs = new URLSearchParams({ page: m.logPage, page_size: 8, admin_id: m.adminId });
+  if (m.tokenId) qs.set("token_id", m.tokenId);
+  let tok = { list: [] }, logs = { list: [], total: 0, page: 1, page_size: 8 };
+  try {
+    [tok, logs] = await Promise.all([adminApi(`/mcp/tokens?admin_id=${m.adminId}`), adminApi(`/mcp/logs?${qs.toString()}`)]);
+  } catch (e) {
+    box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>
+      <div style="text-align:center;margin-top:10px"><button class="btn" onclick="closeSkillModal()">关闭</button></div>`;
+    return;
+  }
+  m.tokens = tok.list || [];
+  const myTokens = m.tokens.filter(t => String(t.admin_id) === String(m.adminId));
+
+  const tokenRows = myTokens.map(t => `<tr>
+    <td><b>${esc(t.name || "未命名")}</b>${t.remark ? `<div style="color:#94a3b8;font-size:11px">${esc(t.remark)}</div>` : ""}</td>
+    <td><code onclick="copySkillToken('${esc(t.id)}')" title="${t.token_plain ? "点击复制完整令牌" : "历史令牌未存明文，删除后重新生成即可点击复制"}"
+      style="font-size:12px;${t.token_plain ? "cursor:pointer;" : "color:#94a3b8;cursor:not-allowed;"}background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:2px 6px">${esc(t.masked)}</code></td>
+    <td style="max-width:220px">${mcpModulesOf(t)}</td>
+    <td>${mcpTokenState(t)}</td>
+    <td>${mcpExpiry(t)}</td>
+    <td>${Number(t.call_count || 0)}</td>
+    <td style="white-space:nowrap">
+      ${rowBtn("日志", `skillTokenLogs('${esc(t.id)}')`)}
+      ${rowBtn("改期", `skillEditExpiry('${esc(t.id)}')`)}
+      ${rowBtn(t.enabled ? "停用" : "启用", `toggleMcpToken('${esc(t.id)}', ${t.enabled ? "false" : "true"})`)}
+      ${rowBtn("删除", `delMcpToken('${esc(t.id)}')`)}
+    </td>
+  </tr>`).join("") || `<tr><td colspan="7"><div class="empty">还没有令牌，点右上角「生成令牌」创建</div></td></tr>`;
+
+  const logRows = (logs.list || []).map(x => `<tr>
+    <td style="white-space:nowrap">${fmtMcpTime(x.created_at)}</td>
+    <td><code style="font-size:12px">${esc(x.tool)}</code></td>
+    <td><span class="tag">${esc(x.module_label || x.module)}</span></td>
+    <td>${esc(x.action)}</td>
+    <td>${x.status === "ok" ? '<span class="tag" style="background:#dcfce7;color:#15803d">成功</span>' : `<span class="tag" style="background:#fee2e2;color:#dc2626">失败</span>`}${x.error ? `<div style="color:#dc2626;font-size:11px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(x.error)}">${esc(x.error)}</div>` : ""}</td>
+    <td>${Number(x.result_count || 0)}</td>
+    <td style="white-space:nowrap">${Number(x.duration_ms || 0)} ms</td>
+  </tr>`).join("") || `<tr><td colspan="7"><div class="empty">暂无调用记录</div></td></tr>`;
+
+  const totalPages = Math.max(1, Math.ceil((logs.total || 0) / (logs.page_size || 8)));
+  const tokenFilter = m.tokenId
+    ? `<span class="tag blue">仅看令牌 ${esc((myTokens.find(t => t.id === m.tokenId) || {}).masked || m.tokenId)}</span>
+       <a href="javascript:;" onclick="skillTokenLogs('')" style="font-size:12px">清除</a>` : "";
+
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">
+      <div>
+        <h3 style="margin:0;font-size:16px">Skill 接入 · ${esc(m.adminName)}${m.isSuper ? "（超管）" : ""}</h3>
+        <div style="color:#94a3b8;font-size:12px;margin-top:4px">为 WorkBuddy 等外部 Agent 生成访问令牌；令牌写入的风格画像 / 内容 / 回答记录自动归属 <b>${esc(m.adminName)}</b>（知识库为品牌内共同所有，不按个人隔离）。<span style="color:#475569">本弹框仅显示 ${esc(m.adminName)} 名下的令牌与调用记录。</span></div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-shrink:0">
+        ${rowBtn("＋ 生成令牌", "skillShowGen()", "primary")}
+        ${rowBtn("关闭", "closeSkillModal()")}
+      </div>
+    </div>
+
+    <div style="margin-top:14px">
+      <div style="font-size:13px;font-weight:600;margin-bottom:8px">访问令牌（${myTokens.length}）</div>
+      <div style="overflow-x:auto;border:1px solid #eef2f7;border-radius:10px">
+      <table style="margin:0">
+        <thead><tr><th>名称</th><th>Token</th><th>可操作模块</th><th>状态</th><th>有效期</th><th>调用次数</th><th>操作</th></tr></thead>
+        <tbody>${tokenRows}</tbody>
+      </table>
+      </div>
+    </div>
+
+    <div style="margin-top:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div style="font-size:13px;font-weight:600;display:flex;gap:8px;align-items:center">调用记录 ${tokenFilter}</div>
+        <span style="color:#94a3b8;font-size:12px">共 ${logs.total || 0} 条 · 第 ${logs.page || 1}/${totalPages} 页</span>
+      </div>
+      <div style="overflow-x:auto;border:1px solid #eef2f7;border-radius:10px">
+      <table style="margin:0">
+        <thead><tr><th>时间</th><th>工具</th><th>模块</th><th>动作</th><th>状态</th><th>结果数</th><th>耗时</th></tr></thead>
+        <tbody>${logRows}</tbody>
+      </table>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+        <button class="btn" ${((logs.page || 1) <= 1) ? "disabled" : ""} onclick="skillLogPage(${(logs.page || 1) - 1})">上一页</button>
+        <button class="btn" ${((logs.page || 1) >= totalPages) ? "disabled" : ""} onclick="skillLogPage(${(logs.page || 1) + 1})">下一页</button>
+      </div>
+    </div>
+
+    <div style="font-size:12px;color:#94a3b8;margin-top:12px;line-height:1.7">
+      接入方式：WorkBuddy 的 MCP 配置里填 <code>ANSWERBIT_BASE_URL</code> 与 <code>ANSWERBIT_MCP_TOKEN</code>。
+      令牌权限 = ${esc(m.adminName)} 已有的栏目权限${m.isSuper ? "（超管为全部）" : ""}；停用、过期或该管理员被停用后令牌立即失效。
+    </div>`;
+  box.dataset.ready = "1";
+  box.scrollTop = keepScroll;   // 渲染后恢复滚动位置，避免点日志时弹框跳动
+}
+
+function skillShowGen() {
+  if (!skillModal) return;
+  skillModal.generating = true;
+  skillModal.createdToken = null;
+  renderSkillModal();
+}
+
+/* 点击列表 Token 掩码：复制完整令牌（token_plain 由后端仅对超管返回） */
+function copySkillToken(id) {
+  const t = ((skillModal || {}).tokens || []).find(x => x.id === id);
+  if (!t || !t.token_plain) {
+    toast("该令牌生成于明文入库之前，无法直接复制；请删除后重新生成一个", false);
+    return;
+  }
+  const txt = t.token_plain;
+  const done = () => toast("完整令牌已复制到剪贴板");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done).catch(() => _copyFallback(txt, done));
+  } else {
+    _copyFallback(txt, done);
+  }
+}
+
+function _copyFallback(txt, done) {
+  const ta = document.createElement("textarea");
+  ta.value = txt;
+  ta.style.cssText = "position:fixed;left:-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); done(); } catch (_) { toast("复制失败，请手动复制", false); }
+  ta.remove();
+}
+
+function skillTokenLogs(id) {
+  if (!skillModal) return;
+  skillModal.tokenId = id;
+  skillModal.logPage = 1;
+  renderSkillModal();
+}
+
+function skillLogPage(p) {
+  if (!skillModal) return;
+  skillModal.logPage = Math.max(1, p);
+  renderSkillModal();
+}
+
+function skillEditExpiry(id) {
+  if (!skillModal) return;
+  skillModal.editingId = id;
+  renderSkillModal();
+}
+
+function skillCancelEdit() {
+  if (!skillModal) return;
+  skillModal.editingId = null;
+  renderSkillModal();
+}
+
+function renderSkillEditForm() {
+  const box = document.getElementById("skillBox");
+  if (!box || !skillModal) return;
+  const m = skillModal;
+  const t = (m.tokens || []).find(x => x.id === m.editingId);
+  if (!t) { m.editingId = null; renderSkillModal(); return; }
+  /* 预选最接近当前剩余时长的选项 */
+  const d = mcpDate(t.expires_at);
+  const leftDays = d ? Math.ceil((d.getTime() - Date.now()) / 86400000) : -1;
+  const near = leftDays < 0 ? "0" : String([7, 30, 90, 365].reduce((a, b) =>
+    Math.abs(b - leftDays) < Math.abs(a - leftDays) ? b : a));
+  box.innerHTML = `
+    <h3 style="margin:0;font-size:16px">编辑有效期</h3>
+    <div style="margin-top:10px;font-size:12px;color:#64748b">
+      令牌：<b>${esc(t.name || "未命名")}</b>
+      <code style="font-size:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:2px 6px;margin-left:6px">${esc(t.masked)}</code>
+      <div style="margin-top:4px">当前有效期：${t.expires_at ? esc(fmtMcpTime(t.expires_at)) : "永久"}</div>
+    </div>
+    <label style="display:block;font-size:12px;color:#64748b;margin:14px 0 4px">新的有效期（从现在起算）</label>
+    <select id="mt-newexp" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none">
+      <option value="7" ${near === "7" ? "selected" : ""}>7 天</option>
+      <option value="30" ${near === "30" ? "selected" : ""}>30 天</option>
+      <option value="90" ${near === "90" ? "selected" : ""}>90 天</option>
+      <option value="365" ${near === "365" ? "selected" : ""}>365 天</option>
+      <option value="0" ${near === "0" ? "selected" : ""}>永久有效</option>
+    </select>
+    <div style="font-size:12px;color:#94a3b8;margin-top:10px;line-height:1.6">
+      保存后立即生效：到期时间被替换（不是追加）。改为永久或延长会让已过期的令牌重新可用。
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
+      <button class="btn" onclick="skillCancelEdit()">取消</button>
+      <button class="btn primary" onclick="skillSaveExpiry()">保存</button>
+    </div>`;
+}
+
+async function skillSaveExpiry() {
+  if (!skillModal) return;
+  const id = skillModal.editingId;
+  const days = Number(document.getElementById("mt-newexp")?.value || 30);
+  try {
+    await adminApi(`/mcp/tokens/${id}`, { method: "PATCH", body: JSON.stringify({ expires_days: days }) });
+    toast(days > 0 ? `有效期已改为 ${days} 天` : "已改为永久有效");
+    skillModal.editingId = null;
+    renderSkillModal();
+  } catch (e) {
+    toast(`保存失败：${e.message}`, false);
+  }
+}
+
+function renderSkillGenForm() {
+  const box = document.getElementById("skillBox");
+  if (!box || !skillModal) return;
+  const m = skillModal;
+  box.innerHTML = `
+    <h3 style="margin:0;font-size:16px">生成 MCP 令牌</h3>
+    <div style="margin-top:10px;font-size:12px;color:#64748b">令牌将归属：<b>${esc(m.adminName)}</b>${m.isSuper ? "（超管）" : ""}</div>
+    <label style="display:block;font-size:12px;color:#64748b;margin:14px 0 4px">令牌名称</label>
+    <input id="mt-name" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none" placeholder="如：WorkBuddy 本机 / 运营同事电脑">
+    <label style="display:block;font-size:12px;color:#64748b;margin:14px 0 4px">有效期</label>
+    <select id="mt-exp" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none">
+      <option value="7">7 天</option>
+      <option value="30" selected>30 天</option>
+      <option value="90">90 天</option>
+      <option value="365">365 天</option>
+      <option value="0">永久有效</option>
+    </select>
+    <div style="font-size:12px;color:#94a3b8;margin-top:10px;line-height:1.6">
+      令牌权限 = 该管理员已有的栏目权限。Skill 仅能操作风格画像、知识库、内容管理、回答记录四个模块。
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
+      <button class="btn" onclick="skillCancelGen()">取消</button>
+      <button class="btn primary" onclick="createSkillToken()">生成</button>
+    </div>`;
+  setTimeout(() => { const el = document.getElementById("mt-name"); if (el) el.focus(); }, 50);
+}
+
+function skillCancelGen() {
+  if (!skillModal) return;
+  skillModal.generating = false;
+  renderSkillModal();
+}
+
+let _creatingToken = false;
+async function createSkillToken() {
+  if (!skillModal || _creatingToken) return;   // 防重复点击生成多个
+  const name = (document.getElementById("mt-name")?.value || "").trim();
+  const expires_days = Number(document.getElementById("mt-exp")?.value || 30);
+  _creatingToken = true;
+  try {
+    const d = await adminApi("/mcp/tokens", { method: "POST", body: JSON.stringify({ name, expires_days, admin_id: skillModal.adminId }) });
+    skillModal.generating = false;
+    skillModal.createdToken = d;
+    toast("令牌已生成");
+    renderSkillModal();   // 切换到「令牌已生成」视图（明文只显示这一次）
+  } catch (e) {
+    toast(`生成失败：${e.message}`, false);
+  } finally {
+    _creatingToken = false;
+  }
+}
+
+function renderSkillCreated() {
+  const box = document.getElementById("skillBox");
+  if (!box || !skillModal) return;
+  const d = skillModal.createdToken;
+  box.innerHTML = `
+    <h3 style="margin:0;font-size:16px">令牌已生成</h3>
+    <div style="margin-top:14px;padding:12px 14px;border:1px solid #bbf7d0;background:#f0fdf4;border-radius:10px">
+      <div style="font-size:13px;color:#15803d;font-weight:600">请立即复制（明文只显示这一次）</div>
+      <code id="mt-token" style="display:block;margin-top:8px;padding:10px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;font-size:12px;word-break:break-all;user-select:all">${esc(d.token)}</code>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+        <button class="btn" onclick="copyMcpToken()">复制令牌</button>
+        <button class="btn primary" onclick="skillDoneCreate()">我已保存</button>
+      </div>
+    </div>
+    <div style="font-size:12px;color:#64748b;margin-top:12px;line-height:1.7">
+      归属：<b>${esc(d.admin_name)}</b>　有效期：${d.expires_at ? esc(fmtMcpTime(d.expires_at)) : "永久"}
+    </div>`;
+}
+
+function skillDoneCreate() {
+  if (!skillModal) return;
+  skillModal.createdToken = null;
+  renderSkillModal();
+}
+
+function copyMcpToken() {
+  const el = document.getElementById("mt-token");
+  if (!el) return;
+  const txt = el.textContent || "";
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => toast("已复制到剪贴板")).catch(() => toast("复制失败，请手动选择", false));
+  } else {
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    toast("已选中，请按 Ctrl+C 复制");
+  }
+}
+
+async function toggleMcpToken(id, enabled) {
+  try {
+    await adminApi(`/mcp/tokens/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) });
+    toast(enabled ? "令牌已启用" : "令牌已停用");
+    mcpChanged();
+  } catch (e) {
+    toast(`操作失败：${e.message}`, false);
+  }
+}
+
+async function delMcpToken(id) {
+  const it = (state.mcpTokens || []).concat((skillModal && skillModal.tokens) || []).find(x => x.id === id);
+  const ok = await uiConfirm(`确定删除令牌「${it ? (it.name || "未命名") : id}」？删除后使用该令牌的 Agent 会立即无法访问。`, {
+    title: "删除 MCP 令牌", okText: "删除", danger: true,
+  });
+  if (!ok) return;
+  try {
+    await adminApi(`/mcp/tokens/${id}`, { method: "DELETE" });
+    toast("已删除");
+    if (state.mcpFilters && state.mcpFilters.token_id === id) state.mcpFilters.token_id = "";
+    mcpChanged();
+  } catch (e) {
+    toast(`删除失败：${e.message}`, false);
+  }
+}
+
 /* ---------------- Hash 路由：#/栏目名 或 #/articles/子标签 ---------------- */
 const ART_TAB_KEYS = ["all", "draft", "tracked", "publishing", "adjusted", "failed", "generating", "user", "promo"];
 
@@ -5550,9 +7449,11 @@ async function switchView(name, opts = {}) {
     const fallback = firstAllowed();
     if (fallback !== name) { name = fallback; }
   }
-  /* 离开内容管理时清空搜索词：避免切回来还残留过滤条件，0 结果时被误读成「暂无文章」 */
+  /* 离开内容管理时清空搜索词与提问过滤：避免切回来还残留过滤条件，0 结果时被误读成「暂无文章」 */
   if (state.view === "articles" && name !== "articles") {
     artState.q = "";
+    artState.queryId = null;
+    artState.queryStr = "";
   }
   state.view = name;
   /* 内容管理有子标签：进入时按 hash 还原（如 #/articles/tracked） */

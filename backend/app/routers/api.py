@@ -24,10 +24,10 @@ from typing import Optional
 import requests
 import urllib3
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import desc, func
+from sqlalchemy import desc, func, or_
 from sqlalchemy.orm import Session
 
 from .. import metrics
@@ -39,12 +39,25 @@ def _apply_filters_pub(q, brand_id: str, **f):
     return metrics._apply_filters(q, brand_id, **f)
 from ..database import get_db, SessionLocal
 from ..platforms import platform_label as _platform_label
+from .portal_auth import portal_brand_ids
+from .auth_admin import resolve_optional_admin
 
 router = APIRouter(prefix="/api")
 
 # 文章状态语义（对齐抓包 content_008.json）
 ARTICLE_STATUS = {1: "草稿", 2: "发布中", 3: "已发布", 4: "已下线"}
 PROMPT_STATUS = {1: "启用", 2: "停用"}
+
+
+def _scoped_brands(db: Session) -> list:
+    """按当前门户账号的品牌范围过滤品牌列表；后台管理员/公开接口不限制。"""
+    ids = portal_brand_ids()
+    q = db.query(m.Brand).filter(m.Brand.deleted_at.is_(None))
+    if ids is not None:
+        if not ids:
+            return []
+        q = q.filter(m.Brand.id.in_(ids))
+    return q.order_by(m.Brand.created_at.asc()).all()
 
 
 def row(obj):
@@ -182,16 +195,12 @@ def data_quality(brand_id: str, db: Session = Depends(get_db)):
 @router.get("/meta")
 def meta(db: Session = Depends(get_db)):
     team = db.query(m.Team).first()
-    brand = db.query(m.Brand).filter(m.Brand.deleted_at.is_(None)).first()
+    brands = _scoped_brands(db)
+    brand = brands[0] if brands else None
     return {
         "team": row(team) if team else None,
         "brand": row(brand) if brand else None,
-        "brands": [
-            row(b) for b in db.query(m.Brand)
-            .filter(m.Brand.deleted_at.is_(None))
-            .order_by(m.Brand.created_at.asc())
-            .all()
-        ],
+        "brands": [row(b) for b in brands],
         "platforms": sorted(
             (row(p) for p in db.query(m.Platform).filter(m.Platform.enabled.is_(True)).all()),
             key=lambda p: platform_sort_key(p["code"]),
@@ -1131,7 +1140,7 @@ def dashboard_overview(brand_id: str, days: int = 14,
 @router.get("/team/overview")
 def team_overview(db: Session = Depends(get_db)):
     team = db.query(m.Team).first()
-    brands = db.query(m.Brand).filter(m.Brand.deleted_at.is_(None)).all()
+    brands = _scoped_brands(db)
     rows = []
     for brand in brands:
         mt = metrics.mention_stats(db, brand.id)
@@ -1492,6 +1501,7 @@ def prompts(
     # 真实采集记录数（剔除 demo 回填）：提问明细据此判断"从未成功采集过"，默认勾选可分配
     real_map: dict[str, int] = {}
     success_plat_map: dict[str, set[str]] = {}
+    today_start = now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
     if ids:
         real_rows = (
             db.query(m.AnswerRecord.prompt_id, func.count(m.AnswerRecord.id))
@@ -1504,12 +1514,13 @@ def prompts(
             .all()
         )
         real_map = {pid: int(cnt) for pid, cnt in real_rows}
-        # 每提问已成功的平台（非 demo）：模型配置标红 / 补采跳过用
+        # 今日已成功的平台（非 demo）：渠道状态按自然日重置，昨日成功仍需今日重采。
         plat_rows = (
             db.query(m.AnswerRecord.prompt_id, m.AnswerRecord.platform_code)
             .filter(
                 m.AnswerRecord.brand_id == brand_id,
                 m.AnswerRecord.prompt_id.in_(ids),
+                m.AnswerRecord.collected_at >= today_start,
                 func.coalesce(m.AnswerRecord.surface, "") != "demo",
                 m.AnswerRecord.platform_code.isnot(None),
                 m.AnswerRecord.platform_code != "",
@@ -1841,6 +1852,52 @@ def product_flow(brand_id: str, db: Session = Depends(get_db)):
     }
 
 
+def _product_entities(cards):
+    """商品层：商品卡按 平台+商品ID(pid) 聚合成商品实体（无 pid 退回 名称+品牌）。
+
+    口径：曝光=各卡 exposure 合计；价格=有价卡里的最低价（对用户最优惠的报价）；
+    在售店铺=卡上去重店铺列表；归属=任一张卡是 own 即记 own。
+    """
+    ent: dict = {}
+    for x in cards:
+        key = (
+            f"{x.platform_code or ''}:{x.pid}"
+            if x.pid
+            else f"name:{(x.product_name or '').strip()}|{(x.brand_name or '').strip()}"
+        )
+        e = ent.get(key)
+        if e is None:
+            e = ent[key] = {
+                "name": x.product_name,
+                "brand_name": x.brand_name or "",
+                "pid": x.pid or "",
+                "platform": x.platform_code or "doubao",
+                "image_url": x.image_url or "",
+                "sales_text": x.sales_text or "",
+                "price": 0,
+                "price_label": "",
+                "shops": [],
+                "exposure": 0,
+                "card_count": 0,
+                "card_type": "competitor",
+            }
+        e["exposure"] += x.exposure_count or 0
+        e["card_count"] += 1
+        if x.card_type == "own":
+            e["card_type"] = "own"
+        if (x.price or 0) > 0 and (not e["price"] or (x.price or 0) < e["price"]):
+            e["price"] = x.price
+            e["price_label"] = x.price_label or ""
+        e["image_url"] = e["image_url"] or (x.image_url or "")
+        e["sales_text"] = e["sales_text"] or (x.sales_text or "")
+        sn = (x.shop_name or "").strip()
+        if sn and sn not in [s["name"] for s in e["shops"]]:
+            e["shops"].append({"name": sn, "label": x.shop_label or ""})
+    out = list(ent.values())
+    out.sort(key=lambda e: e["exposure"], reverse=True)
+    return out
+
+
 @router.get("/product-cards")
 def product_cards(brand_id: str, db: Session = Depends(get_db)):
     cards = (
@@ -1851,14 +1908,33 @@ def product_cards(brand_id: str, db: Session = Depends(get_db)):
     )
     own = sum(x.exposure_count or 0 for x in cards if x.card_type == "own")
     competitor = sum(x.exposure_count or 0 for x in cards if x.card_type != "own")
+    priced = [x for x in cards if (x.price or 0) > 0]
+    # 回答运行层：每次采集回答是否挂了卡（商品卡是快照，不按时间过滤；回答取全量）
+    linked_ids = {x.answer_id for x in cards if x.answer_id}
+    runs_q = db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == brand_id)
+    runs_total = runs_q.count()
+    runs_with_card = runs_q.filter(m.AnswerRecord.id.in_(linked_ids)).count() if linked_ids else 0
+    runs_without_card = max(0, runs_total - runs_with_card)
     return {
         "list": [row(x) for x in cards],
+        # 商品层：卡片按商品ID聚合后的商品实体（漏斗 提问→商品卡→商品→店铺 的"商品"）
+        "products": _product_entities(cards),
         "summary": {
             "card_count": len(cards),
             "own_exposure": own,
             "competitor_exposure": competitor,
             "own_share": round(own / (own + competitor) * 100, 2) if own + competitor else 0,
             "unlinked": metrics.unlinked_card_count(db, brand_id),
+            # 「不含商品卡」：窗口内回答总数 − 挂了卡的回答数（对齐企点商品GEO 漏斗）
+            "runs_total": runs_total,
+            "runs_with_card": runs_with_card,
+            "runs_without_card": runs_without_card,
+            "no_card_rate": round(runs_without_card / runs_total * 100, 2) if runs_total else 0,
+            # 卡片质量口径：有图/有价/有券/有店铺 ID 的占比，用于判断采到的卡能不能复用
+            "stores_count": len({(x.shop_name or "").strip() for x in cards if (x.shop_name or "").strip()}),
+            "avg_price": round(sum(x.price or 0 for x in priced) / len(priced), 2) if priced else 0,
+            "coupon_count": sum(1 for x in cards if (x.promo_tags or "") or (x.coupon_text or "")),
+            "image_count": sum(1 for x in cards if x.image_url),
         },
     }
 
@@ -1869,7 +1945,7 @@ def product_cards(brand_id: str, db: Session = Depends(get_db)):
 @router.get("/brands")
 def brands(db: Session = Depends(get_db)):
     items = []
-    for brand in db.query(m.Brand).filter(m.Brand.deleted_at.is_(None)).all():
+    for brand in _scoped_brands(db):
         data = row(brand)
         data["competitors"] = [
             row(c) for c in db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
@@ -1911,9 +1987,16 @@ def articles(
     origin: str = "",       # ai/local/published
     article_type: str = "", # normal/promo
     q: str = "",            # 标题搜索
+    request: Request = None,
     db: Session = Depends(get_db),
 ):
     query = db.query(m.Article).filter(m.Article.brand_id == brand_id)
+    # 后台带登录态访问时按归属过滤：超管看全部，普通管理员只看「本人名下 + 未归属」
+    _me = resolve_optional_admin(request, db) if request is not None else None
+    if _me and not _me.is_super:
+        query = query.filter(
+            or_(m.Article.owner_admin_id == _me.id, m.Article.owner_admin_id == 0)
+        )
     if state:
         query = query.filter(m.Article.article_state == state)
     if origin:
@@ -2223,7 +2306,9 @@ def article_tracking(
 
 
 @router.get("/materials")
-def materials(brand_id: str, page: int = 1, page_size: int = 50, db: Session = Depends(get_db)):
+def materials(brand_id: str, page: int = 1, page_size: int = 50,
+              db: Session = Depends(get_db)):
+    # 知识库为品牌内「共同所有」：不按归属过滤，所有管理员看到同一份素材
     q = db.query(m.Material).filter(m.Material.brand_id == brand_id)
     total = q.count()
     items = (

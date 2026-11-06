@@ -22,13 +22,20 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.timeutil import now_cn
 
+from .. import answer_quality
 from .. import collector
 from .. import failures as failures_svc
 from .. import models as m
+from ..batch_lifecycle import (
+    release_previous_day_ai_batches,
+    release_previous_day_assignment_batches,
+    start_of_today,
+)
 from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..database import get_db, SessionLocal
 from .auth_admin import guard, get_current_admin
@@ -50,6 +57,8 @@ _STOP_EVENTS: dict[str, threading.Event] = {}
 # 指纹登录流程状态：fp -> {"status", "platform", "log", "error"}（同一指纹同时只允许一个登录流程）
 _LOGIN_JOBS: dict[str, dict] = {}
 _LOGIN_EVENTS: dict[str, threading.Event] = {}
+
+from ..collect_rules import apply_rule_selectors, rule_admin_id, rules_for, skip_disabled_all
 
 log = logging.getLogger("collect_share")
 
@@ -117,7 +126,10 @@ def _reconcile_batch_completion(
         for p in db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()
     }
     visible = {p["code"] for p in _required_platforms(db, share, prompt_ids)}
-    done_map = successful_platforms(db, share.brand_id, prompt_ids)
+    # 只认本批次创建之后产生的成功回答：历史采集不算完成
+    # （否则隔天新建分享会被历史数据瞬间判成「已完成」，小部件领不到任何任务）
+    done_map = successful_platforms(db, share.brand_id, prompt_ids,
+                                    since=batch.created_at)
     results = dict(batch.prompt_results or {})
     changed = False
     for pid in prompt_ids:
@@ -187,34 +199,34 @@ def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
     brand_id = prompts[0].brand_id
     if any(p.brand_id != brand_id for p in prompts):
         raise HTTPException(400, "勾选的提问跨品牌，请按品牌分别分配")
-    # AI 采集还有未完成勾选项时，也不能换用分配采集开始下一批。
-    ai_batch = (
-        db.query(m.PromptCollectBatch)
-        .filter(
-            m.PromptCollectBatch.brand_id == brand_id,
-            m.PromptCollectBatch.status.in_(("running", "incomplete")),
-        )
-        .order_by(m.PromptCollectBatch.created_at.desc())
-        .first()
+    release_previous_day_ai_batches(db, brand_id=brand_id)
+    release_previous_day_assignment_batches(
+        db, brand_id=brand_id, active_ids=set(_RUNNING),
     )
-    if ai_batch:
-        completed = set(ai_batch.completed_prompt_ids or [])
-        pending = [pid for pid in (ai_batch.prompt_ids or []) if pid not in completed]
-        raise HTTPException(
-            400,
-            f"AI 采集还有 {len(pending)} 个勾选项未完成，必须先全部采成功，"
-            "不能切换到分配采集开始下一批",
-        )
     # 上个分配采集没跑完时不允许创建新分配（防止多份分享同时抢占提问）。
     # 注意：批次是分享页领取时才创建的，新分享可能 0 批次，所以必须按分享级进度判断，
     # 而不是数未完成批次（否则从未被领取的分享会被漏掉，导致可以重复创建）。
     blocked: m.CollectShare | None = None
+    replaced_unclaimed: list[str] = []
     for s0 in db.query(m.CollectShare).filter(m.CollectShare.brand_id == brand_id).all():
+        batches0 = db.query(m.CollectShareBatch).filter(
+            m.CollectShareBatch.share_id == s0.id
+        ).all()
+        if not batches0:
+            # 从未被任何设备领取的分享不会产生任务锁；管理员重新生成时直接作废。
+            replaced_unclaimed.append(s0.id)
+            db.delete(s0)
+            continue
         pids0 = s0.prompt_ids or []
         if not pids0:
             continue
+        # 跨日自动解锁：昨日及更早创建的分享不再阻塞新分配（批次锁已在上面释放），
+        # 仅当它仍有正在进行中的采集批次时才继续按完成度阻塞，防止同提问被并行抢占。
+        if s0.created_at and s0.created_at < start_of_today():
+            if not any(b0.id in _RUNNING for b0 in batches0):
+                continue
         done0: set[str] = set()
-        for b0 in db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == s0.id).all():
+        for b0 in batches0:
             done0.update(_success_ids(b0))
         if len(done0 & set(pids0)) < len(pids0):
             blocked = s0
@@ -231,18 +243,53 @@ def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
         created_at=now_cn(),
     )
     db.add(x)
+    locked_batch = m.CollectShareBatch(
+        id=_new_id(),
+        share_id=x.id,
+        fingerprint="__unbound__",
+        prompt_ids=list(ids),
+        adapter="browser",
+        status="assigned",
+        prompt_results={},
+        platform_results={},
+        log=[f"[{now_cn().strftime('%Y-%m-%d %H:%M:%S')}] "
+             "分享生成时创建批次并锁定提问"],
+        created_at=now_cn(),
+    )
+    db.add(locked_batch)
     admin = get_current_admin()
+    if replaced_unclaimed:
+        db.add(m.AuditLog(
+            team_id="",
+            user_name=admin.username if admin else "system",
+            action="重新生成分享时作废未领取旧分享",
+            target_type="collect_share",
+            target_id=",".join(replaced_unclaimed)[:64],
+            target_name=f"{len(replaced_unclaimed)} 个未领取分享",
+            detail={"share_ids": replaced_unclaimed, "brand_id": brand_id},
+            ip="admin-console",
+            created_at=now_cn(),
+        ))
     db.add(m.AuditLog(team_id="", user_name=admin.username if admin else "system",
                       action="创建分配采集分享", target_type="collect_share", target_id=x.id,
                       target_name=x.note or f"{len(ids)} 条提问",
                       detail={"count": len(ids)}, ip="admin-console",
                       created_at=now_cn()))
     db.commit()
-    return {**_row(x), "min_share": MIN_SHARE, "batch_size": BATCH_SIZE}
+    return {
+        **_row(x),
+        "min_share": MIN_SHARE,
+        "batch_size": BATCH_SIZE,
+        "replaced_unclaimed": len(replaced_unclaimed),
+        "batch_id": locked_batch.id,
+    }
 
 
 @admin_router.get("/collect-assign")
 def list_shares(brand_id: str | None = None, db: Session = Depends(get_db)):
+    release_previous_day_assignment_batches(
+        db, brand_id=brand_id, active_ids=set(_RUNNING),
+    )
     # 品牌隔离：必须带 brand_id 才能按品牌过滤；不带 brand_id 的全量查询仅超级管理员可用，
     # 避免普通管理员绕过前端直接拿到跨品牌数据（含分享 token）。
     q = db.query(m.CollectShare)
@@ -396,6 +443,9 @@ def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Opti
     )
     if not s:
         raise HTTPException(404, "分享链接无效或已删除")
+    release_previous_day_assignment_batches(
+        db, brand_id=s.brand_id, active_ids=set(_RUNNING),
+    )
     total = s.prompt_ids or []
 
     all_batches = (
@@ -409,6 +459,20 @@ def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Opti
         reconciled = _reconcile_batch_completion(db, s, b) or reconciled
     if reconciled:
         db.commit()
+
+    # 分享创建时已创建未绑定设备批次；首个设备领取时直接绑定该批次。
+    unbound = next(
+        (b for b in all_batches
+         if b.fingerprint == "__unbound__" and b.status in ACTIVE_BATCH_STATUSES),
+        None,
+    )
+    if unbound:
+        unbound.fingerprint = fp
+        unbound.log = (unbound.log or [])[-200:] + [
+            f"[{now_cn().strftime('%H:%M:%S')}] 批次绑定到设备 {fp[:8]}…"
+        ]
+        db.commit()
+        return s, unbound, False
 
     # 已有未完成批次 → 直接返回（指纹绑定，刷新/重开都在）
     batch = next(
@@ -489,6 +553,8 @@ def open_share(token: str, fp: str, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 # 平台默认拟人间隔（秒）；execution_config 里的 desktop_interval/interval 优先
 _DESKTOP_INTERVALS = {"qwen": [120, 300], "doubao": [90, 240]}
+# 单条回答等待时间下限（秒）：DeepSeek/豆包有长思考/联网搜索阶段，且管理端可能存了旧值 120
+_DESKTOP_TIMEOUT_FLOOR = {"deepseek": 300, "doubao": 300}
 # 安装包位置：backend/data/downloads（本地与 Docker 数据卷一致），可用环境变量覆盖
 _DESKTOP_EXE_NAME = "AnswerBitCollector.exe"
 
@@ -502,7 +568,7 @@ def _norm_fp(fp: str) -> str:
 
 def _desktop_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) -> list[dict]:
     """桌面组件可见的平台配置：只下发 chat_url / 选择器 / 间隔，绝不下发登录档案与密钥。"""
-    from ..collector_browser import DEFAULT_SELECTORS, PLATFORM_SELECTORS
+    from ..collector_browser import merge_platform_selectors
 
     plats = _required_platforms(db, s, prompt_ids)
     cfgs = {
@@ -514,11 +580,10 @@ def _desktop_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) ->
     out = []
     for p in plats:
         ec = cfgs.get(p["code"]) or {}
-        selectors = {
-            **DEFAULT_SELECTORS,
-            **PLATFORM_SELECTORS.get(p["code"], {}),
-            **(ec.get("selectors") or {}),
-        }
+        selectors = merge_platform_selectors(p["code"], ec.get("selectors"))
+        _rule_owner = rule_admin_id(db, s.created_by)
+        if _rule_owner:
+            selectors = apply_rule_selectors(db, _rule_owner, p["code"], selectors)
         interval = (
             ec.get("desktop_interval")
             or ec.get("interval")
@@ -530,10 +595,15 @@ def _desktop_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) ->
             lo, hi = 45.0, 120.0
         if lo > hi:
             lo, hi = hi, lo
+        try:
+            timeout = int(ec.get("timeout") or 120)
+        except (TypeError, ValueError):
+            timeout = 120
+        timeout = max(timeout, _DESKTOP_TIMEOUT_FLOOR.get(p["code"], 120))
         out.append({
             "code": p["code"], "name": p["name"], "chat_url": p.get("chat_url") or "",
             "selectors": selectors,
-            "timeout": int(ec.get("timeout") or 120),
+            "timeout": timeout,
             # 本机组件不按服务器节奏跑，给一个更保守的下限
             "interval": [max(15.0, lo), max(15.0, hi)],
         })
@@ -572,6 +642,9 @@ def desktop_start(token: str, payload: DesktopStartBody, db: Session = Depends(g
     """桌面组件开始采集：只置状态与日志，真正执行在访客本机。"""
     fp = _norm_fp(payload.fp)
     s = _get_share(db, token)
+    release_previous_day_assignment_batches(
+        db, brand_id=s.brand_id, active_ids=set(_RUNNING),
+    )
     batch = _active_batch(db, s.id, fp)
     if not batch:
         raise HTTPException(404, "没有进行中的批次，请先在小组件里重新连接任务")
@@ -599,6 +672,10 @@ class DesktopPlatformResult(BaseModel):
     answer_text: str = ""
     links: list[str] = []
     error: str = ""
+    # 采集器是否确认「生成完成」；False = 等到总超时按当前内容返回，需要补采
+    complete: bool = True
+    # 完成判据来源：stream（网络层）/ dom（正文稳定）/ timeout
+    completion_source: str = ""
 
 
 class DesktopPromptResult(BaseModel):
@@ -654,7 +731,16 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
     competitors = db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
 
     from ..collector import successful_platforms as _ok_plats
-    already = _ok_plats(db, brand.id, [payload.prompt_id]).get(payload.prompt_id, set()) & allowed
+    # 只认本批次创建之后的成功回答：历史成功不算，否则新一天的采集会被当成
+    # “补采已有成功”而丢弃回传正文（2026-11-05 修复）
+    already = _ok_plats(db, brand.id, [payload.prompt_id],
+                        since=batch.created_at).get(payload.prompt_id, set()) & allowed
+    _rule_owner2 = rule_admin_id(db, s.created_by)
+    if _rule_owner2 and skip_disabled_all(db, _rule_owner2):
+        _no_skip = set(allowed)  # 通用规则关闭「当天已采则跳过」：对所有平台生效
+    else:
+        _no_skip = {c for c, r in (rules_for(db, _rule_owner2).items() if _rule_owner2 else [])
+                    if c != "*" and r.skip_today is False}
 
     new_ids: list[tuple[str, str]] = []
     successes: set[str] = set(already)
@@ -665,12 +751,33 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
         if code not in allowed:
             continue
         # 补采回传「已有成功 / skipped」：计入成功，不再重复入库
-        if code in already or (pr.status == "skipped" and "已有成功回答" in (pr.error or "")):
+        if (code in already and code not in _no_skip) or (pr.status == "skipped" and "已有成功回答" in (pr.error or "")):
             successes.add(code)
             reported_statuses[code] = {"status": "success", "error": ""}
             continue
         text = (pr.answer_text or "").strip()[:100_000]
         if pr.status == "success" and text:
+            truncated, reason = answer_quality.looks_truncated(text, code)
+            is_complete = bool(pr.complete) and not truncated
+            if not pr.complete:
+                reason = "采集器未确认生成完成（等到总超时按当前内容返回）"
+            # 同一批次内已有「不完整」记录时先清掉（无论本次是否完整），
+            # 避免反复补采叠加重复记录，或补采成功后仍残留一条截断红标
+            stale = (db.query(m.AnswerRecord)
+                     .filter(m.AnswerRecord.brand_id == brand.id,
+                             m.AnswerRecord.prompt_id == payload.prompt_id,
+                             m.AnswerRecord.platform_code == code,
+                             m.AnswerRecord.collected_at >= batch.created_at,
+                             func.coalesce(m.AnswerRecord.is_complete, 1) == 0)
+                     .all())
+            for old in stale:
+                db.query(m.AnswerMention).filter(
+                    m.AnswerMention.answer_id == old.id).delete()
+                db.query(m.Citation).filter(
+                    m.Citation.answer_id == old.id).delete()
+                db.query(m.ProductCard).filter(
+                    m.ProductCard.answer_id == old.id).delete()
+                db.delete(old)
             mentions = collector.parse_mentions(text, brand, competitors)
             cites = _citations_from_links(pr.links, cfg_by_code[code].get("chat_url") or "")
             raw = collector.RawAnswer(answer_text=text, mentions=mentions, citations=cites)
@@ -682,10 +789,21 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
                     "profile_id": fp[:60],
                     "parser_version": collector.PARSER_VERSION,
                 },
+                is_complete=is_complete,
             )
+            # 完成判据来源（stream/dom/timeout）记入 raw，便于后台统计与平台改版预警
+            if pr.completion_source:
+                rec.raw = {**(rec.raw or {}), "completion_source": pr.completion_source[:20]}
             new_ids.append((brand.id, rec.id))
-            successes.add(code)
-            reported_statuses[code] = {"status": "success", "error": ""}
+            if is_complete:
+                successes.add(code)
+                reported_statuses[code] = {"status": "success", "error": ""}
+            else:
+                failures.append((code, "failed", f"疑似回答截断：{reason}；已标记补采"))
+                reported_statuses[code] = {
+                    "status": "failed",
+                    "error": f"疑似回答截断：{reason}；已标记补采",
+                }
         elif pr.status == "skipped":
             failures.append((code, "skipped", pr.error or "平台未配置对话页地址"))
             reported_statuses[code] = {
@@ -862,7 +980,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.16",
+        "version": "0.1.20",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""
@@ -1231,7 +1349,10 @@ def _prompt_needed_platforms(db: Session, s: m.CollectShare, prompt_ids: list[st
     prompts = {p.id: p for p in db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()}
     # 批次可见平台（启用且未停用）
     visible = {p["code"] for p in _required_platforms(db, s, prompt_ids)}
-    done_map = successful_platforms(db, s.brand_id, list(prompt_ids or []))
+    today_start = now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
+    done_map = successful_platforms(
+        db, s.brand_id, list(prompt_ids or []), since=today_start,
+    )
     out: dict[str, list[str]] = {}
     for pid in (prompt_ids or []):
         p = prompts.get(pid)
@@ -1258,7 +1379,10 @@ def _prompt_platform_statuses(
     }
     visible = {p["code"]: p.get("name") or p["code"]
                for p in _required_platforms(db, s, prompt_ids)}
-    done_map = successful_platforms(db, s.brand_id, prompt_ids)
+    today_start = now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
+    done_map = successful_platforms(
+        db, s.brand_id, prompt_ids, since=today_start,
+    )
     stored_all = dict(batch.platform_results or {})
     out: dict[str, list[dict]] = {}
     for pid in prompt_ids:

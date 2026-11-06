@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Answerbit · GEO优化引擎</title>
-  <link rel="stylesheet" href="assets/style.css?v=20261030" />
+  <link rel="stylesheet" href="assets/style.css?v=20261103a" />
 </head>
 <body>
 
@@ -12,9 +12,13 @@
 <header class="qd-bar">
   <span class="qd-menu">≡</span>
   <div class="qd-app">GEO优化引擎</div>
+  <div class="qd-user" id="qdUser" style="display:none">
+    <span id="qdUserName"></span>
+    <button type="button" id="qdLogout" onclick="portalLogout()">退出</button>
+  </div>
 </header>
 
-<div class="shell">
+<div class="shell" id="shell" style="display:none">
   <aside class="sidebar">
     <div class="brand-block">
       <div class="workspace-switch">
@@ -57,6 +61,19 @@
   </main>
 </div>
 
-<script src="assets/app.js?v=20261102b"></script>
+<!-- 登录层：前台数据必须登录后查看 -->
+<div id="portalLogin">
+  <div class="pl-card">
+    <div class="pl-logo">G</div>
+    <div class="pl-title">GEO 优化引擎</div>
+    <div class="pl-sub">请登录后查看品牌数据</div>
+    <input id="plUser" placeholder="用户名" autocomplete="username">
+    <input id="plPass" type="password" placeholder="密码" autocomplete="current-password">
+    <button id="plBtn" onclick="portalLogin()">登 录</button>
+    <div id="plErr"></div>
+  </div>
+</div>
+
+<script src="assets/app.js?v=20261103a"></script>
 </body>
 </html>

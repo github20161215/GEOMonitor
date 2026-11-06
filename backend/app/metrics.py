@@ -55,6 +55,8 @@ DEFAULT_PERIOD_DAYS = 14
 # --------------------------------------------------------------------------
 def _apply_filters(q: Query, brand_id: str, **f) -> Query:
     q = q.filter(m.AnswerRecord.brand_id == brand_id)
+    # 疑似截断的回答不计入指标（2026-11-06 DeepSeek 半截回答事故）
+    q = q.filter(func.coalesce(m.AnswerRecord.is_complete, 1) != 0)
     platform = f.get("platform")
     if platform and platform != "all":
         q = q.filter(m.AnswerRecord.platform_code == platform)

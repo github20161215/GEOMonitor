@@ -73,6 +73,9 @@ data/                  # 运行时数据：states/（登录态）、profiles/、
 - ~~**P2 剩余原生 prompt()**~~ **已于 2026-10-27 完成**：两文件各新增通用 `uiForm(fields, opts)` 居中表单弹窗（必填校验、Enter 提交、点遮罩取消），前台另加 `uiConfirm`。替换完毕：后台新增竞品/新增商品卡/修改价格，前台新增品牌（3 连问并 1 个表单）/删除品牌（红色危险按钮）/编辑品牌。两个文件已无任何原生 prompt/confirm/alert。
 - **P2 前端 5 个筛选器是 toast 占位**（状态/分组/平台等），需实装。
 - **P2 API Key 明文存库**：execution_config 里的 api_key 未加密，多团队使用前需加密存储或环境变量引用。
+- **P1 分享链接补填记录的情感未判定**（2026-11-04 发现，详见 9.106-1）：分享链接补填链路不走 AI 自动打标，列表「情感」列永远「未判定」。三条新华三记录（1793762823782578346 / 1793762790880111003 / 1793762770119023073）待后台补跑 `POST /api/admin/records/{id}/relabel`。长期方案：collect_share / mcp_api 写完正文后自动触发一次打标。
+- **P1 分享页截图不全**（详见 9.106-2）：`admin.py::_capture_share_screenshot()` 固定 1280×720 视口且非 full_page，长回答下半截被裁掉。待改 `full_page=True`（或按内容加高视口）+ 渲染完成判据替代固定 4.5s，然后对存量记录重截。
+- **P2 分享页抓取清理规则固化**（详见 9.106-3~5）：豆包 insert_text 不拼正文、DeepSeek [-N](url) 碎片转 citations、千问 UI 尾巴/乱码剔除、prompt_id 自动匹配同品牌提问——目前这些全靠人工用 MCP 逐条修，应收进 collect_share 采集器。
 - **P3 issues/reports/competitors 前台无页面入口**；商品卡缺时间序列（触发率无法算）。
 
 ## 六、密钥与凭证
@@ -166,7 +169,7 @@ data/                  # 运行时数据：states/（登录态）、profiles/、
 
 ## 九、2026-10-27 迭代（管理台）
 
-### 9.1 风格画像（移植自 AI-goe-cms）
+### 9.1 风格画像
 - 新表 `style_profiles`（按品牌隔离）：名称/适配平台/内容类型/意图/结构骨架/实体口径/证据规则/语言边界/篇幅/评分表/提示词模板/状态。
 - 接口 `/api/admin/style-profiles`：列表/新建/详情/更新/删除，同品牌内名称去重，写操作记审计。
 - 前端：侧边栏「内容画像」→「风格画像」，列表/详情/编辑三视图；品牌页原素材卡片同步替换为画像摘要。
@@ -843,3 +846,117 @@ data/                  # 运行时数据：states/（登录态）、profiles/、
 - 改法（admin/index.html）：卡片抽出 `artRankCardInner()`；右上角两个 chip「自家 / 全部信源」，默认 `ovArtScope="own"` 只列 `article_id` 非空的系统内登记文章（带真实状态、可点进详情）；切「全部信源」才混入站外 URL（灰色「站外内容」tag）。空态文案区分两种范围。
 - 实现：`ovArticles` 缓存当前概览数据，`setOverviewArtScope()` 只重绘该卡 `#cardArtRank` 的 innerHTML，不重新请求接口。
 - 验证：内嵌 JS node --check 通过；部署后容器 healthy、线上 /admin/ 200、镜像内确认函数已生效。备份 /root/geo_bak_20261102_artscope。
+
+### 9.95 设置 → 用户管理 + 前台 /app 强制登录（2026-11-03）
+- 需求：后台「设置」里增加用户管理；前台 app 页面必须这些用户登录后才能查看。
+- 决策（已确认）：用户按「可查看品牌」分配，越权品牌 403；入口仅超级管理员可见；前台账号只读（写操作仍走后台）。
+- 后端模型：`models.PortalUser`（portal_users：username/password_hash/display_name/brand_ids JSON/enabled/expires_at/remark/last_login_at），`create_all` 自动建表，与 admin_users 完全隔离。
+- 后端路由：
+  - `routers/portal_auth.py`：`POST /api/portal/auth/login|logout`、`GET /api/portal/auth/me`；会话用 HttpOnly Cookie `ab_portal`（30 天，SameSite=Lax，按 X-Forwarded-Proto 决定 Secure）——前台有 `<img src>` 类资源请求，只能靠 Cookie 带凭证。
+  - `portal_gate` HTTP 中间件（main.py 里先注册、CORS 后注册成外层）：`/api/*` 默认必须登录；公开白名单 = `/api/health`、`/api/portal/auth/*`、`/api/collect-share*`、`/api/mcp*`、`/api/admin*`、`/api/audit*`（后两者由各自 guard 鉴权）；后台管理员令牌直接放行；前台会话非 GET 一律 403「只读账号」；`brand_id` 必须在授权列表，缺参数 403。
+  - `routers/portal_admin.py`：`/api/admin/portal-users` 增删改查（super_guard，仅超管），品牌 id 落库前按真实品牌清洗。
+  - `api.py`：`_scoped_brands()` 让 `/api/meta`、`/api/brands`、`/api/team/overview` 三个聚合接口按会话品牌过滤（否则列表能绕过单条校验看到别家品牌）。
+- 会话失效：停用、改密、改品牌范围、改到期日都会把该用户所有 token 踢掉；中间件用登录时写入内存的身份快照（含 brand_ids/expires_at），每请求不查库。
+- 前端（frontend）：index.html 加登录层（`#portalLogin`）+ 顶条用户名/退出；app.js 统一在 `/api/*` 请求补 `brand_id`、401 回登录层、`adminApi` 前台直接拦成「只读视图」；文章新增/编辑、品牌新增/编辑/删除、平台启停入口在 portal 模式隐藏；截图 img 带 brand_id。
+- 后台（admin/index.html）：设置分组新增「用户管理」（超管可见），列表显示可看品牌/状态/有效期/最近登录，弹窗支持用户名、密码、显示名、品牌多选、到期日、备注、启用；未分配品牌时二次确认。
+- 部署：备份 `/root/geo_bak_20261103_portal/`（src_backup.tgz 2.7M + geo_before_portal.sql 552K）→ scp 10 个文件 → build + up -d。
+- 验收：本地 29/29 PASS（未登录 401、越权品牌 403、缺 brand_id 403、写操作 403、前台会话进后台 401、停用/到期/改密即时失效、health/collect-share 公开）；生产实测登录 200、meta/brands 只剩「新华三」、KEEP 403、POST 403；临时验收账号已删除，portal_users 现为 0 条（需在后台创建首个用户）。
+- 回滚：`cd /geomonitor && tar xzf /root/geo_bak_20261103_portal/src_backup.tgz && docker compose build geomonitor-api && docker compose up -d geomonitor-api`；库回滚用 geo_before_portal.sql。
+- 注意：登录态存内存，容器重启后前台用户需重新登录（与后台管理员一致）。
+
+### 9.96 新增 /dl/ 静态下载目录（auto-upload.zip）（2026-11-03）
+- 需求：把 `D:/htdocs/Agent-Ai/auto-upload.zip`（148M）放到服务器，给一个下载链接。
+- 做法：复用 cr-nginx 已有的 bind 挂载 `/opt/zssy/www -> /www`，在其下建 `dl/`，上传 `auto-upload.zip`；geo.zs-sy.com 配置新增 `location ^~ /dl/ { alias /www/dl/; autoindex off; }`（关闭目录浏览，no-store）。
+- 配置落两处：宿主机 `/opt/cashregister/deploy/docker/nginx/conf.d/geo.zs-sy.com.conf`（镜像 COPY 源，重建不丢）+ docker cp 进 cr-nginx 并 `nginx -s reload`（热重载，未重启容器，其他站点无影响）。
+- 备份：`/root/geo_bak_20261103_dl/geo.zs-sy.com.conf.bak`。
+- 链接：https://geo.zs-sy.com/dl/auto-upload.zip
+- 校验：本地 md5 62983f2d57e700f6d0afe7f490cd04a0 = 服务器磁盘 md5 = HTTP 实际下载 md5；content-length 154239066；支持 Range（206）；/dl/ 目录 403；/app/ /admin/ /api/health 均 200 无回归。
+- 备注：该目录公开可下载（无鉴权），换文件直接覆盖同名文件即可；删文件即链接失效。
+
+### 9.97 文章编辑弹窗：标题点击复制 + 正文 HTML 预览 + 复制正文按钮（2026-11-04）
+- 需求（截图）：内容管理编辑弹窗 ①标题点击可复制 ②正文按 HTML 展示 ③「保存修改」旁边加复制按钮。
+- 实现（admin/index.html，showArticleDetail）：
+  - 新增工具函数：`copyPlain()`（纯文本复制，execCommand 兜底）、`copyRichHtml()`（ClipboardItem 同时写 text/html + text/plain，兜底选区 execCommand，公众号/头条编辑器粘贴保留排版）、`mdToHtml()`（轻量 Markdown→HTML，支持 #/引用合并/有序无序列表/分割线/加粗/斜体/行内代码/链接，不引外部库）。
+  - 标题加 id=artDetailTitle，点击复制标题并 toast。
+  - 正文区加「编辑 / HTML 预览」分段切换，默认预览：预览用 mdToHtml 渲染当前编辑框内容（编辑后切回预览即时更新），带 scoped 样式（.artPrev）；切编辑回到 textarea，保存逻辑不变（始终读 textarea 值）。
+  - 按钮行新增「复制正文」：把当前内容渲染成 HTML 后富文本复制，纯文本兜底为原始 Markdown。
+- 验证：内嵌 JS node --check 通过；mdToHtml 用截图真实内容片段实测输出正确（blockquote/h3/ol/ul/b/a/code）；部署后容器 healthy、线上 /admin/ 200、镜像内新代码生效。备份 /root/geo_bak_20261104_artcopy。
+
+### 9.98 文章编辑弹窗：新增「复制 HTML」按钮（2026-11-04）
+- 需求（反馈）：HTML 预览没问题，但要能复制 HTML 全文。
+- 实现：按钮行在「复制正文」（富文本）旁新增「复制 HTML」——把 mdToHtml 渲染结果当纯文本复制（copyPlain），供贴 HTML 源码的场景。
+- 验证：node --check 通过；部署后容器 healthy、线上 /admin/ 200、镜像内确认生效。备份 /root/geo_bak_20261104_artcopy/index.html.v1。
+
+### 9.99 用户提问点标题 → 内容管理按该提问过滤文章（2026-11-04）
+- 需求（截图）：提问明细里点击 query，跳到内容管理，查看这个 query 下面的文章。
+- 实现（admin/index.html，纯前端，无后端改动）：
+  - 提问明细的提问标题改为蓝色可点击（悬停提示），onclick=goQueryArticles(promptId)。
+  - goQueryArticles：从 state.prompts 取 query_str，置 artState.{tab=all,q="",queryId,queryStr} 后 switchView("articles")。
+  - renderArticles：queryId 存在时按 a.query_id 过滤；搜索框旁显示「🔗 提问文本 ✕」蓝色标签，点 ✕（clearArticleQueryFilter）清除；空态文案区分「该提问下暂无关联文章」。
+  - switchView 离开内容管理时连同 queryId/queryStr 一起清空（与 artState.q 同策略），避免残留过滤。
+- 验证：node --check 通过；部署后容器 healthy、线上 /admin/ 200、镜像内确认生效。备份 /root/geo_bak_20261104_artcopy/index.html.v2。
+
+### 9.100 评分锁定线：>93 分的文章禁止重新评分（2026-11-04）
+- 反馈：用户记得「大于93分的文章要锁住不让评分」，但代码里找不到锁。核实结论：当前代码、tasks.md 全部历史（9.6 起）、git 全部提交里都没有过这条规则——**从未实现过，不是改丢的**。本次补上。
+- 后端（admin.py）：新增 `SCORE_LOCK_THRESHOLD = 93`；`POST /articles/{id}/score` 在 `quality_score > 93` 且非「超管 + force=1」时返回 409，提示分数与解锁方式。生成流程的自动评分走 `_score_article()` 内部函数，不受影响。
+- 前端（admin/index.html）：卡片操作区——锁定文章把「评分」按钮换成「🔒 N 分已锁定」徽章（半透明、悬停说明）；普通管理员点击 toast 提示；超管（ME.is_super）点击弹确认后走 `scoreArticle(id, true)` → `?force=1` 强制重评（scoreArticle 增加 force 参数，确认弹窗标题区分）。
+- 验证：py_compile + 内嵌 JS node --check 通过；部署后容器 healthy、线上 /admin/ 200、镜像内确认生效。备份 /root/geo_bak_20261104_scorelock/。
+
+### 9.101 风格画像 / 知识库删除权限：仅超管（2026-11-04）
+- 需求：风格画像和知识库除了超管都不能删，删除按钮只有超管可见。
+- 前端（admin/index.html）：风格画像列表行、知识库文件夹行、知识库素材行的「删除」按钮改为 `${ME.is_super ? ... : ""}`——普通管理员看不到删除入口（移动/预览/网站抓取/编辑不受影响）。
+- 后端（admin.py）：`DELETE /materials/{id}`、`DELETE /style-profiles/{id}` 先 `get_current_admin()`，非超管直接 403「仅超级管理员可删除…」，绕前端调用也删不掉。
+- MCP（mcp_api.py）：`DELETE /mcp/style-profiles/{id}`、`DELETE /mcp/materials/{id}` 在 ctx.ensure(模块) 后加 `if not ctx.is_super: 403`——外部 Agent 令牌所属管理员非超管时同样禁止删除（读/写/更新不受影响）。
+- 验收（本地库，5 项 + MCP 2 项全过）：P1/P2 普通管理员删画像/素材 403；P3 超管建临时画像 200；P4/P5 超管删临时画像/素材 200；MCP 令牌（非超管）删画像/素材均 403。测试账号与令牌已清理，数据恢复原状（profiles 1 / materials 4）。
+- 部署：备份 /root/geo_bak_20261104_delperm/ → scp 3 文件 → build + up -d，容器 healthy、线上 /admin/ 200、镜像内确认生效。
+
+### 9.102 「统计指标定义」「采集批次」纳入栏目权限（2026-11-04）
+- 反馈：管理员权限编辑里没有「统计指标定义」这一项，导致该栏目无法授权（顺带发现「采集批次」同样缺失）。
+- 原因：前端 NAV_PERMS 与后端 PERM_ALL / PERM_MAP 都是白名单式枚举，新增栏目时漏登记 → 权限弹窗里没有勾选项；后端 PERM_MAP 未映射的路径按「放行」处理，所以这两个栏目此前对**所有已登录管理员**实际可访问（越权口子）。
+- 前端（admin/index.html）：NAV_PERMS 增加 `["metricDefs","统计指标定义"]`、`["collectRuns","采集批次"]`（排在「回答记录」之后，与左侧导航顺序一致）；权限弹窗勾选框、"栏目权限"标签、左侧导航显隐、firstAllowed 兜底全部随 NAV_PERMS 自动生效。
+- 后端（auth_admin.py）：PERM_ALL 增加 metricDefs / collectRuns；PERM_MAP 增加 `("/metric-defs","metricDefs")`、`("/collection-runs","collectRuns")`（前缀同时覆盖带 id 的详情/改/删路径）。
+- 兼容性：未给存量普通管理员自动勾选——他们此前看不到这两个导航项，行为不变；需要谁用，超管在「管理员管理 → 编辑 → 可查看栏目」里勾上即可（线上现有 2 个普通管理员仍是原 15 项）。
+- 验收（本地库，16 项全过）：未授权读/写指标、读指标详情、读采集批次均 403；已授权栏目 /audit 仍 200；勾选后读指标、读采集批次、新增/删除临时指标均 200；超管两项均 200；测试账号/临时指标/日志已清理。
+- 部署：备份 /root/geo_bak_20261104_permmetric/ → scp admin/index.html + backend/app/routers/auth_admin.py → build + up -d；容器 healthy，线上 /admin/ 200、/api/health 200，镜像内 PERM_MAP 解析三条路径均命中新 key，未登录访问两接口 401。
+
+### 9.103 统计指标定义：删除按钮/删除接口仅超管（2026-11-04）
+- 需求：统计指标定义页面除超管外，其他管理员看不到删除按钮。
+- 前端（admin/index.html，renderMetricDefs）：操作列的「删除」改为 `ME.is_super ? rowBtn(...) : ""`；页头说明文案同步（普通管理员显示「可按品牌新增、编辑（删除仅限超级管理员）」）。新增/编辑保持开放。
+- 后端（admin.py，DELETE /metric-defs/{def_id}）：入口处 `get_current_admin()` 校验，非超管 403「仅超级管理员可删除统计指标定义」，绕前端直调也删不掉（与 9.101 画像/素材同一套三层一致做法；MCP 无指标模块，无需改）。
+- 验收（本地库，8/8 PASS）：普通管理员（仅授权 metricDefs）读列表/新增/编辑 200、删除 403；超管删除 200；未登录删除 401；测试账号与临时指标已清理。
+- 部署：备份 /root/geo_bak_20261104_metricdel/ → scp 2 文件 → build + up -d；容器 healthy、线上 /admin/ 200、镜像内 403 文案与前端 is_super 判断均生效。
+
+### 9.104 用户提问：删除仅超管 + 新增「复制标题」列（2026-11-04）
+- 需求：① 用户提问的删除按钮只有超管能看到 ② 提问明细增加一列，点击复制标题。
+- 前端（admin/index.html）：
+  - 提问分组行、提问明细行的「删除」改为 `ME.is_super ? ... : ""`（新增/编辑/启停/AI 抓取不受影响）。
+  - 提问明细表头插入「复制标题」列（在「提问」后），单元格为可点的「复制」小标签，点击调用新增的 `copyPromptTitle(id)` → copyPlain 写剪贴板并 toast「标题已复制」（失败有兜底提示）。
+  - 表头第 0/1 列仍由 JS 改成全选框与「分配采集」按钮，新列插在第 2 位不影响这两处索引。
+- 后端（admin.py）：`DELETE /prompts/{id}`、`DELETE /prompt-groups/{id}` 入口加 `_require_super_only(...)`，非超管 403（复用线上既有辅助函数）。
+- 验收：本地 12/12 PASS（普通管理员建/改 OK，删提问/删分组 403；超管删除 OK；未登录 401；静态检查列与 is_super 判断存在）；线上用临时普通管理员探测 8/8 PASS（三条删除均 403，已授权栏目可访问、未授权栏目 403、未登录 401），临时账号已删除。
+
+### 9.105 事故与修复：本地后端代码落后线上，覆盖导致功能回退（2026-11-04）
+- 现象：9.103 部署时把本地 `admin.py` 覆盖到线上后发现线上文件从 5231 行变 4836 行、体积 225KB→210KB，随即比对确认线上版本比本地仓库新。
+- 影响：10:42 那次覆盖让线上短暂丢失「核验标准负责人 / 文章格式 / 分享记录与分享截图（share-shot 免头 token）/ 品牌级核验标准迁移」等线上独有功能（10:42–11:00 约 18 分钟）。
+- 修复：从 `/root/geo_bak_20261104_metricdel/admin.py.bak`、`/root/geo_bak_20261104_permmetric/auth_admin.py.bak` 取回线上原件 → 用 `_patch_srv_perm.py` 在原件上重放本次改动（3 处删除超管校验 + 评分锁 93/force + 两个栏目权限）→ 重新构建部署。验证：`/api/admin/article-format`、`/verification-standard/owners`、`/records/*/share-shot.png` 由 404 恢复为 401（路由存在），容器 healthy。
+- 根因治理：把线上 `/geomonitor/backend/app` 整目录同步回本地（本地旧版备份在 `_recovery/local_backend_20261104/`），30 个 py 文件 md5 已与线上完全一致；同步后本地 3 套验收全过（提问删除 12/12、指标删除 8/8、栏目权限 16/16）。
+- 教训/约定：**以后改动后端前先 diff 线上文件**（线上为事实源），不要再默认本地仓库是最新；前端 admin/index.html 两侧已一致。
+
+### 9.106 采集补填（分享链接）反复踩的坑清单（2026-11-04 实录）
+> 背景：新华三品牌「企业园区网解决方案主流厂商有哪些？」三条分享链接记录（doubao `1793762823782578346` / qwen `1793762790880111003` / deepseek `1793762770119023073`），后台 11:26 自动抓过一次正文但质量不行，最终用 MCP `record_update` 逐条修复。以下错误在分享链接补填场景反复出现，做采集器 / 审查数据时逐条对照。
+
+1. **情感判定缺失（本次用户反馈①）**：分享链接补填链路（collect_share / MCP record_update）**不走采集自动 AI 打标**；且 `mcp_api.py` 改正文时会 `sentiment_judged=False` 重置。表现：列表「情感」列一直「未判定」。
+   修复路径：后台单条补跑 `POST /api/admin/records/{answer_id}/relabel`（admin.py:1914，需「AI 情感打标」已配置）；批量入口在 sentiment.py `label_answer_records(brand_id, [ids])`。
+   **顺序纪律：先补正文、后 relabel**——relabel 完再改正文会白判一次。
+2. **分享页截图不全（本次用户反馈②）**：`admin.py::_capture_share_screenshot()` 固定 `viewport 1280x720`、`page.screenshot()` 未开 `full_page`、固定 `wait_for_timeout(4500)`。长回答只截到首屏，用户看到「少截一部分」。待改：`full_page=True` + 等待正文渲染完成（如等对话容器出现/网络空闲），改完对存量记录调 `POST /records/{id}/share-shot` 重截。
+3. **豆包：引用气泡污染正文**。豆包分享页数据里 `meta_info[].tag_info` 带 `insert_text`（如 `(华为企业业...)`）+ `pos` + `url`，抓取时把它直接拼进了正文句中（「双料冠军华为企业业...。」）。**正文本体是干净的**，insert_text 只是悬浮引用标注；引用应写进 `citations` 表（`meta_info` 的 url + `text_card` 的 title/url，实测一条回答 11 条来源）。另外豆包分享页是 JS 渲染，WebFetch/可读文本拿不到内容，要解析页面内嵌 JSON（`message_snapshot.message_list`，多层 `&quot;` 转义，正文换行是 4 反斜杠+n）。
+4. **DeepSeek：引用被剥成孤立数字碎片**。正文里 `[-2](url)` 形态的行内引用被抓完后剩 `-\n2\n-\n7` 这类碎片行留在句尾。应：正则 `\s*-\n\d+(?:\n-\n\d+)*` 剔除（注意碎片紧跟句号，别要求前导换行），URL 写进 citations。分享页可直接 WebFetch，`[-N](url)` 可完整还原（本条 6 条引用）。
+5. **千问：页面 UI 文字入库**。尾巴三行「10篇来源 / 继续向千问提问 / 内容由AI生成，可能不准确，请注意核实」、结尾乱码 `[[inline_action_reply_1][(video_note_list_1`、表格表头行重复两遍，都进了正文。另外千问分享页是 JS 渲染壳（HTML 仅 4KB），**拿不到来源 URL**——引用留空即可，不要编。清理点：去重表头、删 UI 尾巴与乱码。
+6. **prompt_id / query_str 不落**。分享链接补填的记录提问列为空、`prompt_id=null`，指标按提问聚合时会漏。修复：MCP `record_update(prompt_id=...)`，注意**只能迁到同品牌下已存在的提问**（本例命中 `1793611114556348384`）。长期：collect_share 里按 query 文本自动匹配提问。
+7. **归属提醒**：MCP 令牌补填的数据归属令牌所属管理员；record_update 仅本人或超管可调。本次三条归属刘鹤，用超管令牌改的，无 403。
+
+### 9.106 验收 11-05 归属/结算修复：通过，另修两处（2026-11-05）
+- 验收结论：collect_share.py 结算 `since=batch.created_at` 在镜像内生效；3 条误判分享已删（备份表 3 条，线上 0 残留）；29 条回答 + 9 条提问归属 owner_admin_id=18；备份文件/表齐全；前端追踪链接可点击 + 「复制」按钮已上线；归属写入（collector.py:292 取 query 创建人）与超管划归接口在位。
+- 新发现①（数据）：19 条 answer_records.owner_admin_name 与 9 条 prompts.creator_name 存的是双重编码乱码（hex C3A5…，"刘鹤"被 latin1 转存，全库扫描其余 14 张表无乱码）。已用 UNHEX 字节级 UPDATE 修复为「刘鹤」，原值备份 _bak_mojibake_fix_20261105（28 行，含 src 标记）。
+- 新发现②（代码）：admin.py `_reconcile_prompt_batch_scope`（AI 批次重启恢复结算）同样未传 since，历史成功可把批次瞬间结完。已在服务器版 admin.py（5671 行版）上补 `since=batch.created_at`（与 collect_share 口径一致），重建上线（备份 /root/geo_bak_20261105_reconcile/），容器 healthy。
+- 再次同步：服务器 backend/app 全量同步回本地，md5 一致（今天另一会话的直接服务器改动曾造成本地又落后，5671 vs 5236 行）。

@@ -27,16 +27,22 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from .. import collector
 from .. import models as m
+from ..collect_rules import GLOBAL_RULES
+from .. import vs_standard as vs
+from ..batch_lifecycle import release_previous_day_ai_batches
 from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..platforms import BUILTIN_AI_PLATFORM_CODES, BUILTIN_AI_PLATFORM_SET
 from .. import sentiment as m_sa
 from ..database import get_db, SessionLocal
 from ..recompute import run as recompute_run
-from .auth_admin import guard, get_current_admin, super_guard
+from .auth_admin import TOKENS, guard, get_current_admin, super_guard
+from fastapi.responses import FileResponse
+from pathlib import Path
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(guard)])
 
@@ -145,6 +151,7 @@ def update_group(group_id: str, payload: GroupUpdate, db: Session = Depends(get_
 
 @router.delete("/prompt-groups/{group_id}")
 def delete_group(group_id: str, db: Session = Depends(get_db)):
+    _require_super_only("删除提问分组")
     g = db.get(m.PromptGroup, group_id)
     if not g:
         raise HTTPException(404, "group not found")
@@ -175,6 +182,7 @@ class PromptUpdate(BaseModel):
     status: Optional[int] = None
     tags: Optional[list[str]] = None
     platforms: Optional[list[str]] = None
+    owner_admin_id: Optional[int] = None  # 变更提问归属管理员（超管）：其名下回答记录跟随变更
 
 
 @router.post("/prompts")
@@ -231,6 +239,22 @@ def update_prompt(prompt_id: str, payload: PromptUpdate, db: Session = Depends(g
     if payload.platforms is not None:
         p.platforms = list(payload.platforms)
         changed["platforms"] = p.platforms
+    if payload.owner_admin_id is not None:
+        # query 变更管理员：提问创建人改为新管理员，其名下所有回答记录跟随变更
+        _require_super_for_owner()
+        a = db.get(m.AdminUser, payload.owner_admin_id)
+        if not a:
+            raise HTTPException(404, f"管理员不存在：{payload.owner_admin_id}")
+        p.creator_id = str(a.id)
+        p.creator_name = a.username
+        n = (db.query(m.AnswerRecord)
+             .filter(m.AnswerRecord.prompt_id == p.id)
+             .update({m.AnswerRecord.owner_admin_id: int(a.id),
+                      m.AnswerRecord.owner_admin_name: a.username},
+                     synchronize_session=False))
+        changed["owner_admin_id"] = int(a.id)
+        changed["owner_admin_name"] = a.username
+        changed["answers_followed"] = int(n)
     p.updated_at = now_cn()
     _audit(db, "编辑提问", "prompt", p.id, changed)
     db.commit()
@@ -270,6 +294,7 @@ def prompt_deletion_impact(prompt_id: str, db: Session = Depends(get_db)):
 
 @router.delete("/prompts/{prompt_id}")
 def delete_prompt(prompt_id: str, db: Session = Depends(get_db)):
+    _require_super_only("删除提问（含采集数据）")
     p = db.get(m.Prompt, prompt_id)
     if not p:
         raise HTTPException(404, "prompt not found")
@@ -346,6 +371,7 @@ def create_competitor(payload: CompetitorCreate, db: Session = Depends(get_db)):
 
 @router.delete("/competitors/{competitor_id}")
 def delete_competitor(competitor_id: str, db: Session = Depends(get_db)):
+    _require_super_only("删除竞品")
     c = db.get(m.Competitor, competitor_id)
     if not c:
         raise HTTPException(404, "competitor not found")
@@ -364,6 +390,7 @@ def delete_article(article_id: str, db: Session = Depends(get_db)):
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    _assert_owner_or_public(a)
     db.query(m.ArticlePrompt).filter(m.ArticlePrompt.article_id == article_id).delete()
     db.query(m.ArticleTag).filter(m.ArticleTag.article_id == article_id).delete()
     _audit(db, "删除文章", "article", article_id, {"title": a.title})
@@ -476,6 +503,7 @@ def create_material(payload: MaterialCreate, db: Session = Depends(get_db)):
         created_at=now_cn(),
         updated_at=now_cn(),
     )
+    _stamp_owner(x)
     db.add(x)
     _audit(db, "新增素材", "material", x.id, {"title": x.title})
     db.commit()
@@ -484,6 +512,7 @@ def create_material(payload: MaterialCreate, db: Session = Depends(get_db)):
 
 @router.delete("/materials/{material_id}")
 def delete_material(material_id: str, db: Session = Depends(get_db)):
+    _require_super_only("删除知识库素材 / 文件夹")
     x = db.get(m.Material, material_id)
     if not x:
         raise HTTPException(404, "material not found")
@@ -554,9 +583,16 @@ class StyleProfileUpdate(BaseModel):
 
 
 @router.get("/style-profiles")
-def list_style_profiles(brand_id: str, status: str = "", db: Session = Depends(get_db)):
+def list_style_profiles(brand_id: str, status: str = "", owner_admin_id: Optional[int] = None,
+                        db: Session = Depends(get_db)):
     _brand_or_404(db, brand_id)
     q = db.query(m.StyleProfile).filter(m.StyleProfile.brand_id == brand_id)
+    # 归属过滤：普通管理员只看「本人名下 + 未归属（公共池）」；超管可传 owner_admin_id 查看指定管理员的画像
+    _me = get_current_admin()
+    if _me and not _me.is_super:
+        q = q.filter(or_(m.StyleProfile.owner_admin_id == _me.id, m.StyleProfile.owner_admin_id == 0))
+    elif _me and owner_admin_id is not None and owner_admin_id >= 0:
+        q = q.filter(m.StyleProfile.owner_admin_id == owner_admin_id)
     if status:
         q = q.filter(m.StyleProfile.status == status)
     rows = q.order_by(m.StyleProfile.created_at.asc()).all()
@@ -599,6 +635,7 @@ def create_style_profile(payload: StyleProfileCreate, db: Session = Depends(get_
         created_at=now_cn(),
         updated_at=now_cn(),
     )
+    _stamp_owner(x)
     db.add(x)
     _audit(db, "新增风格画像", "style_profile", x.id, {"name": x.name})
     db.commit()
@@ -612,6 +649,7 @@ def get_style_profile(profile_id: str, db: Session = Depends(get_db)):
     x = db.get(m.StyleProfile, profile_id)
     if not x:
         raise HTTPException(404, "style profile not found")
+    _assert_sp_viewable(x)
     d = row(x)
     d["used_count"] = 0
     return d
@@ -622,6 +660,7 @@ def update_style_profile(profile_id: str, payload: StyleProfileUpdate, db: Sessi
     x = db.get(m.StyleProfile, profile_id)
     if not x:
         raise HTTPException(404, "style profile not found")
+    _assert_sp_owner_only(x, "修改")
     data = payload.model_dump(exclude_unset=True)
     if "name" in data:
         name = (data["name"] or "").strip()
@@ -654,9 +693,11 @@ def update_style_profile(profile_id: str, payload: StyleProfileUpdate, db: Sessi
 
 @router.delete("/style-profiles/{profile_id}")
 def delete_style_profile(profile_id: str, db: Session = Depends(get_db)):
+    _require_super_only("删除风格画像")
     x = db.get(m.StyleProfile, profile_id)
     if not x:
         raise HTTPException(404, "style profile not found")
+    _assert_sp_owner_only(x, "删除")
     _audit(db, "删除风格画像", "style_profile", profile_id, {"name": x.name})
     db.delete(x)
     db.commit()
@@ -755,6 +796,7 @@ def update_metric_def(def_id: str, payload: MetricDefUpdate, db: Session = Depen
 
 @router.delete("/metric-defs/{def_id}")
 def delete_metric_def(def_id: str, db: Session = Depends(get_db)):
+    _require_super_only("删除统计指标定义")
     x = db.get(m.MetricDef, def_id)
     if not x:
         raise HTTPException(404, "metric def not found")
@@ -995,6 +1037,56 @@ def _validate_query_id(db: Session, brand_id: str, query_id: str, required: bool
     return qid
 
 
+def _assert_sp_viewable(obj) -> None:
+    """风格画像查看：超管可查看任何管理员的画像；普通管理员仅本人 + 未归属。"""
+    me = get_current_admin()
+    if me is None:
+        raise HTTPException(401, "未登录")
+    owner = getattr(obj, "owner_admin_id", 0) or 0
+    if me.is_super or owner in (0, me.id):
+        return
+    name = getattr(obj, "owner_admin_name", "") or "其他管理员"
+    raise HTTPException(403, f"该画像归属 {name}，当前账号无权查看")
+
+
+def _assert_sp_owner_only(obj, action: str = "修改") -> None:
+    """风格画像写操作：归属固定为创建人，超管也只能查看，不得代改（未归属公共池除外）。"""
+    me = get_current_admin()
+    if me is None:
+        raise HTTPException(401, "未登录")
+    owner = getattr(obj, "owner_admin_id", 0) or 0
+    if owner in (0, me.id):
+        return
+    name = getattr(obj, "owner_admin_name", "") or "其他管理员"
+    raise HTTPException(403, f"该画像归属 {name}，超管也只能查看，不能{action}")
+
+
+def _assert_owner_or_public(obj, action: str = "修改或删除") -> None:
+    """写操作归属校验：超管放行；未归属（0）视为公共；其余仅本人可改。
+
+    前端列表已按归属过滤，这里补后端强校验（前端过滤不能当授权）。
+    """
+    me = get_current_admin()
+    if me is None or me.is_super:
+        return
+    owner = getattr(obj, "owner_admin_id", 0) or 0
+    if owner in (0, me.id):
+        return
+    name = getattr(obj, "owner_admin_name", "") or "其他管理员"
+    raise HTTPException(403, f"该内容归属 {name}，当前账号无权{action}")
+
+
+def _stamp_owner(obj) -> None:
+    """后台创建的内容自动归属当前登录管理员（MCP 写入由 mcp_api 自行打归属）。
+
+    未归属（0）的内容按「公共池」处理：所有管理员可见，超管可后续划归。
+    """
+    me = get_current_admin()
+    if me is not None:
+        obj.owner_admin_id = me.id
+        obj.owner_admin_name = me.username
+
+
 def _new_article(db: Session, brand_id: str, title: str, **kw) -> m.Article:
     _brand_or_404(db, brand_id)
     a = m.Article(
@@ -1005,6 +1097,7 @@ def _new_article(db: Session, brand_id: str, title: str, **kw) -> m.Article:
         updated_at=now_cn(),
         **kw,
     )
+    _stamp_owner(a)
     db.add(a)
     return a
 
@@ -1151,6 +1244,7 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    _assert_owner_or_public(a)
     changed = {}
     if payload.article_state is not None:
         if payload.article_state not in ARTICLE_STATES:
@@ -1614,24 +1708,926 @@ def relabel_sentiment(brand_id: str, payload: SentimentRelabelBody, db: Session 
     return r
 
 
-# ---- 品牌级核验标准（AI 生文时注入提示词，满分 100 / 目标 90+） ----
+# ---- 核验标准（按「品牌 + 管理员」各一条；所有管理员都能创建自己的） ----
 class VerificationStandardUpdate(BaseModel):
     verification_standard: str
 
 
+def _vs_target_admin(db: Session, me, admin_id: Optional[int]):
+    """解析要读写的目标管理员：默认自己；超管可指定别人（代看 / 代改）。"""
+    if not me:
+        raise HTTPException(401, "请先登录")
+    if not admin_id or int(admin_id) == me.id:
+        return me
+    if not me.is_super:
+        raise HTTPException(403, "只能查看和修改自己的核验标准")
+    a = db.get(m.AdminUser, int(admin_id))
+    if not a:
+        raise HTTPException(404, "管理员不存在")
+    return a
+
+
+@router.get("/verification-standard/owners")
+def list_verification_owners(brand_id: str, db: Session = Depends(get_db)):
+    """超管用：该品牌下每个管理员的填写情况（弹窗顶部「管理员」下拉的数据源）。"""
+    me = get_current_admin()
+    if not me or not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以查看所有管理员的核验标准")
+    _brand_or_404(db, brand_id)
+    rows = {
+        r.admin_id: r
+        for r in db.query(m.VerificationStandard).filter(m.VerificationStandard.brand_id == brand_id).all()
+    }
+    out = []
+    for a in db.query(m.AdminUser).order_by(m.AdminUser.id.asc()).all():
+        r = rows.get(a.id)
+        out.append({
+            "admin_id": a.id,
+            "admin_name": a.username,
+            "is_super": bool(a.is_super),
+            "chars": len(r.content or "") if r else 0,
+            "updated_at": r.updated_at.strftime("%Y-%m-%d %H:%M") if r and r.updated_at else "",
+        })
+    return {"brand_id": brand_id, "list": out}
+
+
 @router.get("/verification-standard")
-def get_verification_standard(brand_id: str, db: Session = Depends(get_db)):
-    b = _brand_or_404(db, brand_id)
-    return {"brand_id": brand_id, "verification_standard": b.verification_standard or ""}
+def get_verification_standard(brand_id: str, admin_id: Optional[int] = None, db: Session = Depends(get_db)):
+    _brand_or_404(db, brand_id)
+    me = get_current_admin()
+    target = _vs_target_admin(db, me, admin_id)
+    row = vs.get_row(db, brand_id, target.id)
+    content = (row.content or "") if row else ""
+    return {
+        "brand_id": brand_id,
+        "admin_id": target.id,
+        "admin_name": target.username,
+        "is_mine": bool(me and target.id == me.id),
+        "verification_standard": content,
+        "chars": len(content),
+        "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M") if row and row.updated_at else "",
+    }
 
 
 @router.put("/verification-standard")
-def put_verification_standard(brand_id: str, payload: VerificationStandardUpdate, db: Session = Depends(get_db)):
-    b = _brand_or_404(db, brand_id)
-    b.verification_standard = payload.verification_standard
-    _audit(db, "编辑核验标准", "brand", brand_id, {"chars": len(payload.verification_standard)})
+def put_verification_standard(brand_id: str, payload: VerificationStandardUpdate,
+                              admin_id: Optional[int] = None, db: Session = Depends(get_db)):
+    """保存某管理员在该品牌下的核验标准（没有则新建）。只能改自己那套：超管可代看、不可代改。"""
+    _brand_or_404(db, brand_id)
+    me = get_current_admin()
+    target = _vs_target_admin(db, me, admin_id)
+    if me and target.id != me.id:
+        raise HTTPException(403, f"该核验标准归属 {target.username}，超管也只能查看，不能代改")
+    row = vs.upsert(db, brand_id, target.id, target.username, payload.verification_standard)
+    chars = len(payload.verification_standard or "")
+    _audit(db,
+           "编辑核验标准" if (me and target.id == me.id) else f"代改核验标准（{target.username}）",
+           "brand", brand_id, {"chars": chars, "admin": target.username})
     db.commit()
-    return {"ok": True, "brand_id": brand_id, "chars": len(payload.verification_standard)}
+    return {"ok": True, "brand_id": brand_id, "admin_id": target.id, "admin_name": target.username,
+            "chars": chars,
+            "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M") if row.updated_at else ""}
+
+
+# ---- 参考格式（文章交付格式底线；权限模型同核验标准：品牌 + 管理员各一条） ----
+class ArticleFormatUpdate(BaseModel):
+    article_format: str
+
+
+@router.get("/article-format/owners")
+def list_article_format_owners(brand_id: str, db: Session = Depends(get_db)):
+    """超管用：该品牌下每个管理员的参考格式填写情况。"""
+    me = get_current_admin()
+    if not me or not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以查看所有管理员的参考格式")
+    _brand_or_404(db, brand_id)
+    rows = {
+        r.admin_id: r
+        for r in db.query(m.ArticleFormat).filter(m.ArticleFormat.brand_id == brand_id).all()
+    }
+    out = []
+    for a in db.query(m.AdminUser).order_by(m.AdminUser.id.asc()).all():
+        r = rows.get(a.id)
+        out.append({
+            "admin_id": a.id,
+            "admin_name": a.username,
+            "is_super": bool(a.is_super),
+            "chars": len(r.content or "") if r else 0,
+            "updated_at": r.updated_at.strftime("%Y-%m-%d %H:%M") if r and r.updated_at else "",
+        })
+    return {"brand_id": brand_id, "list": out}
+
+
+@router.get("/article-format")
+def get_article_format(brand_id: str, admin_id: Optional[int] = None, db: Session = Depends(get_db)):
+    _brand_or_404(db, brand_id)
+    me = get_current_admin()
+    target = _vs_target_admin(db, me, admin_id)
+    row = db.query(m.ArticleFormat).filter(
+        m.ArticleFormat.brand_id == brand_id,
+        m.ArticleFormat.admin_id == target.id,
+    ).first()
+    content = (row.content or "") if row else ""
+    return {
+        "brand_id": brand_id,
+        "admin_id": target.id,
+        "admin_name": target.username,
+        "is_mine": bool(me and target.id == me.id),
+        "article_format": content,
+        "chars": len(content),
+        "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M") if row and row.updated_at else "",
+    }
+
+
+@router.put("/article-format")
+def put_article_format(brand_id: str, payload: ArticleFormatUpdate,
+                       admin_id: Optional[int] = None, db: Session = Depends(get_db)):
+    """保存某管理员在该品牌下的参考格式（没有则新建）。只能改自己那套：超管可代看、不可代改。"""
+    _brand_or_404(db, brand_id)
+    me = get_current_admin()
+    target = _vs_target_admin(db, me, admin_id)
+    if me and target.id != me.id:
+        raise HTTPException(403, f"该参考格式归属 {target.username}，超管也只能查看，不能代改")
+    row = db.query(m.ArticleFormat).filter(
+        m.ArticleFormat.brand_id == brand_id,
+        m.ArticleFormat.admin_id == target.id,
+    ).first()
+    if row is None:
+        row = m.ArticleFormat(brand_id=brand_id, admin_id=target.id,
+                              admin_name=target.username, content=payload.article_format or "")
+        db.add(row)
+    else:
+        row.admin_name = target.username
+        row.content = payload.article_format or ""
+    chars = len(payload.article_format or "")
+    _audit(db,
+           "编辑参考格式" if (me and target.id == me.id) else f"代改参考格式（{target.username}）",
+           "brand", brand_id, {"chars": chars, "admin": target.username})
+    db.commit()
+    return {"ok": True, "brand_id": brand_id, "admin_id": target.id, "admin_name": target.username,
+            "chars": chars,
+            "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M") if row.updated_at else ""}
+
+
+# ---- 分享链接登记（大模型回答记录：手动补录一条 AI 分享回答，先占位、后续再采集正文） ----
+class ShareRecordCreate(BaseModel):
+    brand_id: str
+    share_url: str
+    platform_code: str = ""
+    query_str: str = ""
+    note: str = ""
+
+
+_SHARE_THUMB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+
+
+def _fetch_share_thumb(url: str) -> str:
+    """尽力抓分享页缩略图（og:image → twitter:image → 首张 http 图片）；失败返回空串。
+
+    分享页多为 JS 渲染或需要登录，抓不到是常态——抓不到就留空，前端显示占位图。"""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _SHARE_THUMB_UA})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            html = resp.read(500_000).decode("utf-8", "ignore")
+        for pat in (
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<img[^>]+src=["\'](https?://[^"\']+\.(?:png|jpe?g|webp|gif))["\']',
+        ):
+            mm = re.search(pat, html, re.I)
+            if mm:
+                return mm.group(1).strip()
+    except Exception:  # noqa: BLE001  尽力而为
+        pass
+    return ""
+
+
+@router.post("/records/share")
+def create_share_record(payload: ShareRecordCreate, db: Session = Depends(get_db)):
+    """登记分享链接：立即新增一条空回答记录（无正文/无提及），预览里可见链接与缩略图。"""
+    _brand_or_404(db, payload.brand_id)
+    url = payload.share_url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "分享链接需以 http(s):// 开头")
+    me = get_current_admin()
+    rec = m.AnswerRecord(
+        id=_new_id(), brand_id=payload.brand_id, prompt_id=None,
+        platform_code=(payload.platform_code or "share").strip(),
+        query_str=(payload.query_str or "").strip(),
+        answer_text="", rank=0, sentiment="neutral", mentioned=False,
+        share_url=url, share_thumb=_fetch_share_thumb(url),
+        surface="", collected_at=now_cn(),
+        owner_admin_id=(me.id if me else 0) or 0,
+        owner_admin_name=(me.username if me else "") or "",
+        raw={"share_note": (payload.note or "").strip()},
+    )
+    db.add(rec)
+    _audit(db, "登记分享链接", "record", rec.id,
+           {"platform": rec.platform_code, "thumb": bool(rec.share_thumb)})
+    db.commit()
+    return {"ok": True, "record": {
+        "id": rec.id, "brand_id": rec.brand_id, "platform_code": rec.platform_code,
+        "share_url": rec.share_url, "share_thumb": rec.share_thumb,
+        "query_str": rec.query_str, "collected_at": now_cn().strftime("%Y-%m-%d %H:%M"),
+    }}
+
+
+class ShareThumbUpdate(BaseModel):
+    url: str = ""
+
+
+@router.patch("/records/{answer_id}/share-thumb")
+def update_share_thumb(answer_id: str, payload: ShareThumbUpdate, db: Session = Depends(get_db)):
+    """补抓/手动填分享缩略图。url 为空 = 服务端重新抓分享页（og:image 等）；
+    传 url = 手动指定图片地址（豆包等 JS 渲染页服务端抓不到，需手动补图）。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    url = (payload.url or "").strip()
+    if url:
+        if not url.startswith(("http://", "https://")):
+            raise HTTPException(400, "图片地址需以 http(s):// 开头")
+        rec.share_thumb = url[:1000]
+        source = "manual"
+    else:
+        if not rec.share_url:
+            raise HTTPException(400, "该记录没有分享链接，无法抓取缩略图")
+        rec.share_thumb = _fetch_share_thumb(rec.share_url)
+        source = "fetch"
+    _audit(db, "补抓分享缩略图" if source == "fetch" else "手动填分享缩略图",
+           "record", rec.id, {"ok": bool(rec.share_thumb)})
+    db.commit()
+    return {"ok": True, "share_thumb": rec.share_thumb, "source": source}
+
+
+class ShareUrlUpdate(BaseModel):
+    share_url: str = ""
+    fetch_thumb: bool = True
+
+
+@router.patch("/records/{answer_id}/share-url")
+def update_share_url(answer_id: str, payload: ShareUrlUpdate, db: Session = Depends(get_db)):
+    """给已有记录补填 / 修改分享链接（预览弹窗里无链接时直接粘贴，不新增记录）。
+    fetch_thumb=True 时顺带抓一张缩略图；抓不到不影响链接保存（可再手动填图）。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    url = (payload.share_url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "分享链接需以 http(s):// 开头")
+    old = (rec.share_url or "").strip()
+    rec.share_url = url[:1000]
+    if payload.fetch_thumb:
+        # 链接换过之后旧缩略图已不对应，抓不到新图就清空，避免张冠李戴
+        rec.share_thumb = _fetch_share_thumb(rec.share_url) or ""
+    _audit(db, "修改分享链接" if old else "补充分享链接", "record", rec.id,
+           {"old": old[:300], "new": rec.share_url, "thumb": bool(rec.share_thumb)})
+    db.commit()
+    return {"ok": True, "share_url": rec.share_url, "share_thumb": rec.share_thumb or ""}
+
+
+@router.delete("/records/{answer_id}")
+def delete_answer_record(answer_id: str, db: Session = Depends(get_db)):
+    """删除一条回答记录（仅超级管理员）。级联删品牌提及/引用信源/商品卡快照与
+    本地截图（分享页截图 / 对话长图），然后重算该品牌指标。"""
+    me = get_current_admin()
+    if not me or not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以删除回答记录")
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    brand_id = rec.brand_id
+    mention_n = db.query(m.AnswerMention).filter(
+        m.AnswerMention.answer_id == answer_id).delete()
+    cite_n = db.query(m.Citation).filter(
+        m.Citation.answer_id == answer_id).delete()
+    card_n = db.query(m.ProductCard).filter(
+        m.ProductCard.answer_id == answer_id).delete()
+    db.delete(rec)
+    db.flush()
+    try:  # 级联删本地截图文件，失败不影响记录删除
+        for _img in (_SHOT_DIR / f"{answer_id}.png", _SHOT_DIR / f"answer_{answer_id}.png"):
+            _img.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+    _audit(db, "删除回答记录", "record", answer_id,
+           {"brand": brand_id, "mentions": mention_n, "citations": cite_n, "cards": card_n})
+    db.commit()
+    try:
+        recompute_run(brand_id=brand_id)
+    except Exception:  # noqa: BLE001 指标重算失败不回滚已删数据
+        pass
+    return {"ok": True, "id": answer_id,
+            "removed": {"mentions": mention_n, "citations": cite_n, "product_cards": card_n}}
+
+
+@router.post("/records/{answer_id}/relabel")
+def relabel_record(answer_id: str, db: Session = Depends(get_db)):
+    """手动补跑 AI 情感打标（分享链接补填的记录不走采集自动打标，用这个补）。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    if not (rec.answer_text or "").strip():
+        raise HTTPException(400, "该记录还没有回答正文，无法判定情感")
+    stats = m_sa.label_answer_records(rec.brand_id, [rec.id])
+    if not stats.get("processed"):
+        raise HTTPException(400, "情感打标模型未配置或未启用，请先在「AI 情感打标」里配置")
+    # label_answer_records 用的是自建会话；先结束本会话事务再过期缓存，否则快照读回旧值
+    db.commit()
+    db.expire(rec)
+    return {"ok": True, "sentiment": rec.sentiment, "sentiment_judged": bool(rec.sentiment_judged),
+            "stats": {k: stats.get(k) for k in ("processed", "changed", "failed")}}
+
+
+# ---- 分享页截图：豆包等 AI 分享页为浏览器渲染，只能用无头 Chromium 截屏当缩略图 ----
+from ..share_shot import SHOT_DIR as _SHOT_DIR  # /app/backend/data/share_shots（挂载持久化）
+from ..share_shot import SHOT_URL_PREFIX as _SHOT_URL_PREFIX
+
+
+def _capture_share_screenshot(url: str, out_path: Path) -> bool:
+    """委托公共截图服务（backend/app/share_shot.py）：tmp + 原子替换 + 正文有效性判定。
+    保持原签名：成功返回 True；失败时目标文件保持原状（不破坏已有好图）。"""
+    from ..share_shot import capture as _ss_capture
+    return _ss_capture(url, out_path)["ok"]
+
+
+@router.post("/records/{answer_id}/share-shot")
+def capture_share_shot(answer_id: str, db: Session = Depends(get_db)):
+    """给分享页截屏并存盘（约 10~15 秒）；成功后 share_thumb 指向下发接口。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    if not (rec.share_url or "").strip():
+        raise HTTPException(400, "该记录没有分享链接")
+    out = _SHOT_DIR / f"{answer_id}.png"
+    if not _capture_share_screenshot(rec.share_url.strip(), out):
+        raise HTTPException(502, "截图失败：分享页打开超时、被拦截或已失效（可改用「手动填图」）")
+    rec.share_thumb = f"{_SHOT_URL_PREFIX}{answer_id}/share-shot.png"
+    _audit(db, "分享页截图", "record", rec.id, {"bytes": out.stat().st_size})
+    db.commit()
+    return {"ok": True, "share_thumb": rec.share_thumb}
+
+
+@router.get("/records/{answer_id}/share-shot.png")
+def share_shot_image(answer_id: str, request: Request, t: str = "", db: Session = Depends(get_db)):
+    """下发分享页截图。<img> 标签带不了 Authorization 头，允许 ?t=<后台登录token>；fetch 复制场景接受 Bearer 头。"""
+    _auth = request.headers.get("Authorization", "")
+    _bearer = _auth[7:].strip() if _auth.startswith("Bearer ") else ""
+    info = TOKENS.get(_bearer or t or "")
+    if not info or info["exp"] < now_cn():
+        raise HTTPException(401, "未登录或登录已过期")
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec or (rec.share_thumb or "") != f"{_SHOT_URL_PREFIX}{answer_id}/share-shot.png":
+        raise HTTPException(404, "screenshot not found")
+    f = (_SHOT_DIR / f"{answer_id}.png").resolve()
+    if f.parent != _SHOT_DIR.resolve() or not f.is_file():
+        raise HTTPException(404, "screenshot file missing")
+    return FileResponse(f, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+class AnswerShotBody(BaseModel):
+    html: str
+    query: str = ""
+    platform_label: str = ""
+
+
+def _capture_answer_html(answer_html: str, query: str, platform_label: str = "", out_path: Path = None) -> bool:
+    """把后台渲染好的 AI 回答 HTML 排版成一张对话长图（服务端 Playwright 存盘）。"""
+    import logging
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _e = lambda t: str(t or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    doc = (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
+        "body { font-family: -apple-system,'PingFang SC','Microsoft YaHei','Helvetica Neue',sans-serif;"
+        " background:#f0f2f5; margin:0; color:#1e293b; }"
+        ".wrap { width: 860px; padding: 28px 30px; box-sizing: border-box; }"
+        ".qrow { display: flex; justify-content: flex-end; margin-bottom: 22px; }"
+        ".q { max-width: 80%; background: linear-gradient(135deg,#4f6ef7,#7c5cf7); color:#fff;"
+        " padding: 12px 18px; border-radius: 14px 14px 4px 14px; font-size: 16px;"
+        " line-height: 1.6; box-shadow: 0 2px 10px rgba(79,110,247,.3); }"
+        ".plat { font-size: 12px; color:#8a94a6; margin: 0 0 6px 4px; }"
+        ".card { background:#fff; border-radius: 4px 16px 16px 16px;"
+        " box-shadow: 0 1px 8px rgba(15,23,42,.08); padding: 20px 24px; }"
+        ".meta { font-size: 11px; color:#b0b9c6; text-align: center; margin-top: 18px; }"
+        ".ans { font-size: 14px; line-height: 1.9; }"
+        ".ans h2,.ans h3,.ans h4,.ans h5 { margin: 16px 0 8px; line-height: 1.4; color:#0f172a; }"
+        ".ans p { margin: 8px 0; } .ans ul,.ans ol { margin: 8px 0; padding-left: 24px; }"
+        ".ans li { margin: 5px 0; }"
+        ".ans blockquote { margin:10px 0; padding:8px 12px; border-left:3px solid #c7d2fe;"
+        " background:#f5f7ff; color:#475569; border-radius:0 8px 8px 0; }"
+        ".ans code { background:#eef2f7; padding:1px 5px; border-radius:4px; font-size:13px; }"
+        ".ans a { color:#2563eb; text-decoration:none; }"
+        ".ans table { border-collapse: collapse; margin: 12px 0; width: 100%; }"
+        ".ans td,.ans th { border:1px solid #e2e8f0; padding: 7px 10px; font-size: 12.5px;"
+        " line-height: 1.7; text-align: left; vertical-align: top; }"
+        ".ans th { background:#f8fafc; font-weight: 700; }"
+        "</style></head><body><div class=\'wrap\'>"
+        '<div class="qrow"><div class="q">' + _e(query) + "</div></div>"
+        '<div class="plat">' + _e(platform_label or "") + "</div>"
+        '<div class="card"><div class="ans">' + answer_html + "</div></div>"
+        '<div class="meta">AI 问答对话截图 · GEO Monitor 生成 · ' + _e(datetime.now().strftime("%Y-%m-%d %H:%M")) + "</div>"
+        "</div></body></html>"
+    )
+    tmp = out_path.with_suffix(".html")
+    tmp.write_text(doc, encoding="utf-8")
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = browser.new_page(viewport={"width": 920, "height": 900},
+                                    locale="zh-CN", device_scale_factor=2)
+            try:
+                page.goto(tmp.as_uri(), wait_until="load")
+                page.wait_for_timeout(700)
+                page.screenshot(path=str(out_path), full_page=True)
+            finally:
+                browser.close()
+        ok = out_path.exists() and out_path.stat().st_size > 2000
+        if not ok:
+            logging.getLogger("uvicorn.error").warning("answer screenshot too small: %s", out_path)
+        return ok
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("uvicorn.error").warning("answer screenshot failed: %s", exc)
+        return False
+    finally:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+
+
+def _extract_share_answer(url: str) -> str:
+    """无头 Chromium 打开分享页，提取正文（去掉平台头部杂项与尾部按钮）。"""
+    import logging
+    import re
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+            page = browser.new_page(
+                viewport={"width": 1280, "height": 900},
+                locale="zh-CN",
+                user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
+            )
+            try:
+                page.goto(url, timeout=30000, wait_until="domcontentloaded")
+                page.wait_for_timeout(6000)  # 等 SPA 渲染出正文
+                text = page.inner_text("body")
+            finally:
+                browser.close()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("uvicorn.error").warning("share fetch failed %s: %s", url, exc)
+        return ""
+    text = (text or "").replace("\r\n", "\n").strip()
+    if not text:
+        return ""
+    # 平台头部分隔标记：豆包「已完成思考，参考 N 篇资料」/千问「已完成分析，共参考 N 篇资料」/DeepSeek「搜索到 N 个网页」
+    pat = re.compile(r"已完成[^\n]{0,30}资料|搜索到\s*\d+\s*个网页")
+    mm = pat.search(text)
+    if mm:
+        end = text.find("\n", mm.end())
+        text = text[end + 1:] if end >= 0 else ""
+    # 去尾部按钮/装饰行
+    junk = {"复制", "分享", "重新生成", "继续问", "换个说法", "点赞", "点踩", "下载APP",
+            "登录", "反馈", "举报", "收起", "展开"}
+    lines = text.split("\n")
+    while lines and (lines[-1].strip() in junk or not lines[-1].strip()):
+        lines.pop()
+    return "\n".join(lines).strip()[:20000]
+
+
+@router.get("/collect-rules")
+def get_collect_rules(db: Session = Depends(get_db)):
+    """AI 采集规则（只读说明页数据）：全局规则 + 浏览器通道各平台等待参数 + 管理员绑定统计。
+    普通管理员只看本人绑定；超管可查看全部管理员的绑定。"""
+    from sqlalchemy import func
+    from ..collector_browser import PLATFORM_SELECTORS
+    me = get_current_admin()
+    pmap = {p.code: p.name for p in db.query(m.Platform).all()}
+    plats = []
+    for code in ("doubao", "deepseek", "qwen", "yuanbao"):
+        sel = PLATFORM_SELECTORS.get(code) or {}
+        plats.append({
+            "code": code,
+            "name": pmap.get(code, code),
+            "min_wait_secs": sel.get("min_wait_secs", 0),
+            "stable_secs": float(sel.get("stable_secs") or 2.5),
+            "min_answer_chars": sel.get("min_answer_chars", 0),
+        })
+    global_rules = GLOBAL_RULES
+    # 绑定统计：按 管理员 × 平台 聚合采集记录（数据即绑定事实）
+    q = db.query(
+        m.AnswerRecord.owner_admin_id,
+        m.AnswerRecord.owner_admin_name,
+        m.AnswerRecord.platform_code,
+        func.count(m.AnswerRecord.id),
+        func.max(m.AnswerRecord.collected_at),
+    )
+    if me and not me.is_super:
+        q = q.filter(m.AnswerRecord.owner_admin_id == me.id)
+    rows = q.group_by(
+        m.AnswerRecord.owner_admin_id,
+        m.AnswerRecord.owner_admin_name,
+        m.AnswerRecord.platform_code,
+    ).all()
+    bmap = {}
+    for aid, aname, pcode, cnt, last in rows:
+        b = bmap.setdefault(int(aid or 0), {
+            "admin_id": int(aid or 0),
+            "admin_name": aname or ("超级管理员" if int(aid or 0) == 1 else "未归属"),
+            "items": [],
+        })
+        b["items"].append({
+            "platform": pcode,
+            "platform_name": pmap.get(pcode, pcode),
+            "count": int(cnt),
+            "last_at": str(last or ""),
+        })
+    bindings = sorted(bmap.values(), key=lambda x: x["admin_id"])
+    # 本人覆盖值 → 生效参数（默认值仍保留在 min_wait_secs 等字段里）
+    mine = {}
+    if me:
+        for r in db.query(m.CollectRuleConfig).filter(m.CollectRuleConfig.owner_admin_id == me.id).all():
+            mine[r.platform_code] = r
+    _uni = mine.get("*")  # 通用平台规则：对所有平台生效
+    for p in plats:
+        r = mine.get(p["code"]) or _uni
+        p["overridden"] = bool(r)
+        p["eff_min_wait_secs"] = float(r.min_wait_secs) if r and r.min_wait_secs else p["min_wait_secs"]
+        p["eff_stable_secs"] = float(r.stable_secs) if r and r.stable_secs else p["stable_secs"]
+        p["eff_min_answer_chars"] = int(r.min_answer_chars) if r and r.min_answer_chars else p["min_answer_chars"]
+        p["eff_skip_today"] = bool(r.skip_today) if r else True
+    admin_rules = []
+    if me:
+        rq = db.query(m.CollectRuleConfig)
+        if not me.is_super:
+            rq = rq.filter(m.CollectRuleConfig.owner_admin_id == me.id)  # 非超管只看自己
+        amap = {}
+        for r in rq.order_by(m.CollectRuleConfig.owner_admin_id.asc()).all():
+            a = amap.setdefault(r.owner_admin_id, {"admin_id": r.owner_admin_id,
+                                                   "admin_name": r.owner_admin_name or "未归属", "rules": []})
+            a["rules"].append({"platform_code": r.platform_code, "min_wait_secs": float(r.min_wait_secs or 0),
+                               "stable_secs": float(r.stable_secs or 0),
+                               "min_answer_chars": int(r.min_answer_chars or 0),
+                               "skip_today": bool(r.skip_today),
+                               "remark": (r.remark or "").replace("\\n", "\n")})
+        admin_rules = sorted(amap.values(), key=lambda x: x["admin_id"])
+    # 全部管理员列表（供「自定义规则」弹窗超管切换编辑对象）
+    admins = [{"admin_id": a.id, "admin_name": a.username, "is_super": bool(a.is_super)}
+              for a in db.query(m.AdminUser).order_by(m.AdminUser.id.asc()).all()]
+    return {"is_super": bool(me and me.is_super), "platforms": plats,
+            "global_rules": global_rules, "bindings": bindings, "admin_rules": admin_rules,
+            "admins": admins}
+
+
+class CollectRuleAdminIn(BaseModel):
+    platform_code: str | None = None  # 兼容旧字段；现统一存为 '*'（通用平台，对所有平台生效）
+    min_wait_secs: float | None = None
+    stable_secs: float | None = None
+    min_answer_chars: int | None = None
+    skip_today: bool | None = None
+    remark: str | None = None
+    admin_id: int | None = None
+
+
+@router.put("/collect-rules")
+def update_collect_rule(payload: CollectRuleAdminIn, db: Session = Depends(get_db)):
+    """编辑 AI 抓取规则（管理员 × 通用平台，对所有平台生效）。普通管理员只能改自己的；超管可带 admin_id 改他人。"""
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    code = "*"
+    target = int(payload.admin_id or 0) or me.id
+    if target != me.id and not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以修改其他管理员的抓取规则")
+    target_admin = db.get(m.AdminUser, target)
+    if not target_admin:
+        raise HTTPException(404, f"管理员不存在：{target}")
+    if payload.min_wait_secs is not None and not (0 <= payload.min_wait_secs <= 180):
+        raise HTTPException(400, "min_wait_secs 需在 0~180 秒之间")
+    if payload.stable_secs is not None and not (0 <= payload.stable_secs <= 60):
+        raise HTTPException(400, "stable_secs 需在 0~60 秒之间")
+    if payload.min_answer_chars is not None and not (0 <= payload.min_answer_chars <= 5000):
+        raise HTTPException(400, "min_answer_chars 需在 0~5000 字之间")
+    row = (db.query(m.CollectRuleConfig)
+           .filter(m.CollectRuleConfig.owner_admin_id == target,
+                   m.CollectRuleConfig.platform_code == code).first())
+    created = row is None
+    if created:
+        row = m.CollectRuleConfig(id=_new_id(), owner_admin_id=target,
+                                  owner_admin_name=target_admin.username,
+                                  platform_code=code, skip_today=True)
+        db.add(row)
+    if payload.min_wait_secs is not None:
+        row.min_wait_secs = float(payload.min_wait_secs)
+    if payload.stable_secs is not None:
+        row.stable_secs = float(payload.stable_secs)
+    if payload.min_answer_chars is not None:
+        row.min_answer_chars = int(payload.min_answer_chars)
+    if payload.skip_today is not None:
+        row.skip_today = bool(payload.skip_today)
+    if payload.remark is not None:
+        row.remark = payload.remark[:200]
+    row.owner_admin_name = target_admin.username
+    # 规则已统一为「通用平台」维度：清理该管理员历史按平台分开的旧规则行
+    db.query(m.CollectRuleConfig).filter(
+        m.CollectRuleConfig.owner_admin_id == target,
+        m.CollectRuleConfig.platform_code != code).delete(synchronize_session=False)
+    db.commit()
+    db.refresh(row)
+    _audit(db, "修改AI抓取规则", "collect_rule", f"{target}:{code}",
+           {"platform": code, "admin": target_admin.username,
+            "min_wait_secs": float(row.min_wait_secs or 0),
+            "stable_secs": float(row.stable_secs or 0),
+            "min_answer_chars": int(row.min_answer_chars or 0),
+            "skip_today": bool(row.skip_today), "remark": (row.remark or "")[:80]})
+    db.commit()  # _audit 只 add 不 commit，需再次提交
+    return {"created": created, "admin_id": target, "admin_name": target_admin.username,
+            "rule": {"platform_code": code, "min_wait_secs": float(row.min_wait_secs or 0),
+                     "stable_secs": float(row.stable_secs or 0),
+                     "min_answer_chars": int(row.min_answer_chars or 0),
+                     "skip_today": bool(row.skip_today), "remark": row.remark or ""}}
+
+
+class FetchShareBody(BaseModel):
+    overwrite: bool = False
+
+
+def _is_stub_text(t: str) -> bool:
+    """疑似抓取不完整：正文只剩搜索引导文案（与前端 stubAnswerInfo 同口径）。"""
+    t = (t or "").strip()
+    if not t:
+        return False
+    core = "".join(ln for ln in t.splitlines()
+                   if not re.match(r"^\s*(搜索|筛选|检索|思考|已搜索|正在搜索|参考|资料|来源|相关推荐|内容由|继续)", ln))
+    core = re.sub(r"\s+", "", core)
+    return len(t) < 60 or len(core) < 50
+
+
+@router.post("/records/{answer_id}/fetch-share")
+def fetch_share_content(answer_id: str, payload: FetchShareBody | None = None, db: Session = Depends(get_db)):
+    """抓取分享链接的对话正文并填充：重解析品牌提及/排名/情感，顺带补缩略图，重算指标。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    url = (rec.share_url or "").strip()
+    if not url:
+        raise HTTPException(400, "该记录没有分享链接")
+    if (rec.answer_text or "").strip() and not _is_stub_text(rec.answer_text) \
+            and not (payload and payload.overwrite):
+        raise HTTPException(400, "该记录已有完整正文，不再重复抓取（疑似抓取不完整的记录会自动放行）")
+    text = _extract_share_answer(url)
+    if len(text) < 50:
+        raise HTTPException(502, "抓取失败：分享页打开超时、已失效或未渲染出正文")
+    rec.answer_text = text
+    brand = db.get(m.Brand, rec.brand_id)
+    n_mentions = 0
+    if brand:
+        competitors = db.query(m.Competitor).filter(
+            m.Competitor.brand_id == brand.id).all()
+        mentions = collector.parse_mentions(text, brand, competitors)
+        db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == rec.id).delete()
+        target = next((x for x in mentions if x.is_target), None)
+        for mn in mentions:
+            db.add(m.AnswerMention(
+                answer_id=rec.id, brand_name=mn.brand_name, is_target=mn.is_target,
+                rank=float(mn.rank), sentiment=mn.sentiment))
+        rec.rank = float(target.rank) if target else 0.0
+        rec.sentiment = target.sentiment if target else "neutral"
+        rec.mentioned = bool(target)
+        n_mentions = len(mentions)
+    rec.sentiment_judged = False  # 新正文，旧情感判定作废
+    thumb_ok = False
+    if not (rec.share_thumb or "").strip():
+        out = _SHOT_DIR / f"{rec.id}.png"
+        thumb_ok = _capture_share_screenshot(url, out)
+        if thumb_ok:
+            rec.share_thumb = f"{_SHOT_URL_PREFIX}{rec.id}/share-shot.png"
+    rec.raw = dict(rec.raw or {}) | {"fetched_from_share": True, "mention_count": n_mentions}
+    db.commit()
+    recompute_run(rec.brand_id)
+    _audit(db, "分享链接抓取填充", "record", rec.id,
+           {"chars": len(text), "mentions": n_mentions, "thumb": thumb_ok})
+    db.commit()
+    # 补填也自动打标：分享页抓到的新正文同样走 AI 情感判定（异步，失败不影响填充）
+    try:
+        from .. import sentiment as sen_svc
+        sen_svc.label_records_async(rec.brand_id, [rec.id])
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("uvicorn.error").warning("分享抓取后情感打标失败: %s", exc)
+    return {"ok": True, "chars": len(text), "mentions": n_mentions,
+            "mentioned": rec.mentioned, "rank": rec.rank, "thumb": thumb_ok}
+
+
+@router.post("/records/{answer_id}/answer-shot")
+def capture_answer_shot(answer_id: str, payload: AnswerShotBody, db: Session = Depends(get_db)):
+    """一键生成对话截图：接收后台渲染好的回答 HTML，服务端排版截成长图并返回下发地址。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    answer_html = (payload.html or "").strip()
+    if not answer_html:
+        raise HTTPException(400, "该记录没有回答正文")
+    out = _SHOT_DIR / f"answer_{answer_id}.png"
+    tmp_out = out.with_suffix(".tmp.png")  # 先写临时文件，成功再原子替换：失败时保留旧图
+    if not _capture_answer_html(answer_html[:600_000], payload.query, str(payload.platform_label or ""), tmp_out):
+        tmp_out.unlink(missing_ok=True)
+        raise HTTPException(502, "截图生成失败，请稍后重试")
+    tmp_out.replace(out)
+    _audit(db, "对话截图", "record", rec.id, {"bytes": out.stat().st_size})
+    db.commit()
+    return {"ok": True, "url": f"{_SHOT_URL_PREFIX}{answer_id}/answer-shot.png"}
+
+
+@router.get("/records/{answer_id}/answer-shot.png")
+def answer_shot_image(answer_id: str, request: Request, t: str = ""):
+    """下发对话截图。<img>/灯箱带不了 Authorization 头，允许 ?t=；fetch 场景接受 Bearer 头。"""
+    _auth = request.headers.get("Authorization", "")
+    _bearer = _auth[7:].strip() if _auth.startswith("Bearer ") else ""
+    info = TOKENS.get(_bearer or t or "")
+    if not info or info["exp"] < now_cn():
+        raise HTTPException(401, "未登录或登录已过期")
+    f = (_SHOT_DIR / f"answer_{answer_id}.png").resolve()
+    if f.parent != _SHOT_DIR.resolve() or not f.is_file():
+        raise HTTPException(404, "screenshot not found")
+    return FileResponse(f, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/records/{answer_id}/share-diagnosis")
+def share_diagnosis(answer_id: str, db: Session = Depends(get_db)):
+    """分享链接记录的诊断面板：顺位 / 正面率 / 准确率（近似口径）/ 不达标原因 / 预案。
+
+    口径（同品牌、同提问全文匹配）：
+      - 正面率 = 已判定情感的回答中正面占比（目标 ≥80%）
+      - 准确率 = 已判定回答中无明显负面表述的占比（近似口径，精确值需人工复核；目标 ≥90%）
+      - 顺位 = 本条回答的品牌排名（目标 TOP3）
+    """
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    POS_TARGET, ACC_TARGET, RANK_TARGET = 80.0, 90.0, 3.0
+    same = []
+    if (rec.query_str or "").strip():
+        same = (db.query(m.AnswerRecord)
+                .filter(m.AnswerRecord.brand_id == rec.brand_id,
+                        m.AnswerRecord.query_str == rec.query_str).all())
+    sample_count = len(same)
+    mentioned = [x for x in same if x.mentioned]
+    mention_count = len(mentioned)
+    exposure = round(mention_count * 100.0 / sample_count, 1) if sample_count else 0.0
+    judged = [x for x in mentioned if x.sentiment in ("positive", "negative", "mixed")]
+    positives_n = len([x for x in judged if x.sentiment == "positive"])
+    negatives = [x for x in judged if x.sentiment == "negative"]
+    positive_rate = round(positives_n * 100.0 / len(judged), 1) if judged else None
+    accuracy_rate = round((len(judged) - len(negatives)) * 100.0 / len(judged), 1) if judged else None
+    rank = float(rec.rank or 0)
+
+    # 不达标原因（逐项）
+    reasons = []
+    if positive_rate is not None and positive_rate < POS_TARGET:
+        reasons.append(f"正面率 {positive_rate}% 低于目标 {POS_TARGET:.0f}%："
+                       f"同提问 {len(judged)} 条已判定回答里正面 {positives_n} 条、"
+                       f"负面 {len(negatives)} 条，中性/负面表述偏多。")
+    if accuracy_rate is not None and accuracy_rate < ACC_TARGET:
+        reasons.append(f"准确率 {accuracy_rate}% 低于目标 {ACC_TARGET:.0f}%："
+                       f"同提问回答中存在负面评价（近似口径），需人工核对具体表述。")
+    if rank > 0 and rank > RANK_TARGET:
+        ranked = [float(x.rank or 0) for x in mentioned if x.rank]
+        avg = round(sum(ranked) / len(ranked), 1) if ranked else 0
+        reasons.append(f"本条顺位 TOP{int(rank)}，超出目标 TOP{int(RANK_TARGET)}；"
+                       f"同提问被提及回答的平均顺位 TOP{avg}。")
+    if not (rec.query_str or "").strip():
+        reasons.append("该分享记录尚未关联提问（query 为空），无法统计正面率/准确率——"
+                       "采集正文或补录提问后自动重算。")
+
+    # 正负面情况：本条回答负面提及的情感判定依据（evidence 只放情感内容，不混准确性）
+    neg_ev = [x.evidence for x in db.query(m.AnswerMention)
+              .filter(m.AnswerMention.answer_id == rec.id,
+                      m.AnswerMention.sentiment == "negative").all()
+              if (x.evidence or "").strip()]
+    if not neg_ev and negatives:
+        neg_ev = [f"同提问某条回答被判定为负面（平台 {x.platform_code or '未知'}）" for x in negatives[:3]]
+
+    # 准确性情况：与事实/知识库口径的核对结果（accuracy_evidence，2026-11-05 与正负面分开存）
+    acc_ev = [x.accuracy_evidence for x in db.query(m.AnswerMention)
+              .filter(m.AnswerMention.answer_id == rec.id).all()
+              if (x.accuracy_evidence or "").strip()]
+
+    # 预案：按缺失项给可执行动作
+    plans = []
+    if positive_rate is not None and positive_rate < POS_TARGET:
+        plans.append("正面率预案：围绕品牌优势场景补充第三方实测/对比内容，推动 AI 引用；"
+                     "对负面集中的点（价格/售后/兼容性）产出澄清型问答素材并投放权威平台。")
+    if accuracy_rate is not None and accuracy_rate < ACC_TARGET:
+        plans.append("准确率预案：逐条核对负面/存疑表述，向高权重信源（官网/白皮书/权威媒体）"
+                     "提交勘误内容；在知识库补充标准口径文案，供写稿引用纠偏。")
+    if rank > 0 and rank > RANK_TARGET:
+        plans.append("顺位预案：加强「品牌名+核心词」的内容覆盖（官网结构化数据、百科词条、"
+                     "高权重测评稿），提高 AI 推荐列表中的出现位次。")
+    if mention_count == 0 and sample_count > 0:
+        plans.append("未被提及预案：同提问下回答均未出现品牌——优先补品牌词与提问词的"
+                     "命中内容（GEO 关键词布局），并检查提问是否偏离品牌场景。")
+    if sample_count == 0:
+        plans.append("暂无同提问数据：先通过「AI 采集」或桌面采集补齐该提问的回答样本，"
+                     "系统会自动重算指标并生成诊断。")
+    if not plans:
+        plans.append("各项指标均达标：保持当前内容节奏，按周监控顺位与正面率波动即可。")
+
+    return {
+        "answer_id": rec.id,
+        "platform_code": rec.platform_code,
+        "share_url": rec.share_url or "",
+        "share_thumb": rec.share_thumb or "",
+        "query_str": rec.query_str or "",
+        "rank": rank,
+        "rank_text": (f"TOP {int(rank)}" if rank > 0 else "未入榜/未采集"),
+        "sample_count": sample_count,
+        "mention_count": mention_count,
+        "exposure": exposure,
+        "positive_rate": positive_rate,
+        "accuracy_rate": accuracy_rate,
+        "accuracy_note": "近似口径：无负面表述占比；精确信息准确率需人工复核",
+        "targets": {"positive": POS_TARGET, "accuracy": ACC_TARGET, "rank": RANK_TARGET},
+        "fail_reasons": reasons,
+        "sentiment_evidences": neg_ev[:5],        # 正负面情况（情感判定依据）
+        "accuracy_evidences": acc_ev[:5],         # 准确性情况（与知识库口径核对结果）
+        "negative_evidences": neg_ev[:5],         # 兼容旧字段：= sentiment_evidences
+        "plans": plans,
+    }
+
+
+# ---- 内容归属划归（仅超管；0 = 取消归属，回到「未归属」公共池） ----
+class OwnerAssignBody(BaseModel):
+    admin_id: int = 0
+
+
+def _owner_pair(db: Session, admin_id: int) -> tuple[int, str]:
+    if not admin_id:
+        return 0, ""
+    a = db.get(m.AdminUser, admin_id)
+    if not a:
+        raise HTTPException(404, "管理员不存在")
+    return a.id, a.username
+
+
+def _require_super_for_owner() -> None:
+    me = get_current_admin()
+    if not me or not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以划归内容归属")
+
+
+def _require_super_only(action: str) -> None:
+    """删除类等不可逆动作只允许超管；普通管理员要清理请找超管。"""
+    me = get_current_admin()
+    if not me or not me.is_super:
+        raise HTTPException(403, f"只有超级管理员可以{action}，如需清理请联系超级管理员")
+
+
+@router.patch("/articles/{article_id}/owner")
+def assign_article_owner(article_id: str, payload: OwnerAssignBody, db: Session = Depends(get_db)):
+    _require_super_for_owner()
+    a = db.get(m.Article, article_id)
+    if not a:
+        raise HTTPException(404, "文章不存在")
+    a.owner_admin_id, a.owner_admin_name = _owner_pair(db, payload.admin_id)
+    _audit(db, "划归内容归属", "article", article_id,
+           {"owner": a.owner_admin_name or "未归属"})
+    db.commit()
+    return {"ok": True, "owner_admin_id": a.owner_admin_id, "owner_admin_name": a.owner_admin_name}
+
+
+@router.patch("/materials/{material_id}/owner")
+def assign_material_owner(material_id: str, payload: OwnerAssignBody, db: Session = Depends(get_db)):
+    _require_super_for_owner()
+    x = db.get(m.Material, material_id)
+    if not x:
+        raise HTTPException(404, "素材不存在")
+    x.owner_admin_id, x.owner_admin_name = _owner_pair(db, payload.admin_id)
+    _audit(db, "划归素材归属", "material", material_id,
+           {"owner": x.owner_admin_name or "未归属"})
+    db.commit()
+    return {"ok": True, "owner_admin_id": x.owner_admin_id, "owner_admin_name": x.owner_admin_name}
+
+
+@router.patch("/style-profiles/{profile_id}/owner")
+def assign_style_profile_owner(profile_id: str, payload: OwnerAssignBody, db: Session = Depends(get_db)):
+    """已禁用：风格画像归属固定为创建人，超管只能代改内容，不能划归归属。
+
+    保留路由只为让旧页面缓存不报 404。
+    """
+    raise HTTPException(403, "风格画像不支持划归归属：归属固定为创建人，超管可代改内容")
+
+
+@router.patch("/verification-standard/owner")
+def assign_verification_owner(brand_id: str, payload: OwnerAssignBody, db: Session = Depends(get_db)):
+    """已废弃：核验标准改为「品牌 + 管理员」各一条，超管直接在弹窗顶部切换管理员代改。
+
+    保留接口只为让旧页面缓存不报 404，直接告知正确做法。
+    """
+    raise HTTPException(410, "核验标准已改为每个管理员各一条，请在核验标准弹窗顶部选择管理员后直接修改保存")
 
 
 # ---- 品牌级默认采集平台（提问未单独勾选时的默认渠道；空 = 跟随 AI 采集设置） ----
@@ -1890,8 +2886,10 @@ def generate_article(payload: ArticleGenerateRequest, db: Session = Depends(get_
         raise HTTPException(400, "文章主题不能为空")
     _brand_or_404(db, payload.brand_id)
     if payload.profile_id:
-        if not db.get(m.StyleProfile, payload.profile_id):
+        _sp = db.get(m.StyleProfile, payload.profile_id)
+        if not _sp:
             raise HTTPException(404, "风格画像不存在")
+        _assert_owner_or_public(_sp, "使用该风格画像")
     # 平台选择：未指定则先用「AI 生文」里启用且已填 Key 的平台，再回退采集配置
     platform_code = _pick_gen_platform(db, payload.brand_id, payload.platform_code)
     if not platform_code:
@@ -1903,11 +2901,14 @@ def generate_article(payload: ArticleGenerateRequest, db: Session = Depends(get_
         query_id=_validate_query_id(db, payload.brand_id, payload.query_id, required=True),
     )
     db.commit()
+    _gen_me = get_current_admin()
     ARTICLE_GEN_JOB.update(
         status="running", log=[], article_id=a.id, topic=payload.topic,
         profile_id=payload.profile_id or "", brand_id=payload.brand_id,
         platform_code=platform_code,
         material_ids=[x for x in (payload.material_ids or []) if x],
+        operator_id=(_gen_me.id if _gen_me else 0),
+        operator_name=(_gen_me.username if _gen_me else ""),
         started_at=now_cn().isoformat(), finished_at=None, error="",
     )
     _glog(f"创建生成任务：{payload.topic}（画像 {payload.profile_id or '无'} / 平台 {platform_code} · 凭据来源 {_resolve_llm_config(db, payload.brand_id, platform_code)['source']}）")
@@ -1950,13 +2951,14 @@ def _score_platform_candidates(db: Session, brand_id: str) -> list[str]:
     return cands
 
 
-def _score_article(db: Session, article: m.Article, platform_code: str = "") -> dict:
-    """按品牌核验标准给文章打分，返回 {score, reason} 并回写。"""
+def _score_article(db: Session, article: m.Article, platform_code: str = "",
+                   std_owner_id: Optional[int] = None) -> dict:
+    """按执行人（该管理员）在该品牌下的核验标准给文章打分，返回 {score, reason} 并回写。"""
     if not (article.content or "").strip():
         raise HTTPException(400, "文章正文为空，请先补录正文再评分")
     brand = db.get(m.Brand, article.brand_id)
     brand_name = brand.brand_name if brand else "本品牌"
-    std = (brand.verification_standard or "").strip() if brand else ""
+    std = vs.get_content(db, article.brand_id, std_owner_id or 0).strip()
     if not std:
         std = _SCORE_STD_FALLBACK
     # 平台候选：显式指定优先；否则逐个尝试，坏 Key（401 等）自动换下一个
@@ -2014,12 +3016,21 @@ def _score_article(db: Session, article: m.Article, platform_code: str = "") -> 
     return {"score": score, "reason": reason, "platform": used}
 
 
+SCORE_LOCK_THRESHOLD = 93   # 评分锁定线：高于该值视为已达优，禁止再评分（超管可 ?force=1 强制重评）
+
+
 @router.post("/articles/{article_id}/score")
-def score_article(article_id: str, db: Session = Depends(get_db)):
+def score_article(article_id: str, force: int = 0, db: Session = Depends(get_db)):
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
-    return _score_article(db, a)
+    me = get_current_admin()
+    if (a.quality_score or 0) > SCORE_LOCK_THRESHOLD and not (force and me and me.is_super):
+        raise HTTPException(
+            409,
+            f"该文章当前 {a.quality_score} 分，已超过 {SCORE_LOCK_THRESHOLD} 分并自动锁定评分；"
+            "如确需重评，请由超级管理员强制评分")
+    return _score_article(db, a, std_owner_id=(me.id if me else None))
 
 
 class TitleSuggestRequest(BaseModel):
@@ -2054,6 +3065,8 @@ def article_title_suggestions(payload: TitleSuggestRequest, db: Session = Depend
     profile = db.get(m.StyleProfile, payload.profile_id) if payload.profile_id else None
     if payload.profile_id and not profile:
         raise HTTPException(404, "风格画像不存在")
+    if profile:
+        _assert_owner_or_public(profile, "使用该风格画像")
     mats = []
     if payload.material_ids:
         mats = db.query(m.Material).filter(m.Material.id.in_(payload.material_ids[:10])).all()
@@ -2119,11 +3132,12 @@ def _bg_article_generate() -> None:
                 if p:
                     query_str = p.query_str
             _glog(f"输入确认：目标提问「{query_str or '（无，按主题写）'}」· 风格画像 {'「' + profile.name + '」' if profile else '未选'} · 参考素材 {len(mats)} 篇")
-            vstd = (brand.verification_standard or "") if brand else ""
+            # 核验标准按「生成执行人」取：谁点的生成用谁名下那套
+            vstd = vs.get_content(s, job.get("brand_id") or "", job.get("operator_id") or 0)
             if vstd.strip():
-                _glog(f"已注入品牌核验标准（{len(vstd)} 字），目标 90 分以上")
+                _glog(f"已注入 {job.get('operator_name') or '执行人'} 的核验标准（{len(vstd)} 字），目标 90 分以上")
             elif profile and profile.rubric:
-                _glog("已注入核验标准（画像评分表），目标 90 分以上")
+                _glog("该管理员还没写核验标准，已回退用画像评分表，目标 90 分以上")
             # brand_id 存在 job 里（generate 入口没放，补存）
             system, user = _build_article_prompt(profile, mats, brand_name, job["topic"], query_str, vstd)
             _glog(f"提示词组装完成（system {len(system)} 字 / user {len(user)} 字），开始调用 {job['platform_code']} …")
@@ -2147,7 +3161,7 @@ def _bg_article_generate() -> None:
                 art.content = text
                 art.summary = text[:120]
                 try:
-                    r = _score_article(s, art, job["platform_code"])
+                    r = _score_article(s, art, job["platform_code"], std_owner_id=job.get("operator_id") or 0)
                 except Exception as exc:  # noqa: BLE001 评分链路故障时保底入库，不整单失败
                     _glog(f"第 {round_no} 稿评分失败（{str(exc)[:120]}），保底入库该稿")
                     best_text, best_score, best_reason = text, best_score or 0, best_reason
@@ -2261,6 +3275,7 @@ async def upload_material(
         created_at=now_cn(),
         updated_at=now_cn(),
     )
+    _stamp_owner(x)
     db.add(x)
     _audit(db, "上传素材文件", "material", x.id, {"file": file.filename, "chars": len(text)})
     db.commit()
@@ -2327,6 +3342,7 @@ def create_material_from_url(payload: MaterialUrlCreate, db: Session = Depends(g
         created_at=now_cn(),
         updated_at=now_cn(),
     )
+    _stamp_owner(x)
     db.add(x)
     _audit(db, "添加网站素材（仅登记网址）", "material", x.id, {"url": u})
     db.commit()
@@ -2417,6 +3433,17 @@ class CardCreate(BaseModel):
     price: float = 0
     position: int = 1
     card_type: str = "own"
+    pid: str = ""
+    sku_id: str = ""
+    shop_id: str = ""
+    image_url: str = ""
+    price_label: str = ""
+    sales_text: str = ""
+    promo_tags: str = ""
+    shop_label: str = ""
+    sku_detail: str = ""
+    coupon_text: str = ""
+    widget: str = ""
 
 
 @router.post("/product-cards")
@@ -2433,6 +3460,17 @@ def create_card(payload: CardCreate, db: Session = Depends(get_db)):
         price=payload.price,
         position=payload.position,
         card_type=payload.card_type,
+        pid=(payload.pid or "").strip()[:64],
+        sku_id=(payload.sku_id or "").strip()[:64],
+        shop_id=(payload.shop_id or "").strip()[:64],
+        image_url=(payload.image_url or "").strip()[:512],
+        price_label=(payload.price_label or "").strip()[:32],
+        sales_text=(payload.sales_text or "").strip()[:64],
+        promo_tags=(payload.promo_tags or "").strip()[:512],
+        shop_label=(payload.shop_label or "").strip()[:64],
+        sku_detail=(payload.sku_detail or "").strip()[:255],
+        coupon_text=(payload.coupon_text or "").strip()[:255],
+        widget=(payload.widget or "").strip()[:64],
         created_at=now_cn(),
     )
     db.add(c)
@@ -2534,6 +3572,7 @@ def create_brand(payload: BrandCreate, db: Session = Depends(get_db)):
 
 @router.delete("/brands/{brand_id}")
 def delete_brand(brand_id: str, db: Session = Depends(get_db)):
+    _require_super_only("删除品牌")
     b = _brand_or_404(db, brand_id)
     alive = db.query(m.Brand).filter(m.Brand.deleted_at.is_(None)).count()
     if alive <= 1:
@@ -2642,6 +3681,7 @@ class PromptCollectRequest(BaseModel):
     adapter: str = "http"    # http=AI 接口抓取，browser=浏览器抓取
     force: bool = False      # True=全量重采；默认跳过已有成功回答的平台
     single_test: bool = False # 行内单条测试：不创建/修改 PromptCollectBatch
+    share_id: str = ""       # 分配批次内执行 AI 采集时传入同一分享批次
 
 
 PROMPT_RUN_JOB: dict = {
@@ -2698,7 +3738,9 @@ def _reconcile_prompt_batch_scope(db: Session, batch: m.PromptCollectBatch) -> b
         .all()
     }
     visible = enabled_platforms & brand_platforms
-    done_map = successful_platforms(db, batch.brand_id, prompt_ids)
+    # 只认本批次创建之后的成功回答，历史采集不算完成（与 collect_share 结算口径一致）
+    done_map = successful_platforms(db, batch.brand_id, prompt_ids,
+                                    since=batch.created_at)
     completed = list(batch.completed_prompt_ids or [])
     added = False
     for pid in prompt_ids:
@@ -2732,7 +3774,7 @@ def _sync_assignment_prompt_status(
     with SessionLocal() as s:
         batches = (
             s.query(m.CollectShareBatch)
-            .filter(m.CollectShareBatch.status != "done")
+            .filter(m.CollectShareBatch.status.in_(("assigned", "running", "incomplete", "failed")))
             .all()
         )
         success_codes = [c for c in dict.fromkeys(successful_platforms or []) if c]
@@ -2766,6 +3808,9 @@ def _sync_assignment_prompt_status(
                 batch.status = "done"
                 batch.done_at = now_cn()
                 log_lines.append("本批全部勾选项已完成，分配数据已释放")
+            elif not complete and batch.status in ("assigned", "running"):
+                batch.status = "incomplete"
+                log_lines.append("本次渠道采集未全部成功，批次保留给其他采集方式补采")
             if log_lines:
                 batch.log = (batch.log or [])[-200:] + [
                     f"[{now_cn().strftime('%H:%M:%S')}] {line}"
@@ -2827,6 +3872,20 @@ def _hydrate_prompt_run_from_db(db: Session, brand_id: str) -> None:
     """服务重启后恢复未完成批次，防止内存任务丢失后绕过批次闸门。"""
     if PROMPT_RUN_JOB.get("status") == "running":
         return
+    released = release_previous_day_ai_batches(
+        db,
+        brand_id=brand_id,
+        active_ids={
+            PROMPT_RUN_JOB.get("batch_id")
+        } if PROMPT_RUN_JOB.get("status") == "running" else set(),
+    )
+    if PROMPT_RUN_JOB.get("batch_id") in released:
+        PROMPT_RUN_JOB.update(
+            status="idle",
+            pending_prompt_ids=[],
+            incomplete_reason="",
+            batch_id="",
+        )
     if PROMPT_RUN_JOB.get("single_test"):
         return
     # 当前进程已经执行/结束的任务保留原始日志。
@@ -2913,6 +3972,41 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
     if missing:
         raise HTTPException(404, f"提问不存在：{','.join(missing[:3])}")
     brand_id = prompts_brand = _brand_of_prompts(ids)
+    if payload.share_id:
+        share = db.get(m.CollectShare, payload.share_id)
+        if not share:
+            raise HTTPException(404, "分配采集批次不存在")
+        if set(ids) != set(share.prompt_ids or []):
+            raise HTTPException(400, "AI 采集必须使用分配批次锁定的全部提问")
+        active_share = (
+            db.query(m.CollectShareBatch)
+            .filter(
+                m.CollectShareBatch.share_id == share.id,
+                m.CollectShareBatch.status.in_(("assigned", "running", "incomplete", "failed")),
+            )
+            .order_by(m.CollectShareBatch.created_at.desc())
+            .first()
+        )
+        if not active_share:
+            raise HTTPException(409, "该分配批次已完成或已释放，不能继续 AI 采集")
+        if active_share.status == "running":
+            raise HTTPException(409, "该批次正在采集中，请勿同时启动小助手和 AI 采集")
+        active_share.status = "running"
+        active_share.adapter = "http"
+        active_share.log = (active_share.log or [])[-200:] + [
+            f"[{now_cn().strftime('%H:%M:%S')}] 启动分配批次 AI 采集"
+        ]
+        brand_id = prompts_brand = share.brand_id
+    released = release_previous_day_ai_batches(
+        db, brand_id=brand_id, active_ids=set(),
+    )
+    if PROMPT_RUN_JOB.get("batch_id") in released:
+        PROMPT_RUN_JOB.update(
+            status="idle",
+            pending_prompt_ids=[],
+            incomplete_reason="",
+            batch_id="",
+        )
     if payload.single_test:
         if len(ids) != 1:
             raise HTTPException(400, "单条测试一次只能选择 1 条提问")
@@ -2929,63 +4023,29 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
         _plog(f"启动{label}：不受 AI/分配批次锁限制，结果仍写入采集记录")
         threading.Thread(target=_bg_prompt_run, daemon=True).start()
         return {"ok": True, "status": "running", "total": 1, "single_test": True}
-    active_batch = (
+    # AI 批次只记录本次执行进度，不再锁定提问或阻止下一批。
+    # 新一轮开始时把品牌下旧的活动批次归档为 released。
+    previous_batches = (
         db.query(m.PromptCollectBatch)
         .filter(
             m.PromptCollectBatch.brand_id == prompts_brand,
             m.PromptCollectBatch.status.in_(("running", "incomplete")),
         )
-        .order_by(m.PromptCollectBatch.created_at.desc())
-        .first()
+        .all()
     )
-    if active_batch and _reconcile_prompt_batch_scope(db, active_batch):
-        db.commit()
-        if active_batch.status == "done":
-            active_batch = None
-    if active_batch and active_batch.status == "running":
-        # 能走到这里说明内存线程已不存在（例如服务重启），保留为待补采而不是放行下一批。
-        active_batch.status = "incomplete"
-        active_batch.incomplete_reason = "上一轮执行线程已中断，请重试未完成项"
-        active_batch.pending_prompt_ids = _prompt_batch_outstanding(active_batch)
-        db.commit()
-    previous_pending = _prompt_batch_outstanding(active_batch) if active_batch else []
-    if active_batch:
-        omitted = [pid for pid in previous_pending if pid not in ids]
-        if omitted:
-            raise HTTPException(
-                409,
-                f"上一批还有 {len(omitted)} 个勾选项未完成（{', '.join(omitted[:3])}），"
-                "必须全部成功后才能进入下一批；请保留这些勾选项并重试",
-            )
-        extra = [pid for pid in ids if pid not in (active_batch.prompt_ids or [])]
-        if extra:
-            raise HTTPException(
-                409,
-                f"上一批还有 {len(previous_pending)} 个勾选项未完成，"
-                "完成本批前不能加入新的提问；请只重试原批次",
-            )
-        # 在未完成项全部成功前，只允许原样重试，不能扩大本轮批次。
-        base_ids = list(active_batch.prompt_ids or [])
-        ids = base_ids
-        batch = active_batch
-        completed = [pid for pid in (active_batch.completed_prompt_ids or []) if pid in base_ids]
-        pending = previous_pending
-        batch.status = "running"
-        batch.adapter = payload.adapter
-        batch.prompt_ids = ids
-        batch.completed_prompt_ids = completed
-        batch.pending_prompt_ids = pending
-        batch.incomplete_reason = ""
-        batch.finished_at = None
-    else:
-        batch = m.PromptCollectBatch(
-            id=f"pc{uuid.uuid4().hex[:14]}", brand_id=prompts_brand, adapter=payload.adapter,
-            prompt_ids=ids, completed_prompt_ids=[], pending_prompt_ids=ids,
-            status="running", created_at=now_cn(),
-        )
-        db.add(batch)
-        completed = []
-        pending = list(ids)
+    for previous in previous_batches:
+        previous.status = "released"
+        previous.pending_prompt_ids = []
+        previous.incomplete_reason = "已开始新的 AI 采集批次，旧批次自动归档"
+        previous.finished_at = now_cn()
+    batch = m.PromptCollectBatch(
+        id=f"pc{uuid.uuid4().hex[:14]}", brand_id=prompts_brand, adapter=payload.adapter,
+        prompt_ids=ids, completed_prompt_ids=[], pending_prompt_ids=ids,
+        status="running", created_at=now_cn(),
+    )
+    db.add(batch)
+    completed = []
+    pending = list(ids)
     PROMPT_RUN_STOP.clear()   # 新任务开始前清掉上次的停止信号
     db.commit()
     PROMPT_RUN_JOB.update(
@@ -3021,6 +4081,60 @@ def stop_prompt_run() -> dict:
     PROMPT_RUN_STOP.set()
     _plog("收到停止指令：当前这条提问采完后停止（已采集的结果保留）")
     return {"ok": True, "status": "stopping"}
+
+
+@router.post("/collector/prompt/run/release")
+def release_prompt_run_batches(brand_id: str, db: Session = Depends(get_db)) -> dict:
+    """释放某品牌已结束但未完成的 AI 批次锁。
+
+    仅释放流程锁，不删除回答、不把未采渠道标记为成功。
+    """
+    _brand_or_404(db, brand_id)
+    if (
+        PROMPT_RUN_JOB.get("status") == "running"
+        and PROMPT_RUN_JOB.get("brand_id") == brand_id
+    ):
+        raise HTTPException(409, "AI 采集正在运行，请先停止后再释放批次")
+    batches = (
+        db.query(m.PromptCollectBatch)
+        .filter(
+            m.PromptCollectBatch.brand_id == brand_id,
+            m.PromptCollectBatch.status.in_(("running", "incomplete")),
+        )
+        .all()
+    )
+    released_ids = []
+    for batch in batches:
+        batch.status = "released"
+        batch.pending_prompt_ids = []
+        batch.incomplete_reason = "管理员主动释放 AI 批次锁（未采渠道不视为成功）"
+        batch.finished_at = now_cn()
+        released_ids.append(batch.id)
+    if released_ids:
+        admin = get_current_admin()
+        db.add(m.AuditLog(
+            team_id="",
+            user_name=admin.username if admin else "system",
+            action="释放 AI 采集批次锁",
+            target_type="prompt_collect_batch",
+            target_id=",".join(released_ids)[:64],
+            target_name=f"{len(released_ids)} 个批次",
+            detail={"batch_ids": released_ids, "brand_id": brand_id},
+            ip="admin-console",
+            created_at=now_cn(),
+        ))
+        db.commit()
+    if (
+        PROMPT_RUN_JOB.get("brand_id") == brand_id
+        and PROMPT_RUN_JOB.get("status") != "running"
+    ):
+        PROMPT_RUN_JOB.update(
+            status="idle",
+            pending_prompt_ids=[],
+            incomplete_reason="",
+            batch_id="",
+        )
+    return {"ok": True, "released": len(released_ids), "batch_ids": released_ids}
 
 
 # ---- 十万个为什么题库（采集探针用，回答不入库）----
@@ -3837,6 +4951,37 @@ def _normalize_platform_selectors(raw: dict) -> dict:
         out["answer_candidates"] = [x.strip() for x in candidates if x and x.strip()]
     if "activity_timeout" in raw:
         out["activity_timeout"] = raw["activity_timeout"]
+    # 等待/风控参数：管理端可按平台覆盖预设（0 = 不覆盖，由平台预设决定）
+    for key in ("answer_start_timeout", "min_wait_secs", "stable_secs", "captcha_grace_secs"):
+        value = raw.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            out[key] = float(value)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"{key} 必须是数字")
+    if raw.get("min_answer_chars") not in (None, ""):
+        try:
+            out["min_answer_chars"] = int(raw["min_answer_chars"])
+        except (TypeError, ValueError):
+            raise HTTPException(400, "min_answer_chars 必须是整数")
+    # 网络层完成判定（2026-11-06）：平台完成接口 URL 片段 + 解析器
+    if raw.get("stream_urls") is not None:
+        urls = raw["stream_urls"]
+        if isinstance(urls, str):
+            urls = [urls]
+        if not isinstance(urls, list) or not all(isinstance(x, str) for x in urls):
+            raise HTTPException(400, "stream_urls 必须是字符串数组")
+        out["stream_urls"] = [x.strip() for x in urls if x and x.strip()]
+    if "stream_parser" in raw:
+        if not isinstance(raw["stream_parser"], str):
+            raise HTTPException(400, "stream_parser 必须是字符串")
+        out["stream_parser"] = raw["stream_parser"].strip()
+    if raw.get("stream_settle_secs") not in (None, ""):
+        try:
+            out["stream_settle_secs"] = float(raw["stream_settle_secs"])
+        except (TypeError, ValueError):
+            raise HTTPException(400, "stream_settle_secs 必须是数字")
     return out
 
 
@@ -3876,12 +5021,12 @@ def _validate_platform_payload(payload: PlatformSaveBody, code: str, request) ->
 
 
 def _effective_platform_selectors(code: str, ec: dict) -> dict:
-    from ..collector_browser import PLATFORM_SELECTORS
+    from ..collector_browser import merge_platform_selectors
 
-    configured = dict((ec or {}).get("selectors") or {})
+    configured = (ec or {}).get("selectors") or {}
     if code in BUILTIN_AI_PLATFORM_SET:
-        return {**PLATFORM_SELECTORS.get(code, {}), **configured}
-    return configured
+        return merge_platform_selectors(code, configured)
+    return {k: v for k, v in (configured or {}).items() if v not in (None, "", [], {})}
 
 
 def _platform_missing_fields(code: str, ec: dict) -> list[str]:

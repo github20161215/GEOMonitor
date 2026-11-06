@@ -71,6 +71,7 @@ def main() -> None:
         )
         with (
             patch.object(admin, "_brand_of_prompts", return_value="brand-test"),
+            patch.object(admin, "release_previous_day_ai_batches", return_value=[]),
             patch.object(admin.threading, "Thread") as thread_cls,
         ):
             result = admin.run_prompt_collection(payload, fake_db)
@@ -83,7 +84,8 @@ def main() -> None:
         assert thread_cls.return_value.start.called
 
         admin.PROMPT_RUN_JOB["single_test"] = True
-        admin._hydrate_prompt_run_from_db(fake_db, "brand-test")
+        with patch.object(admin, "release_previous_day_ai_batches", return_value=[]):
+            admin._hydrate_prompt_run_from_db(fake_db, "brand-test")
         assert admin.PROMPT_RUN_JOB["batch_id"] == ""
 
         partial_batch = SimpleNamespace(

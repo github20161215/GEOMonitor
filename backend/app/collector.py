@@ -275,13 +275,32 @@ def _make_id(prefix_ts: int, seq: int) -> str:
     return f"{prefix_ts}{seq:04d}{uuid.uuid4().int % 1000:03d}"
 
 
+def apply_query_owner(rec: m.AnswerRecord, prompt: m.Prompt | None) -> None:
+    """回答归属跟随提问（query）创建人：query 是谁的，回答就归谁。
+
+    prompt 无创建人或 creator_id 不是管理员 id 时保持原值（可能仍未归属）。
+    """
+    if prompt is None:
+        return
+    cid = str(prompt.creator_id or "").strip()
+    if not cid:
+        return
+    try:
+        rec.owner_admin_id = int(cid)
+    except (TypeError, ValueError):
+        return
+    rec.owner_admin_name = str(prompt.creator_name or "")
+
+
 def write_answer(db: Session, brand: m.Brand, prompt: m.Prompt, raw: RawAnswer,
                  platform: str, collected_at: datetime | None = None,
-                 surface: str = "", extra: dict | None = None) -> m.AnswerRecord:
+                 surface: str = "", extra: dict | None = None,
+                 is_complete: bool = True) -> m.AnswerRecord:
     """把一条 RawAnswer 落库。mentioned/rank/sentiment 从 mentions 推导，保证双源一致。
 
-    surface: 采集通道标识（api/browser/demo），API/浏览器口径分离与校准用（9.28）；
-    extra:   通道元数据，key 限 _META_FIELDS 白名单（run_id/model_version/截图路径等）。
+    surface:     采集通道标识（api/browser/demo），API/浏览器口径分离与校准用（9.28）；
+    extra:       通道元数据，key 限 _META_FIELDS 白名单（run_id/model_version/截图路径等）；
+    is_complete: False 表示采集超时/疑似截断，不计入「当天已成功」，下次连接自动补采。
     """
     now = collected_at or now_cn()
     rec_id = _make_id(int(now.timestamp() * 1000), random.randint(0, 9999))
@@ -303,10 +322,12 @@ def write_answer(db: Session, brand: m.Brand, prompt: m.Prompt, raw: RawAnswer,
         collected_at=now,
         raw={"adapter": raw.__class__.__module__, "mention_count": len(raw.mentions)},
         surface=(surface or "")[:16],
+        is_complete=bool(is_complete),
     )
     for k, v in (extra or {}).items():
         if k in _META_FIELDS and v is not None:
             setattr(rec, k, v if isinstance(v, str) else str(v))
+    apply_query_owner(rec, prompt)  # query 是谁的，回答就归谁
     db.add(rec)
     db.flush()
 
@@ -356,12 +377,21 @@ def split_test_prompts(prompts: list) -> tuple[list, list]:
 # 采集任务
 # --------------------------------------------------------------------------
 
-def successful_platforms(db: Session, brand_id: str, prompt_ids: list[str]) -> dict[str, set[str]]:
-    """prompt_id -> 已有真实（非 demo）回答的平台 code 集合。补采时据此跳过已成功平台。"""
+def successful_platforms(
+    db: Session,
+    brand_id: str,
+    prompt_ids: list[str],
+    *,
+    since: datetime | None = None,
+) -> dict[str, set[str]]:
+    """prompt_id -> 已有真实（非 demo）回答的平台 code 集合。
+
+    since 为空时按历史全量判断；每日采集传当天零点，确保新一天重新采集。
+    """
     ids = [x for x in (prompt_ids or []) if x]
     if not brand_id or not ids:
         return {}
-    rows = (
+    query = (
         db.query(m.AnswerRecord.prompt_id, m.AnswerRecord.platform_code)
         .filter(
             m.AnswerRecord.brand_id == brand_id,
@@ -369,10 +399,13 @@ def successful_platforms(db: Session, brand_id: str, prompt_ids: list[str]) -> d
             func.coalesce(m.AnswerRecord.surface, "") != "demo",
             m.AnswerRecord.platform_code.isnot(None),
             m.AnswerRecord.platform_code != "",
+            # 疑似截断的回答不算成功，否则补采会被「当天已成功」直接跳过
+            func.coalesce(m.AnswerRecord.is_complete, 1) != 0,
         )
-        .distinct()
-        .all()
     )
+    if since is not None:
+        query = query.filter(m.AnswerRecord.collected_at >= since)
+    rows = query.distinct().all()
     out: dict[str, set[str]] = {}
     for pid, code in rows:
         if pid and code:
@@ -470,7 +503,10 @@ def run_collection(
             for p in prompts:
                 # 补采默认跳过该提问在本平台已有的成功回答
                 if not dry_run:
-                    _done = successful_platforms(db, brand.id, [p.id]).get(p.id, set())
+                    today_start = now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
+                    _done = successful_platforms(
+                        db, brand.id, [p.id], since=today_start,
+                    ).get(p.id, set())
                     if platform in _done:
                         stats["skipped_platforms"] += 1
                         stats["details"].append({
@@ -617,7 +653,14 @@ def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: st
         _log(f"平台范围：{', '.join(allowed) if allowed else '（品牌未启用任何平台）'}")
         if not allowed:
             raise SystemExit("该提问没有可采集的平台（未勾选且品牌无启用平台）")
-        already_ok = set() if force else successful_platforms(db, brand.id, [p.id]).get(p.id, set())
+        today_start = now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
+        already_ok = (
+            set()
+            if force
+            else successful_platforms(
+                db, brand.id, [p.id], since=today_start,
+            ).get(p.id, set())
+        )
         competitors = db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
         ad = get_adapter(adapter, db)
 
