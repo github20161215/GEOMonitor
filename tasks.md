@@ -978,3 +978,10 @@ data/                  # 运行时数据：states/（登录态）、profiles/、
 - 验收：`scripts/test_stream_parsers.py`（真实协议样本断言 + 编码修复 + Connect 帧）通过；`scripts/test_stream_capture.py`、`scripts/test_desktop_answer_wait.py`、`scripts/test_answer_quality.py` 均通过。真实样本解析 豆包 1067 字/18 引用、千问 1493 字/16 引用、元宝 3236 字/15 引用、Kimi 923 字/思考 490 字，complete 均为 true。元宝 `ask()` 端到端（2026-11-06 17:34）：44 秒，`completion_source=stream`、`complete=true`，流正文 1938 字（DOM 仅 111 字）→ 回传 1922 字 + 20 条流引用。Kimi `ask()` 端到端（2026-11-06 17:5x，重新登录后）：48 秒，`completion_source=stream`、`complete=true`，流正文 1589 字/思考 323 字/23 引用。
 - 额外修复：命中完成接口的流仍在生成（`in_flight`）时，DOM 判稳不再提前返回。Kimi 思考区先输出且会稳定 2.5 秒以上，旧逻辑会把英文思考当正文（首轮 E2E 复现）；修复后按流结束判完成。
 - 待办：桌面 exe 需重新 build 并上传（否则下载页 0.1.21 与旧 0.1.20 二进制不一致）。
+
+### 9.108 0.1.21 部署上线（2026-11-06 18:00）
+- 构建：PyInstaller 6.22.3 直接打包（PowerShell 脚本因执行策略限制改为等价命令）；exe 89,769,420 bytes，sha256 `cff84038652e10f0a8af710bfa9cf11c7f74e28ad41616c668c290bad50de0f7`。
+- 上线内容：`backend/app/collect_rules.py`、`collector_browser.py`、`routers/collect_share.py`（0.1.21 下载信息）上传；运行容器 `routers/admin.py` 仅有平台列表补 `kimi` 一行；0.1.21 exe 上传到 `/geomonitor/data/downloads/AnswerBitCollector.exe`。
+- 验收：容器 healthy、`/api/health` 200、`/admin/` 200；`/api/collect-share/download/collector/info` 返回 0.1.21、size 89769420、sha256 一致；镜像内 collector_browser 五个平台均有 `stream_parser`（qwen/doubao/deepseek/kimi/yuanbao）。
+- **线上并发情况（重要）**：17:58 另一会话直接向运行容器写入了更新的 `admin.py`/`models.py`/`sentiment.py`/`admin/index.html`（mtime 17:58:36，早于本次 0.1.20→0.1.21 部署的镜像构建）。本次保留这些文件，只在其 `admin.py` 上补 Kimi 行并 `docker restart`（不重建容器）。宿主机源码/镜像仍是较旧版本；**后续 `docker compose up -d --force-recreate` 或重建镜像前，需先把容器内这 4 个文件同步回宿主机**，否则另一会话的改动会丢。
+- 备份：部署前线上 4 个后端文件 + 0.1.20 exe 在 `/root/geo_bak_20261106_platforms/`；本地 0.1.20 exe 备份 `backend/data/downloads/AnswerBitCollector.exe.bak.20261106-0.1.20`；同机另有 `_backup_20261106_1755/` 等历史快照。
