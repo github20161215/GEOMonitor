@@ -960,3 +960,21 @@ data/                  # 运行时数据：states/（登录态）、profiles/、
 - 新发现①（数据）：19 条 answer_records.owner_admin_name 与 9 条 prompts.creator_name 存的是双重编码乱码（hex C3A5…，"刘鹤"被 latin1 转存，全库扫描其余 14 张表无乱码）。已用 UNHEX 字节级 UPDATE 修复为「刘鹤」，原值备份 _bak_mojibake_fix_20261105（28 行，含 src 标记）。
 - 新发现②（代码）：admin.py `_reconcile_prompt_batch_scope`（AI 批次重启恢复结算）同样未传 since，历史成功可把批次瞬间结完。已在服务器版 admin.py（5671 行版）上补 `since=batch.created_at`（与 collect_share 口径一致），重建上线（备份 /root/geo_bak_20261105_reconcile/），容器 healthy。
 - 再次同步：服务器 backend/app 全量同步回本地，md5 一致（今天另一会话的直接服务器改动曾造成本地又落后，5671 vs 5236 行）。
+
+### 9.107 采集平台扩展：豆包/千问/元宝网络层完成判定（2026-11-06）
+- 背景：0.1.20 只给 DeepSeek 配了 SSE 完成判定；豆包/千问/元宝仍靠 DOM 判稳，截断和误判风险仍在。
+- 实测取样（本机已登录档案）：
+  - 豆包：`www.doubao.com/chat/completion` → text/event-stream。正文在 `CHUNK_DELTA.text` + `STREAM_CHUNK.patch_value.content_block[block_type=10000].text_block.text`，两者互补不重叠；`block_type=10025` 的 `search_query_result_block.results[].text_card.url` 是引用；`SSE_REPLY_END.msg_finish_attr.brief` 可裁掉正文前思考前缀（实测正文 1067 字、引用 18 条）。
+  - 千问：`chat2.qianwen.com/api/v2/chat` → text/event-stream。每帧 `data.messages[].content` 是累计正文，最后一帧 status=complete；引用在 `meta_data`（实测正文 1493 字、引用 16 条）。
+  - 元宝：`yuanbao.tencent.com/api/chat/<id>` → text/event-stream。`deepSearchAgent.contents[type=text]` 按 cmpid 分组增量，短组是思考、长组是正文；`searchGuid.docs` 是引用；`meta` + `[DONE]` 结束（实测正文 3236 字、引用 15 条）。
+  - Kimi：`www.kimi.com/apiv2/kimi.gateway.chat.v1.ChatService/Chat` → `application/connect+json`（Connect 5 字节帧头）。`block.text.content` 增量是正文，`block.think.content` 是思考；`MESSAGE_STATUS_COMPLETED` + `done` + trailer 结束（实测正文 923 字、思考 490 字）。
+- 实现：
+  - `desktop/stream_parsers.py` 新增 `parse_doubao` / `parse_qwen` / `parse_yuanbao`；generic 支持 OpenAI choices / DashScope output / 累计快照。
+  - `desktop/stream_capture.py` 修双重编码：豆包/元宝 SSE 含 `•` 和未定义 C1 字节，旧 cp1252 整体回环失败会放弃修复；改为逐字符还原。
+  - `desktop/collector.py` / `backend/app/collector_browser.py` 预设新增 `stream_urls` / `stream_parser` / `stream_settle_secs`；元宝发送键补 `div[aria-label="发送"]`。
+  - `_extract_answer`：网络流正文 ≥ DOM 2 倍且 ≥200 字时改用流正文（元宝 DOM 只抓到 114 字片段，流正文 3236 字）。
+  - `scripts/probe_stream.py`：不再裁掉 event-stream、等 requestfinished 后再读、meta 记录 saved 清单、发送前关闭引导弹窗。
+  - 版本 0.1.20 → 0.1.21（desktop/version.py、version_info.txt、collect_share 下载信息）。
+- 验收：`scripts/test_stream_parsers.py`（真实协议样本断言 + 编码修复 + Connect 帧）通过；`scripts/test_stream_capture.py`、`scripts/test_desktop_answer_wait.py`、`scripts/test_answer_quality.py` 均通过。真实样本解析 豆包 1067 字/18 引用、千问 1493 字/16 引用、元宝 3236 字/15 引用、Kimi 923 字/思考 490 字，complete 均为 true。元宝 `ask()` 端到端（2026-11-06 17:34）：44 秒，`completion_source=stream`、`complete=true`，流正文 1938 字（DOM 仅 111 字）→ 回传 1922 字 + 20 条流引用。Kimi `ask()` 端到端（2026-11-06 17:5x，重新登录后）：48 秒，`completion_source=stream`、`complete=true`，流正文 1589 字/思考 323 字/23 引用。
+- 额外修复：命中完成接口的流仍在生成（`in_flight`）时，DOM 判稳不再提前返回。Kimi 思考区先输出且会稳定 2.5 秒以上，旧逻辑会把英文思考当正文（首轮 E2E 复现）；修复后按流结束判完成。
+- 待办：桌面 exe 需重新 build 并上传（否则下载页 0.1.21 与旧 0.1.20 二进制不一致）。

@@ -66,6 +66,8 @@ def main() -> None:
     ctx = None
     records: list[dict] = []
     saved: set[str] = set()
+    saved_items: list[dict] = []
+    finished: set[str] = set()
     meta = {"platform": code, "url": url, "question": question, "responses": records}
     try:
         ctx = collector.launch_context(pw, code, headless=False)
@@ -85,32 +87,51 @@ def main() -> None:
                     "response": resp,
                     "read": False,
                 })
-                if len(records) > 80:
-                    records.pop(0)
+                # 不裁掉 event-stream：SSE 往往在最后才出现，必须留到读完。
+                if len(records) > 300:
+                    for idx, item in enumerate(records):
+                        if "event-stream" not in (item.get("content_type") or "").lower():
+                            records.pop(idx)
+                            break
+                    else:
+                        records.pop(0)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def on_finished(request):
+            try:
+                finished.add(request.url or "")
             except Exception:  # noqa: BLE001
                 pass
 
         page.on("response", on_response)
+        page.on("requestfinished", on_finished)
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(3000)
         try:
             collector.ensure_page_ready(page, cfg, timeout=30)
         except Exception as exc:  # noqa: BLE001
             print(f"页面就绪检测失败（继续取样）：{exc}")
+        collector._dismiss_transient_overlays(page, sel)
         input_ctx = collector._fill_input(page, sel, question)
         page.wait_for_timeout(800)
         collector._send(page, sel, input_ctx=input_ctx, code=code)
         print(f"已发送，开始取样：{time.strftime('%H:%M:%S')}")
 
         started = time.time()
-        while time.time() - started < 150:
+        while time.time() - started < 180:
             page.wait_for_timeout(500)
             for item in records:
                 if item["read"]:
                     continue
-                item["read"] = True
                 if not interesting(item):
+                    item["read"] = True
                     continue
+                is_stream = "event-stream" in (item.get("content_type") or "").lower()
+                # SSE 必须等 requestfinished 之后再读 body；提前读会拿不到完整正文。
+                if is_stream and item["url"] not in finished:
+                    continue
+                item["read"] = True
                 try:
                     resp = item["response"]
                     body = resp.body()
@@ -127,17 +148,29 @@ def main() -> None:
                     f"{item['url'][:110]}"
                 )
                 if item.get("size", 0) > 200:
-                    name = f"stream_{len(saved) + 1:02d}.txt"
+                    name = f"stream_{len(saved_items) + 1:02d}.txt"
                     with open(os.path.join(out_dir, name), "w", encoding="utf-8") as f:
                         f.write(body.decode("utf-8", "replace"))
                     item["file"] = name
                     item["head"] = head
                     saved.add(item["url"])
-            if time.time() - started > 20 and saved:
-                # 至少抓到一条流后，再等 8 秒没有新的大响应就结束
-                recent = [x for x in records if x.get("size", 0) > 200 and x["read"]]
-                if recent and time.time() - started > 40:
-                    break
+                    saved_items.append({
+                        "file": name,
+                        "url": item["url"],
+                        "status": item["status"],
+                        "content_type": item.get("content_type", ""),
+                        "size": item["size"],
+                        "head": head,
+                    })
+            pending_streams = [
+                x for x in records
+                if "event-stream" in (x.get("content_type") or "").lower()
+                and x.get("url") not in finished
+            ]
+            # 至少观察 90 秒（不少平台的 SSE 在 50 秒后才出现），
+            # 且所有已出现的 SSE 都已结束，才允许提前退出。
+            if time.time() - started > 90 and saved and not pending_streams:
+                break
 
         with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
             json.dump(
@@ -145,6 +178,7 @@ def main() -> None:
                     "platform": code,
                     "url": url,
                     "question": question,
+                    "saved": saved_items,
                     "responses": [
                         {k: v for k, v in r.items() if k not in ("response", "body")}
                         for r in records

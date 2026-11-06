@@ -980,7 +980,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.20",
+        "version": "0.1.21",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

@@ -93,6 +93,10 @@ PLATFORM_SELECTORS = {
         "cite_expand": True,
         # 千问验证码频繁：检测到可见验证后先给人工过码窗口，超时才按风控中止
         "captcha_grace_secs": 120,
+        # 桌面端网络层完成判定（2026-11-06 实测 chat2.qianwen.com/api/v2/chat）
+        "stream_urls": ["/api/v2/chat"],
+        "stream_parser": "qwen",
+        "stream_settle_secs": 1.0,
     },
     # 豆包未登录时输入框也存在（这是之前采到侧边栏垃圾的原因），靠未登录标记拦截。
     # 等待参数：流式输出前有「思考/联网搜索」阶段，正文会短暂静止，2.5s 稳定窗会提前返回
@@ -113,6 +117,10 @@ PLATFORM_SELECTORS = {
         "stable_secs": 6,
         "min_answer_chars": 200,
         "answer_start_timeout": 180,
+        # 桌面端网络层完成判定（2026-11-06 实测 www.doubao.com/chat/completion）
+        "stream_urls": ["/chat/completion"],
+        "stream_parser": "doubao",
+        "stream_settle_secs": 1.0,
     },
     # DeepSeek 前端使用稳定类名（其自身滚动定位也用 ds-assistant-message-main-content）：
     # 正文容器天然不含 ds-think-content 思考区；推理型回答中途停顿远超 2.5s，必须放宽稳定窗。
@@ -138,12 +146,34 @@ PLATFORM_SELECTORS = {
         "stream_parser": "deepseek",
         "stream_settle_secs": 1.0,
     },
+    # Kimi：新版输入框是 contenteditable，发送键 .send-button-container；
+    # 完成接口是 Connect 流 application/connect+json（2026-11-06 实测）。
+    "kimi": {
+        "new_chat": "text=新建会话",
+        "input": '[contenteditable="true"]',
+        "send": ".send-button-container",
+        "login_indicator": (
+            ".login-modal-next-mask, .login-desktop-cn, "
+            '[data-testid="login-phone-input"], '
+            '[data-testid="login-code-input"], '
+            '[data-testid="login-submit"]'
+        ),
+        "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
+        "min_wait_secs": 12,
+        "stable_secs": 8,
+        "min_answer_chars": 300,
+        "answer_start_timeout": 240,
+        "stream_urls": ["/kimi.gateway.chat.v1.ChatService/Chat"],
+        "stream_parser": "kimi",
+        "stream_settle_secs": 1.0,
+    },
     # 元宝（2026-10 实测类名）：answer 用明确回答区，answer_candidates 供提取兜底；
     # 类名漂移时仍保留文本锚点（登录/新建对话）与结构选择器
     "yuanbao": {
         "new_chat": 'text="新建对话"',
         "input": '[contenteditable="true"], textarea',
-        "send": "#yuanbao-send-btn",
+        # 新版 UI 的发送键是 aria-label="发送" 的 div；旧版是 #yuanbao-send-btn，两者都保留
+        "send": 'div[aria-label="发送"], #yuanbao-send-btn',
         "login_indicator": ".agent-dialogue__tool__login, .hyc-login__dialog",
         "answer": (
             ".agent-chat__list__content-wrapper [class*='markdown'], "
@@ -160,6 +190,12 @@ PLATFORM_SELECTORS = {
             ".hyc-common-markdown__ref_card a[href], "
             ".agent-chat__list__content-wrapper a[href]"
         ),
+        # 桌面端网络层完成判定（2026-11-06 实测 yuanbao.tencent.com/api/chat/<id>）
+        "stream_urls": [
+            r"re:/api/chat/(?:[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|[A-Za-z0-9_-]{8,})(?:\?|$)"
+        ],
+        "stream_parser": "yuanbao",
+        "stream_settle_secs": 1.0,
     },
 }
 

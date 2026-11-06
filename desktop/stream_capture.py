@@ -38,6 +38,26 @@ _CP1252_HINTS = set(
 ) | {chr(c) for c in range(0xC0, 0x100)}
 
 
+def _reverse_windows_1252(text: str) -> bytes | None:
+    """把 Chromium 按 windows-1252 解码后的字符串还原成原始字节。
+
+    Python 的 cp1252 编解码器会拒绝 0x81/0x8D/0x8F/0x90/0x9D 这几个未定义字节，
+    但 Chromium 会把它们解码成对应的 C1 控制字符。这里对未定义字节回退到
+    ord(ch)（<=0xFF），否则视为真正的 Unicode 文本（不是双重编码）。
+    """
+    out = bytearray()
+    for ch in text:
+        try:
+            out.extend(ch.encode("cp1252"))
+        except UnicodeEncodeError:
+            code = ord(ch)
+            if code <= 0xFF:
+                out.append(code)
+            else:
+                return None
+    return bytes(out)
+
+
 def _repair_encoding(data: bytes, content_type: str) -> bytes:
     """修复「CDP 按 windows-1252/latin-1 解码后再编码成 UTF-8」的双重编码。
 
@@ -45,8 +65,16 @@ def _repair_encoding(data: bytes, content_type: str) -> bytes:
     windows-1252 解码文本，Playwright 再把该字符串编码成 UTF-8 返回；
     中文 SSE 就会变成 `ç¬¬ä¸€æ®µ` 这种双重编码。只在没有 charset 且能安全回环时修复：
     真正的中文无法编码到 cp1252，所以回环失败会原样返回。
+
+    2026-11-06 扩展：豆包/元宝的 SSE 里会出现 `•`（0x95）和未定义的
+    C1 字节（0x81 等），旧实现用 `text.encode("cp1252")` 会整体失败、放弃修复，
+    导致正文整段乱码。改为逐字符回环，未定义字节按 ord 还原。
     """
-    if not data or "charset=" in (content_type or "").lower():
+    low = (content_type or "").lower()
+    # Connect/gRPC 流是「5 字节帧头 + JSON」的二进制格式，不能按文本做编码回环。
+    if "connect+json" in low or "grpc" in low:
+        return data
+    if not data or "charset=" in low:
         return data
     try:
         text = data.decode("utf-8")
@@ -54,14 +82,16 @@ def _repair_encoding(data: bytes, content_type: str) -> bytes:
         return data
     if not any(ch in _CP1252_HINTS for ch in text):
         return data
-    for enc in ("cp1252", "latin-1"):
-        try:
-            fixed = text.encode(enc).decode("utf-8")
-        except (UnicodeEncodeError, UnicodeDecodeError):
-            continue
-        if fixed and fixed != text:
-            return fixed.encode("utf-8")
-    return data
+    raw = _reverse_windows_1252(text)
+    if raw is None:
+        return data
+    try:
+        fixed = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    if not fixed or fixed == text:
+        return data
+    return fixed.encode("utf-8")
 
 
 class StreamCapture:
@@ -234,9 +264,23 @@ class StreamCapture:
             if self._is_terminal(item):
                 terminal = item
                 break
+        in_flight = False
+        for item in self._matches:
+            if item["finished_at"] is not None or item["failed"]:
+                continue
+            method = (item.get("method") or "").upper()
+            if method and method != "POST":
+                continue  # 排除 OPTIONS 预检等非生成请求
+            ctype = item.get("content_type") or ""
+            if ctype and not any(k in ctype for k in
+                                 ("event-stream", "json", "connect", "grpc")):
+                continue
+            in_flight = True
+            break
         return {
             "matched": len(self._matches),
             "started": bool(self._matches),
+            "in_flight": in_flight,
             "finished": any(m["finished_at"] is not None for m in self._matches),
             "failed": bool(self._matches) and all(m["failed"] for m in self._matches),
             "terminal": bool(terminal),

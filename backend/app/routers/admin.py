@@ -2208,7 +2208,7 @@ def get_collect_rules(db: Session = Depends(get_db)):
     me = get_current_admin()
     pmap = {p.code: p.name for p in db.query(m.Platform).all()}
     plats = []
-    for code in ("doubao", "deepseek", "qwen", "yuanbao"):
+    for code in ("doubao", "deepseek", "qwen", "kimi", "yuanbao"):
         sel = PLATFORM_SELECTORS.get(code) or {}
         plats.append({
             "code": code,

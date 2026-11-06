@@ -1,6 +1,6 @@
 # AnswerBit 采集小组件（本机采集）
 
-当前版本：`0.1.20`
+当前版本：`0.1.21`
 
 一个 Windows 小窗口程序：访客在网页版工作台点击「下载桌面组件」，安装后把分享链接
 粘贴进来，用**自己的电脑、自己的网络、自己的账号**完成浏览器采集，结果回传服务端入库。
@@ -135,6 +135,25 @@ Docker 部署时，`docker-compose.yml` 把宿主机 `./data` 挂到容器 `/app
 - 豆包、Kimi、千问采集浏览器增加国内 AI 域名代理绕过，减少本机代理出口造成的异常风控。
 - 首次风控冷却 10 分钟，连续触发依次延长到 1 小时、4 小时；重新完成登录会清除冷却。
 - 输入前增加短暂停留和鼠标移动，保持账号持久浏览器会话，避免连续机械操作。
+
+## 更多平台的网络层完成判定（0.1.21）
+
+- 豆包：监听 `www.doubao.com/chat/completion`（实测 2026-11-06，`text/event-stream`）。
+  正文分散在 `CHUNK_DELTA` 与 `STREAM_CHUNK` 的 `text_block` 两种事件里，解析器按事件顺序
+  合并；`search_query_result_block.results[].text_card.url` 作为引用。
+- 千问：监听 `chat2.qianwen.com/api/v2/chat`。每帧 `messages[].content` 是累计正文，
+  取最长快照；`meta_data` 里的来源 URL 作为引用。
+- 元宝：监听 `yuanbao.tencent.com/api/chat/<id>`。`deepSearchAgent.contents` 按 `cmpid`
+  分组增量，短组是思考、长组是正文；`searchGuid.docs` 作为引用。
+- 修复 Chromium 无 charset 时的双重编码：豆包/元宝的 SSE 会出现 `•` 和未定义的 C1 字节，
+  旧版整体 `cp1252` 回环会失败并放弃修复，导致正文乱码；现在逐字符还原。
+- 网络流正文明显比 DOM 长（≥2 倍且 ≥200 字）时改用网络流正文；否则仍以 DOM 为主。
+- Kimi：监听 `www.kimi.com/apiv2/kimi.gateway.chat.v1.ChatService/Chat`
+  （`application/connect+json`，Connect 5 字节帧头）。正文走 `block.text.content` 增量，
+  `block.think.content` 是思考；`MESSAGE_STATUS_COMPLETED` + `done` + trailer 结束。
+- 命中完成接口的流仍在生成时，DOM 判稳不再提前判完成（Kimi 思考区先稳定会把英文思考
+  当成正文）。
+- 平台没配置 `stream_urls` 时行为与 0.1.20 一致。
 
 ## 网络层完成判定（0.1.20）
 

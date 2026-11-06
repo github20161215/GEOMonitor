@@ -60,6 +60,11 @@ PLATFORM_SELECTORS = {
         "cite_expand": True,
         # 千问验证码频繁：给 120 秒人工过码窗口
         "captcha_grace_secs": 120,
+        # 实测（2026-11-06）：chat2.qianwen.com/api/v2/chat 返回 text/event-stream，
+        # 每帧 messages[].content 是累计正文，最后一帧 status=complete。
+        "stream_urls": ["/api/v2/chat"],
+        "stream_parser": "qwen",
+        "stream_settle_secs": 1.0,
     },
     "doubao": {
         "new_chat": '[data-testid="create_conversation_button"]',
@@ -78,6 +83,11 @@ PLATFORM_SELECTORS = {
         "stable_secs": 6,
         "min_answer_chars": 200,
         "answer_start_timeout": 180,
+        # 实测（2026-11-06）：www.doubao.com/chat/completion 返回 text/event-stream，
+        # 正文分散在 CHUNK_DELTA 与 STREAM_CHUNK 的 text_block 里，流结束即生成结束。
+        "stream_urls": ["/chat/completion"],
+        "stream_parser": "doubao",
+        "stream_settle_secs": 1.0,
     },
     # DeepSeek 前端稳定类名（其自身滚动逻辑即用 ds-assistant-message-main-content）：
     # 正文容器天然不含 ds-think-content 思考区；推理型回答中途停顿远超 2.5s。
@@ -106,7 +116,8 @@ PLATFORM_SELECTORS = {
     "kimi": {
         "new_chat": 'text=新建会话',
         "input": '[contenteditable="true"]',
-        "send": "",
+        # 新版 Kimi 的发送键是 .send-button-container；找不到时 _send 仍会回退 Enter
+        "send": ".send-button-container",
         "login_indicator": (
             ".login-modal-next-mask, .login-desktop-cn, "
             '[data-testid="login-phone-input"], '
@@ -114,12 +125,23 @@ PLATFORM_SELECTORS = {
             '[data-testid="login-submit"]'
         ),
         "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
+        # 思考区先输出且会短暂稳定：流结束前不能只靠 2.5 秒 DOM 判稳
+        "min_wait_secs": 12,
+        "stable_secs": 8,
+        "min_answer_chars": 300,
+        "answer_start_timeout": 240,
+        # 实测（2026-11-06）：Connect 流 application/connect+json，
+        # block.text.content 增量是正文，MESSAGE_STATUS_COMPLETED 结束。
+        "stream_urls": ["/kimi.gateway.chat.v1.ChatService/Chat"],
+        "stream_parser": "kimi",
+        "stream_settle_secs": 1.0,
     },
     # 元宝（2026-10 实测类名；类名漂移时仍保留文本锚点和结构兜底）
     "yuanbao": {
         "new_chat": 'text="新建对话"',
         "input": '[contenteditable="true"], textarea',
-        "send": "#yuanbao-send-btn",
+        # 新版 UI 的发送键是 aria-label="发送" 的 div；旧版是 #yuanbao-send-btn，两者都保留
+        "send": 'div[aria-label="发送"], #yuanbao-send-btn',
         "login_indicator": ".agent-dialogue__tool__login, .hyc-login__dialog",
         "dismiss_overlay": (
             'button[data-testid="unified-guide-cta"], '
@@ -143,6 +165,14 @@ PLATFORM_SELECTORS = {
             ".hyc-common-markdown__ref_card a[href], "
             ".agent-chat__list__content-wrapper a[href]"
         ),
+        # 实测（2026-11-06）：yuanbao.tencent.com/api/chat/<id> 返回 text/event-stream，
+        # deepSearchAgent.contents 按 cmpid 分组增量；meta + [DONE] 表示结束。
+        # 用正则限定「chat + 会话 id」，避免把 /api/chat/ 下其他接口误判为完成。
+        "stream_urls": [
+            r"re:/api/chat/(?:[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|[A-Za-z0-9_-]{8,})(?:\?|$)"
+        ],
+        "stream_parser": "yuanbao",
+        "stream_settle_secs": 1.0,
     },
 }
 
@@ -369,6 +399,7 @@ class LocalCollector:
         self.last_diagnostic = ""
         self.last_complete = True          # 本轮回答是否确认生成完成（不是等超时截断）
         self.last_stream_answer = ""       # 网络流解析出的正文（DOM 为空时的兜底）
+        self.last_stream_links: list[str] = []  # 网络流解析出的引用（补充 DOM）
         self.last_completion_source = "dom"  # stream | dom | timeout
         self.last_stream_summary: list[dict] = []
         self._captcha_grace_used = False   # 每条提问只给一次人工过码窗口
@@ -1018,6 +1049,7 @@ class LocalCollector:
         sel = self.selectors_for(cfg)
         self.last_complete = True
         self.last_stream_answer = ""
+        self.last_stream_links = []
         self.last_completion_source = "dom"
         self.last_stream_summary = []
         self._captcha_grace_used = False
@@ -1090,6 +1122,13 @@ class LocalCollector:
                     "已保留当前页面快照，不会回退读取上一轮回答"
                 )
             links = self._harvest_links(page, sel)
+            # DOM 引用很少时用网络流引用补齐（引用卡片未渲染/选择器失效的平台）
+            if self.last_stream_links and len(links) < 3:
+                existing = {x.lower() for x in links}
+                added = [u for u in self.last_stream_links if u.lower() not in existing]
+                if added:
+                    links = links + added
+                    self.log(f"补充网络流引用 {len(added)} 条")
             return answer, links
         except Exception as exc:
             if capture is not None:
@@ -1155,6 +1194,10 @@ class LocalCollector:
             if not parsed.ok:
                 return False
             self.last_stream_answer = parsed.text
+            self.last_stream_links = list(dict.fromkeys(
+                url for url in parsed.citations
+                if isinstance(url, str) and url.startswith("http")
+            ))
             self.log(
                 f"网络流解析成功：正文 {len(parsed.text)} 字 · 思考 "
                 f"{len(parsed.thinking)} 字 · 引用 {len(parsed.citations)} 条"
@@ -2012,6 +2055,16 @@ class LocalCollector:
                 if (time.time() - stable_since >= stable_need
                         and cur >= min_len
                         and time.time() - started >= min_wait):
+                    # 命中完成接口的流还在生成时，DOM 稳定可能只是思考区/半截
+                    # （Kimi 思考区先稳定就是典型），不能抢在流结束前判完成。
+                    if capture is not None:
+                        try:
+                            net = capture.poll()
+                        except Exception:  # noqa: BLE001
+                            net = {}
+                        if net.get("in_flight"):
+                            last_len, stable_since = cur, time.time()
+                            continue
                     self.last_complete = True
                     return
             else:
@@ -2109,7 +2162,7 @@ class LocalCollector:
                     if score > best_score:
                         best, best_score = cleaned, score
         if best:
-            return best
+            return self._prefer_stream_answer(best, query)
         # 最后兜底：新增消息节点（比 main 更精确，但仍排在回答区之后）
         if snap:
             for (si, target), before in snap.get("activity", {}).items():
@@ -2134,7 +2187,7 @@ class LocalCollector:
                     if score > best_score:
                         best, best_score = cleaned, score
         if best:
-            return best
+            return self._prefer_stream_answer(best, query)
         # 最后兜底：网络流解析出的正文（DOM 改版/选择器失效时）
         if self.last_stream_answer:
             cleaned = self._clean_answer(self.last_stream_answer, query)
@@ -2142,6 +2195,25 @@ class LocalCollector:
                 self.log("DOM 未提取到正文，改用网络流正文")
                 return cleaned
         return ""
+
+    def _prefer_stream_answer(self, dom_text: str, query: str = "") -> str:
+        """网络流正文明显更完整时优先使用（DOM 容器改版/虚拟列表只渲染片段）。
+
+        默认仍以 DOM 为主：只有流正文至少是 DOM 的 2 倍且 >=200 字时才切换，
+        避免把带思考前缀/引用标记的流正文覆盖正常 DOM 文本。
+        """
+        dom = dom_text or ""
+        raw = getattr(self, "last_stream_answer", "") or ""
+        if not raw:
+            return dom
+        stream = self._clean_answer(raw, query)
+        if len(stream) >= 20 and len(stream) >= max(200, len(dom) * 2):
+            self.log(
+                f"网络流正文（{len(stream)} 字）远长于 DOM（{len(dom)} 字），"
+                "改用网络流正文"
+            )
+            return stream
+        return dom
 
     # ---- 失败诊断包 ----
     def _selector_counts(self, page, sel: dict) -> dict:
