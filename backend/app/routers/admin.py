@@ -27,7 +27,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from .. import collector
@@ -51,6 +51,15 @@ def row(obj):
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
 
 
+def _rec_pos_score(x) -> float:
+    """单条回答的正面得分（正面率聚合的最小单元）：
+    优先取 sentiment_score（AI 打标写入：档位制 100/50/0，字数加权为实际百分比）；
+    旧数据无得分时按情感标签映射兜底（positive=100 / neutral,mixed=50 / negative=0）。"""
+    if getattr(x, "sentiment_score", None) is not None:
+        return float(x.sentiment_score)
+    return {"positive": 100.0, "mixed": 50.0, "neutral": 50.0, "negative": 0.0}.get(x.sentiment, 0.0)
+
+
 def _brand_or_404(db: Session, brand_id: str) -> m.Brand:
     brand = db.get(m.Brand, brand_id)
     if not brand or brand.deleted_at is not None:
@@ -58,8 +67,18 @@ def _brand_or_404(db: Session, brand_id: str) -> m.Brand:
     return brand
 
 
-def _current_user(db: Session) -> m.User | None:
-    return db.query(m.User).first()
+def _current_user(db: Session) -> m.AdminUser | None:
+    """当前登录的后台管理员（由 guard 写入请求上下文）。
+
+    旧实现是 db.query(m.User).first()——固定返回 users 表第一行，
+    导致「创建人 / 修改人 / 规则维护人」永远显示同一个人，与真实操作人无关。
+    改为取当前登录管理员；无请求上下文（后台线程）或未登录时返回 None，
+    调用方一律按空值处理，不再回退到任何默认账号。
+    """
+    try:
+        return get_current_admin()
+    except Exception:  # noqa: BLE001 - 后台线程/请求上下文已销毁
+        return None
 
 
 def _audit(db: Session, action: str, target_type: str, target_id: str,
@@ -125,7 +144,7 @@ def create_group(payload: GroupCreate, db: Session = Depends(get_db)):
         brand_id=payload.brand_id,
         title_name=payload.title_name,
         title_desc=payload.title_desc,
-        creator_id=user.id if user else "",
+        creator_id=str(user.id) if user else "",
         creator_name=user.username if user else "",
         created_at=now_cn(),
     )
@@ -200,10 +219,15 @@ def create_prompt(payload: PromptCreate, db: Session = Depends(get_db)):
         query_str=payload.query_str.strip(),
         status=payload.status,
         platforms=list(payload.platforms or []),
-        creator_id=user.id if user else "",
+        creator_id=str(user.id) if user else "",
         creator_name=user.username if user else "",
         created_at=now_cn(),
     )
+    # 提问自动归类（不允许未归类）：LLM 判定，失败走规则兜底（classify_query 永不返回空）
+    try:
+        p.category = m_sa.classify_query(db, db.get(m.Brand, payload.brand_id), p.query_str)
+    except Exception:  # noqa: BLE001 - 归类失败不阻断建提问
+        p.category = m_sa.classify_by_rules(m_sa.get_categories(db, payload.brand_id), p.query_str)
     db.add(p)
     db.flush()
     _apply_tags(db, p.id, payload.tags)
@@ -223,6 +247,11 @@ def update_prompt(prompt_id: str, payload: PromptUpdate, db: Session = Depends(g
     if payload.query_str is not None and payload.query_str.strip():
         p.query_str = payload.query_str.strip()
         changed["query"] = p.query_str
+        # 提问内容变了 → 重新自动归类（不允许未归类）
+        try:
+            p.category = m_sa.classify_query(db, db.get(m.Brand, p.brand_id), p.query_str)
+        except Exception:  # noqa: BLE001
+            p.category = m_sa.classify_by_rules(m_sa.get_categories(db, p.brand_id), p.query_str)
     if payload.group_id is not None:
         if not db.get(m.PromptGroup, payload.group_id):
             raise HTTPException(404, f"group not found（收到的 group_id={payload.group_id}，当前品牌分组请刷新页面后重试）")
@@ -709,6 +738,7 @@ def delete_style_profile(profile_id: str, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 class MetricDefCreate(BaseModel):
     brand_id: str
+    admin_id: Optional[int] = None   # 仅超管可用：给指定管理员新建
     name: str
     definition: str = ""
     target: str = ""
@@ -723,27 +753,50 @@ class MetricDefUpdate(BaseModel):
 
 
 @router.get("/metric-defs")
-def list_metric_defs(brand_id: str, db: Session = Depends(get_db)):
+def list_metric_defs(brand_id: str, admin_id: int = 0, db: Session = Depends(get_db)):
+    """统计指标定义：每个管理员一套（owner_admin_id 隔离）。
+
+    普通管理员只读自己那套；超管可带 admin_id 查看指定管理员那套（不带则看自己）。"""
     _brand_or_404(db, brand_id)
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    target = int(admin_id or 0) if me.is_super else me.id
+    if not target:
+        target = me.id
     rows = db.query(m.MetricDef).filter(
-        m.MetricDef.brand_id == brand_id
+        m.MetricDef.brand_id == brand_id,
+        m.MetricDef.owner_admin_id == target,
     ).order_by(m.MetricDef.sort_order.asc(), m.MetricDef.created_at.asc()).all()
-    return {"list": [row(x) for x in rows], "total": len(rows)}
+    return {"list": [row(x) for x in rows], "total": len(rows), "admin_id": target}
 
 
 @router.post("/metric-defs")
 def create_metric_def(payload: MetricDefCreate, db: Session = Depends(get_db)):
     _brand_or_404(db, payload.brand_id)
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    owner = int(payload.admin_id or 0) if me.is_super else me.id
+    if not owner:
+        owner = me.id
+    if owner != me.id and not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以给其他管理员新建指标")
+    if not db.get(m.AdminUser, owner):
+        raise HTTPException(404, f"管理员不存在：{owner}")
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "指标名称不能为空")
     dup = db.query(m.MetricDef).filter(
-        m.MetricDef.brand_id == payload.brand_id, m.MetricDef.name == name).first()
+        m.MetricDef.brand_id == payload.brand_id,
+        m.MetricDef.owner_admin_id == owner,
+        m.MetricDef.name == name).first()
     if dup:
         raise HTTPException(400, f"同名指标已存在：{name}")
     x = m.MetricDef(
         id=_new_id(),
         brand_id=payload.brand_id,
+        owner_admin_id=owner,
         name=name,
         definition=payload.definition,
         target=payload.target,
@@ -767,9 +820,16 @@ def get_metric_def(def_id: str, db: Session = Depends(get_db)):
 
 @router.put("/metric-defs/{def_id}")
 def update_metric_def(def_id: str, payload: MetricDefUpdate, db: Session = Depends(get_db)):
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
     x = db.get(m.MetricDef, def_id)
     if not x:
         raise HTTPException(404, "metric def not found")
+    if x.owner_admin_id not in (None, me.id) and not me.is_super:
+        raise HTTPException(403, "只能修改自己的统计指标定义")
+    if x.owner_admin_id is None:   # 历史数据（未设归属）首次被编辑时归到当前管理员
+        x.owner_admin_id = me.id
     data = payload.model_dump(exclude_unset=True)
     if "name" in data:
         name = (data["name"] or "").strip()
@@ -777,6 +837,7 @@ def update_metric_def(def_id: str, payload: MetricDefUpdate, db: Session = Depen
             raise HTTPException(400, "指标名称不能为空")
         dup = db.query(m.MetricDef).filter(
             m.MetricDef.brand_id == x.brand_id,
+            m.MetricDef.owner_admin_id == x.owner_admin_id,
             m.MetricDef.name == name, m.MetricDef.id != x.id).first()
         if dup:
             raise HTTPException(400, f"同名指标已存在：{name}")
@@ -796,10 +857,14 @@ def update_metric_def(def_id: str, payload: MetricDefUpdate, db: Session = Depen
 
 @router.delete("/metric-defs/{def_id}")
 def delete_metric_def(def_id: str, db: Session = Depends(get_db)):
-    _require_super_only("删除统计指标定义")
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
     x = db.get(m.MetricDef, def_id)
     if not x:
         raise HTTPException(404, "metric def not found")
+    if x.owner_admin_id not in (None, me.id) and not me.is_super:
+        raise HTTPException(403, "只能删除自己的统计指标定义")
     _audit(db, "删除统计指标定义", "metric_def", def_id, {"name": x.name})
     db.delete(x)
     db.commit()
@@ -2330,7 +2395,9 @@ def update_collect_rule(payload: CollectRuleAdminIn, db: Session = Depends(get_d
     if payload.skip_today is not None:
         row.skip_today = bool(payload.skip_today)
     if payload.remark is not None:
-        row.remark = payload.remark[:200]
+        if len(payload.remark) > 5000:
+            raise HTTPException(400, "补充要求最多 5000 字")
+        row.remark = payload.remark[:5000]
     row.owner_admin_name = target_admin.username
     # 规则已统一为「通用平台」维度：清理该管理员历史按平台分开的旧规则行
     db.query(m.CollectRuleConfig).filter(
@@ -2350,6 +2417,71 @@ def update_collect_rule(payload: CollectRuleAdminIn, db: Session = Depends(get_d
                      "stable_secs": float(row.stable_secs or 0),
                      "min_answer_chars": int(row.min_answer_chars or 0),
                      "skip_today": bool(row.skip_today), "remark": row.remark or ""}}
+
+
+class ArticleRuleIn(BaseModel):
+    remark: str | None = None
+    admin_id: int | None = None
+
+
+@router.get("/article-rules")
+def get_article_rules(db: Session = Depends(get_db)):
+    """自定义文章规则：每个管理员一条补充要求文本（独立表 article_rule_configs，与采集规则无关）。
+
+    普通管理员只看自己那条；超管可查看全部管理员并可代改。"""
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    q = db.query(m.ArticleRuleConfig)
+    if not me.is_super:
+        q = q.filter(m.ArticleRuleConfig.owner_admin_id == me.id)  # 非超管只看自己
+    rows = {r.owner_admin_id: r for r in q.all()}
+    admins = [{"admin_id": a.id, "admin_name": a.username, "is_super": bool(a.is_super)}
+              for a in db.query(m.AdminUser).order_by(m.AdminUser.id.asc()).all()]
+    if not me.is_super:
+        admins = [a for a in admins if a["admin_id"] == me.id]
+    rules = []
+    for a in admins:
+        r = rows.get(a["admin_id"])
+        rules.append({
+            "admin_id": a["admin_id"], "admin_name": a["admin_name"], "is_super": a["is_super"],
+            "remark": (r.remark or "") if r else "",
+            "updated_at": str(r.updated_at or "") if r else "",
+        })
+    return {"is_super": bool(me and me.is_super), "admins": admins, "rules": rules}
+
+
+@router.put("/article-rules")
+def update_article_rule(payload: ArticleRuleIn, db: Session = Depends(get_db)):
+    """编辑自定义文章规则（每管理员一条）。普通管理员只能改自己的；超管可带 admin_id 代改。"""
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    target = int(payload.admin_id or 0) or me.id
+    if target != me.id and not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以修改其他管理员的文章规则")
+    target_admin = db.get(m.AdminUser, target)
+    if not target_admin:
+        raise HTTPException(404, f"管理员不存在：{target}")
+    remark = (payload.remark or "").strip()
+    if len(remark) > 5000:
+        raise HTTPException(400, "文章规则最多 5000 字")
+    row = (db.query(m.ArticleRuleConfig)
+           .filter(m.ArticleRuleConfig.owner_admin_id == target).first())
+    created = row is None
+    if created:
+        row = m.ArticleRuleConfig(id=_new_id(), owner_admin_id=target,
+                                  owner_admin_name=target_admin.username)
+        db.add(row)
+    row.remark = remark
+    row.owner_admin_name = target_admin.username
+    db.commit()
+    db.refresh(row)
+    _audit(db, "修改自定义文章规则", "article_rule", str(target),
+           {"admin": target_admin.username, "remark_len": len(remark)})
+    db.commit()  # _audit 只 add 不 commit，需再次提交
+    return {"created": created, "admin_id": target, "admin_name": target_admin.username,
+            "remark": row.remark or "", "updated_at": str(row.updated_at or "")}
 
 
 class FetchShareBody(BaseModel):
@@ -2478,10 +2610,11 @@ def share_diagnosis(answer_id: str, db: Session = Depends(get_db)):
     mentioned = [x for x in same if x.mentioned]
     mention_count = len(mentioned)
     exposure = round(mention_count * 100.0 / sample_count, 1) if sample_count else 0.0
-    judged = [x for x in mentioned if x.sentiment in ("positive", "negative", "mixed")]
-    positives_n = len([x for x in judged if x.sentiment == "positive"])
+    judged = [x for x in mentioned if x.sentiment in ("positive", "negative", "mixed", "neutral")]
     negatives = [x for x in judged if x.sentiment == "negative"]
-    positive_rate = round(positives_n * 100.0 / len(judged), 1) if judged else None
+    # 正面率 = 各已判定记录「正面得分」的平均（档位制 100/50/0；字数加权为实际百分比）
+    _scores = [_rec_pos_score(x) for x in judged]
+    positive_rate = round(sum(_scores) / len(_scores), 1) if _scores else None
     accuracy_rate = round((len(judged) - len(negatives)) * 100.0 / len(judged), 1) if judged else None
     rank = float(rec.rank or 0)
 
@@ -2496,9 +2629,9 @@ def share_diagnosis(answer_id: str, db: Session = Depends(get_db)):
                        f"同提问回答中存在负面评价（近似口径），需人工核对具体表述。")
     if rank > 0 and rank > RANK_TARGET:
         ranked = [float(x.rank or 0) for x in mentioned if x.rank]
-        avg = round(sum(ranked) / len(ranked), 1) if ranked else 0
+        avg = round(sum(ranked) / sample_count, 1) if (sample_count and ranked) else 0
         reasons.append(f"本条顺位 TOP{int(rank)}，超出目标 TOP{int(RANK_TARGET)}；"
-                       f"同提问被提及回答的平均顺位 TOP{avg}。")
+                       f"同提问平均排名 {avg}（排名总和÷总样本数，统计指标定义口径）。")
     if not (rec.query_str or "").strip():
         reasons.append("该分享记录尚未关联提问（query 为空），无法统计正面率/准确率——"
                        "采集正文或补录提问后自动重算。")
@@ -2555,6 +2688,181 @@ def share_diagnosis(answer_id: str, db: Session = Depends(get_db)):
         "sentiment_evidences": neg_ev[:5],        # 正负面情况（情感判定依据）
         "accuracy_evidences": acc_ev[:5],         # 准确性情况（与知识库口径核对结果）
         "negative_evidences": neg_ev[:5],         # 兼容旧字段：= sentiment_evidences
+        "plans": plans,
+    }
+
+
+@router.get("/prompts/{prompt_id}/compliance")
+def prompt_compliance(prompt_id: str, start: str = "", end: str = "",
+                      db: Session = Depends(get_db)):
+    """用户提问 × 时间区间 的「达标情况」（项目级口径，不是单条回答）。
+
+    统计范围：该提问在 [start, end] 内采集的全部回答（同品牌；优先 prompt_id，
+    兼容仅靠 query_str 匹配的分享记录）。口径与单条诊断一致：
+      - 提及率 = 提及品牌的样本占比
+      - 正面率 = 已判定情感的回答中正面占比（目标 ≥80%）
+      - 准确率 = 已判定回答中无明显负面表述的占比（近似口径，目标 ≥90%）
+      - 顺位   = 平均排名 = 排名总和 ÷ 总样本数（统计指标定义口径，目标 TOP3）
+    返回：总体 / 分平台明细 / 按天趋势 / 达标结论 / 不达标原因 / 建议。
+    """
+    POS_TARGET, ACC_TARGET, RANK_TARGET = 80.0, 90.0, 3.0
+    p = db.get(m.Prompt, prompt_id)
+    if not p:
+        raise HTTPException(404, "提问不存在")
+
+    def _day(s: str):
+        s = (s or "").strip()
+        if not s:
+            return None
+        try:
+            return datetime.strptime(s[:10], "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, f"日期格式应为 YYYY-MM-DD：{s}")
+
+    today = now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
+    end_dt = _day(end) or today
+    start_dt = _day(start) or (end_dt - timedelta(days=29))
+    if start_dt > end_dt:
+        start_dt, end_dt = end_dt, start_dt
+    lo, hi = start_dt, end_dt + timedelta(days=1)
+
+    match = [m.AnswerRecord.prompt_id == p.id]
+    if (p.query_str or "").strip():
+        match.append(m.AnswerRecord.query_str == p.query_str)
+    rows = (db.query(m.AnswerRecord)
+            .filter(m.AnswerRecord.brand_id == p.brand_id,
+                    m.AnswerRecord.collected_at >= lo,
+                    m.AnswerRecord.collected_at < hi,
+                    or_(*match))
+            .all())
+
+    def _stat(items):
+        n = len(items)
+        men = [x for x in items if x.mentioned]
+        judged = [x for x in men if x.sentiment in ("positive", "negative", "mixed", "neutral")]
+        pos = len([x for x in judged if x.sentiment == "positive"])
+        neg = len([x for x in judged if x.sentiment == "negative"])
+        ranked = [float(x.rank or 0) for x in men if x.rank]
+        # 正面率 = 各已判定记录「正面得分」平均（档位制 100/50/0；字数加权为实际百分比）
+        _scores = [_rec_pos_score(x) for x in judged]
+        return {
+            "sample_count": n,
+            "mention_count": len(men),
+            "exposure": round(len(men) * 100.0 / n, 1) if n else 0.0,
+            "judged_count": len(judged),
+            "positive_count": pos,
+            "negative_count": neg,
+            "neutral_count": len(judged) - pos - neg,
+            "positive_rate": round(sum(_scores) / len(_scores), 1) if _scores else None,
+            "accuracy_rate": (round((len(judged) - neg) * 100.0 / len(judged), 1)
+                              if judged else None),
+            "avg_rank": (round(sum(ranked) / n, 1)
+                          if (n and ranked) else None),
+        }
+
+    def _verdict(s):
+        """(达标/不达标/未判定/无数据, 不达标项 key 列表)"""
+        if not s["sample_count"]:
+            return "无数据", []
+        bad = []
+        if s["positive_rate"] is not None and s["positive_rate"] < POS_TARGET:
+            bad.append("positive")
+        if s["accuracy_rate"] is not None and s["accuracy_rate"] < ACC_TARGET:
+            bad.append("accuracy")
+        if s["avg_rank"] is not None and s["avg_rank"] > RANK_TARGET:
+            bad.append("rank")
+        if s["judged_count"] == 0:
+            return ("未判定" if not bad else "不达标"), bad
+        return ("不达标" if bad else "达标"), bad
+
+    total = _stat(rows)
+    verdict, bad = _verdict(total)
+
+    # ---- 不达标原因 ----
+    reasons = []
+    if not total["sample_count"]:
+        reasons.append(f"{start_dt:%Y-%m-%d} ~ {end_dt:%Y-%m-%d} 区间内该提问没有采集样本，"
+                       "先通过「AI 采集」或分配采集补齐样本再判定。")
+    if "positive" in bad:
+        reasons.append(f"正面率 {total['positive_rate']}% 低于目标 {POS_TARGET:.0f}%："
+                       f"{total['judged_count']} 条已判定回答里正面 {total['positive_count']} 条、"
+                       f"负面 {total['negative_count']} 条、中性 {total['neutral_count']} 条。")
+    if "accuracy" in bad:
+        reasons.append(f"准确率 {total['accuracy_rate']}% 低于目标 {ACC_TARGET:.0f}%："
+                       f"{total['negative_count']} 条回答存在负面/存疑表述（近似口径），需人工核对。")
+    if "rank" in bad:
+        reasons.append(f"平均顺位 TOP{total['avg_rank']}，低于目标 TOP{int(RANK_TARGET)}："
+                       "品牌在推荐列表中出现位置偏后。")
+    if total["sample_count"] and not total["judged_count"]:
+        reasons.append(f"{total['sample_count']} 条样本均未完成情感判定，"
+                       "正面率/准确率暂无法计算——可在回答记录里补跑「AI 判定」。")
+    if total["sample_count"] and not total["mention_count"]:
+        reasons.append("区间内回答一次都没提到本品牌（提及率 0%）——GEO 关键词覆盖不足。")
+
+    # ---- 分平台 ----
+    pmap = {x.code: x.name for x in db.query(m.Platform).all()}
+    by_p = {}
+    for x in rows:
+        by_p.setdefault(x.platform_code or "", []).append(x)
+    platforms = []
+    for code, items in sorted(by_p.items(), key=lambda kv: -len(kv[1])):
+        s = _stat(items)
+        v, b = _verdict(s)
+        platforms.append({**s, "code": code, "name": pmap.get(code, code or "未知"),
+                          "verdict": v, "bad_items": b})
+
+    # ---- 按天趋势 ----
+    by_d = {}
+    for x in rows:
+        if x.collected_at:
+            by_d.setdefault(x.collected_at.strftime("%Y-%m-%d"), []).append(x)
+    daily = []
+    cur = start_dt
+    while cur <= end_dt:
+        key = cur.strftime("%Y-%m-%d")
+        daily.append({"date": key, **_stat(by_d.get(key, []))})
+        cur += timedelta(days=1)
+
+    # ---- 建议 ----
+    plans = []
+    if "positive" in bad:
+        plans.append("正面率：围绕品牌优势场景补第三方实测/对比内容，对负面集中的点"
+                     "（价格/售后/兼容性）产出澄清型问答素材并投权威平台。")
+    if "accuracy" in bad:
+        plans.append("准确率：逐条核对负面/存疑表述，向高权重信源（官网/白皮书/权威媒体）"
+                     "提交勘误；知识库补标准口径文案供写稿引用纠偏。")
+    if "rank" in bad:
+        plans.append("顺位：加强「品牌名+核心词」内容覆盖（官网结构化数据、百科词条、"
+                     "高权重测评稿），提升 AI 推荐列表中的位次。")
+    if total["sample_count"] and not total["mention_count"]:
+        plans.append("未被提及：补品牌词与提问词的命中内容（GEO 关键词布局），"
+                     "并检查提问是否偏离品牌场景。")
+    if total["sample_count"] and not total["judged_count"]:
+        plans.append("情感未判定：在「回答记录」里对本提问样本补跑 AI 判定，正面率才有意义。")
+    if not plans:
+        plans.append("各项指标均达标：保持当前内容节奏，按周监控顺位与正面率波动即可。")
+
+    head = (f"{start_dt:%Y-%m-%d} ~ {end_dt:%Y-%m-%d} 共 {total['sample_count']} 条样本、"
+            f"覆盖 {len(platforms)} 个平台；提及率 {total['exposure']}%，"
+            f"正面率 {total['positive_rate'] if total['positive_rate'] is not None else '—'}%"
+            f"（目标≥80%），平均顺位 "
+            f"{'TOP' + str(total['avg_rank']) if total['avg_rank'] else '—'}（目标TOP3）"
+            f" → {verdict}。")
+
+    return {
+        "prompt_id": p.id,
+        "query_str": p.query_str or "",
+        "brand_id": p.brand_id,
+        "start": start_dt.strftime("%Y-%m-%d"),
+        "end": end_dt.strftime("%Y-%m-%d"),
+        "targets": {"positive": POS_TARGET, "accuracy": ACC_TARGET, "rank": RANK_TARGET},
+        "verdict": verdict,
+        "bad_items": bad,
+        "summary": head,
+        "totals": total,
+        "platforms": platforms,
+        "daily": daily,
+        "reasons": reasons,
         "plans": plans,
     }
 
@@ -4951,37 +5259,6 @@ def _normalize_platform_selectors(raw: dict) -> dict:
         out["answer_candidates"] = [x.strip() for x in candidates if x and x.strip()]
     if "activity_timeout" in raw:
         out["activity_timeout"] = raw["activity_timeout"]
-    # 等待/风控参数：管理端可按平台覆盖预设（0 = 不覆盖，由平台预设决定）
-    for key in ("answer_start_timeout", "min_wait_secs", "stable_secs", "captcha_grace_secs"):
-        value = raw.get(key)
-        if value in (None, ""):
-            continue
-        try:
-            out[key] = float(value)
-        except (TypeError, ValueError):
-            raise HTTPException(400, f"{key} 必须是数字")
-    if raw.get("min_answer_chars") not in (None, ""):
-        try:
-            out["min_answer_chars"] = int(raw["min_answer_chars"])
-        except (TypeError, ValueError):
-            raise HTTPException(400, "min_answer_chars 必须是整数")
-    # 网络层完成判定（2026-11-06）：平台完成接口 URL 片段 + 解析器
-    if raw.get("stream_urls") is not None:
-        urls = raw["stream_urls"]
-        if isinstance(urls, str):
-            urls = [urls]
-        if not isinstance(urls, list) or not all(isinstance(x, str) for x in urls):
-            raise HTTPException(400, "stream_urls 必须是字符串数组")
-        out["stream_urls"] = [x.strip() for x in urls if x and x.strip()]
-    if "stream_parser" in raw:
-        if not isinstance(raw["stream_parser"], str):
-            raise HTTPException(400, "stream_parser 必须是字符串")
-        out["stream_parser"] = raw["stream_parser"].strip()
-    if raw.get("stream_settle_secs") not in (None, ""):
-        try:
-            out["stream_settle_secs"] = float(raw["stream_settle_secs"])
-        except (TypeError, ValueError):
-            raise HTTPException(400, "stream_settle_secs 必须是数字")
     return out
 
 
@@ -5021,12 +5298,12 @@ def _validate_platform_payload(payload: PlatformSaveBody, code: str, request) ->
 
 
 def _effective_platform_selectors(code: str, ec: dict) -> dict:
-    from ..collector_browser import merge_platform_selectors
+    from ..collector_browser import PLATFORM_SELECTORS
 
-    configured = (ec or {}).get("selectors") or {}
+    configured = dict((ec or {}).get("selectors") or {})
     if code in BUILTIN_AI_PLATFORM_SET:
-        return merge_platform_selectors(code, configured)
-    return {k: v for k, v in (configured or {}).items() if v not in (None, "", [], {})}
+        return {**PLATFORM_SELECTORS.get(code, {}), **configured}
+    return configured
 
 
 def _platform_missing_fields(code: str, ec: dict) -> list[str]:

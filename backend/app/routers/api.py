@@ -27,7 +27,7 @@ import urllib3
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import desc, func, or_
+from sqlalchemy import and_, case, desc, func, or_
 from sqlalchemy.orm import Session
 
 from .. import metrics
@@ -1619,6 +1619,7 @@ def records(
     surface: Optional[str] = None,
     prompt_id: Optional[str] = None,
     day: Optional[str] = None,
+    sentiment: Optional[str] = None,
     platforms: Optional[str] = None,
     groups: Optional[str] = None,
     start: Optional[str] = None,
@@ -1648,6 +1649,10 @@ def records(
         q = q.filter(m.AnswerRecord.surface == surface)
     if prompt_id:
         q = q.filter(m.AnswerRecord.prompt_id == prompt_id)
+    # 情感筛选：positive / neutral / negative / mixed，逗号分隔可多选。
+    # 先记下参数、在列表查询前再应用；表头聚合（summary）的口径不含情绪筛选，
+    # 否则筛"负面"时正面率/准确率会被筛得只剩 0，失去参考意义。
+    sentiment_vals = [x.strip() for x in sentiment.split(",") if x.strip()] if sentiment else []
     # 单日过滤（9.36）：热力图点格子跳转「每日追踪记录」用
     if day:
         try:
@@ -1670,13 +1675,57 @@ def records(
             q = q.filter(m.AnswerRecord.collected_at < datetime(d1.year, d1.month, d1.day) + timedelta(days=1))
         except ValueError:
             pass
-    total = q.count()
+    # 列表查询：情绪筛选在这里应用（分页 total 也按筛选后的范围算）
+    q_list = q.filter(m.AnswerRecord.sentiment.in_(sentiment_vals)) if sentiment_vals else q
+    total = q_list.count()
     items = (
-        q.order_by(m.AnswerRecord.collected_at.desc())
+        q_list.order_by(m.AnswerRecord.collected_at.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
+    # 表头聚合（口径按「统计指标定义」）：
+    # 跟随提问/平台/日期等筛选，但不受情绪筛选影响。单次聚合查询，不做 N+1。
+    #   平均排名 = 排名的总和 ÷ 总样本数（含未提及样本，按管理员在统计指标定义中的公式）
+    #   提及率   = 提及品牌的样本 / 总样本
+    #   正面率   = 各已判定记录「正面得分」平均（档位制 100/50/0；字数加权为 AI 逐句标注的实际百分比，
+    #              存于 sentiment_score；旧数据无得分时按情感标签 100/50/0 兜底）
+    #   准确率   = 已判定回答中非负面的占比（近似口径，目标 ≥90%）
+    _agg = q.with_entities(
+        func.count(m.AnswerRecord.id),
+        func.sum(case((m.AnswerRecord.mentioned.is_(True), 1), else_=0)),
+        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
+                            m.AnswerRecord.sentiment.in_(("positive", "neutral", "mixed", "negative"))), 1), else_=0)),
+        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
+                            m.AnswerRecord.sentiment == "positive"), 1), else_=0)),
+        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
+                            m.AnswerRecord.sentiment.in_(("neutral", "mixed"))), 1), else_=0)),
+        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
+                            m.AnswerRecord.sentiment == "negative"), 1), else_=0)),
+        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True), m.AnswerRecord.rank > 0),
+                       m.AnswerRecord.rank), else_=0)),
+        func.avg(case((and_(m.AnswerRecord.mentioned.is_(True),
+                            m.AnswerRecord.sentiment_judged.is_(True),
+                            m.AnswerRecord.sentiment_score.isnot(None)),
+                       m.AnswerRecord.sentiment_score), else_=None)),
+    ).one()
+    _n, _men, _jud, _pos, _half, _neg = [int(x or 0) for x in _agg[:6]]
+    _rank_sum = int(_agg[6] or 0)
+    _avg_score = _agg[7]
+    # 正面率：优先用各记录 sentiment_score 平均；全部为空（极端旧数据）退回标签标位制
+    if _avg_score is not None:
+        _pos_rate = round(float(_avg_score), 1)
+    else:
+        _pos_rate = round((_pos + _half * 0.5) * 100.0 / _jud, 1) if _jud else None
+    summary = {
+        "sample_count": _n,
+        "mention_count": _men,
+        "mention_rate": round(_men * 100.0 / _n, 1) if _n else None,
+        "positive_rate": _pos_rate,
+        "accuracy_rate": round((_jud - _neg) * 100.0 / _jud, 1) if _jud else None,
+        # 平均排名 = 排名总和 / 总样本数；一个有排名的样本都没有时不展示
+        "avg_rank": round(_rank_sum * 1.0 / _n, 1) if (_n and _rank_sum > 0) else None,
+    }
     result = []
     _mkw = _brand_mention_keywords(db, brand_id)
     for rec in items:
@@ -1690,7 +1739,7 @@ def records(
             d["mention"] = _citation_mention_flag(d, _mkw)
             data["citations"].append(d)
         result.append(data)
-    return {"list": result, "total": total, "page": page, "page_size": page_size}
+    return {"list": result, "total": total, "page": page, "page_size": page_size, "summary": summary}
 
 
 @router.get("/records/{answer_id}")

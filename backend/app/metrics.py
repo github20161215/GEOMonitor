@@ -8,18 +8,19 @@
 sample_count   统计周期内"回答记录"条数（answer_records 行数），一条记录 = 一次 AI 回答
 mention_count  目标品牌被提及的回答记录条数（mentioned = 1）
 exposure       品牌提及率 = mention_count / sample_count * 100，单位 %
-avg_rank       平均排名，**仅统计被提及的样本**，按顺序位置累加求均；
-               （非"全部样本"求均，避免未提及的样本被当成第 0 名）
+avg_rank       平均排名 = 排名的总和 ÷ 总样本数（2026-11-06 按管理员「统计指标定义」口径；
+               未提及样本没有排名、不计入分子，但计入分母。历史口径为"仅被提及样本求均"）
 score          曝光效果分数（0-100），由提及率与排名共同决定：
                0.6 * exposure + 0.4 * rank_score
                rank_score 用 5 名分制：rank=1 -> 100, rank=2 -> 80, rank=3 -> 60, rank≈2.4 -> 72
 fluctuation    环比差值，单位与指标本体一致（**百分点 / 绝对差，不是变化率**）
                等于 metric_daily.fluctuation，重算时写库
 
-为什么 avg_rank 要"仅被提及"
+为什么 avg_rank 改为"排名总和 ÷ 总样本数"（2026-11-06）
 ----------------------------
-若把未提及样本按 rank=0 或 rank=99 计入，未提及率越高平均排名反而越好（0 拉低均值），
-这会与截图里 exposure 与 avg_rank 同时变好的现象矛盾。因此只对被提及样本求均。
+历史口径为"仅被提及样本求均"，理由是未提及样本没有位次。
+现按管理员在「统计指标定义」中定义的公式（平均排名 = 排名的总和 / 总样本数）统一调整：
+未提及样本计入分母、不计入分子，同一口径在回答记录表头 / 用户提问 / 达标情况全局一致。
 
 所有函数都接受 (db, brand_id, **filters)，filters 支持：
     platform     平台 code（None / "all" 表示全平台合并）
@@ -161,17 +162,18 @@ def _brand_name_metric(db: Session, brand_id: str, name: str, **f) -> Metric:
         .distinct()
         .count()
     )
-    avg_rank = _scalar(
+    rank_sum = _scalar(
         db,
         _apply_filters(db.query(m.AnswerRecord), brand_id, **scope)
         .join(m.AnswerMention, m.AnswerMention.answer_id == m.AnswerRecord.id)
         .filter(m.AnswerMention.brand_name == name)
         .filter(m.AnswerMention.rank > 0)
-        .with_entities(func.avg(m.AnswerMention.rank)),
+        .with_entities(func.sum(m.AnswerMention.rank)),
     )
+    # 平均排名 = 排名总和 ÷ 总样本数（统计指标定义口径）
+    avg_rank = round(rank_sum / sample_count, 2) if rank_sum > 0 else 0.0
 
     exposure = round(mention_count / sample_count * 100, 2) if sample_count else 0.0
-    avg_rank = round(avg_rank, 2)
     return Metric(
         sample_count=sample_count,
         mention_count=mention_count,
@@ -208,27 +210,27 @@ def mention_stats(db: Session, brand_id: str, brand_name: Optional[str] = None, 
     ).filter(m.AnswerRecord.mentioned.is_(True))
     mention_count = int(mentioned_q.count())
 
-    # 平均排名：仅被提及样本
-    avg_rank = _scalar(
+    # 平均排名 = 排名总和 ÷ 总样本数（统计指标定义口径，2026-11-06）
+    rank_sum = _scalar(
         db,
         _apply_filters(db.query(m.AnswerRecord), brand_id, **f)
         .filter(m.AnswerRecord.mentioned.is_(True))
         .filter(m.AnswerRecord.rank > 0)
-        .with_entities(func.avg(m.AnswerRecord.rank)),
+        .with_entities(func.sum(m.AnswerRecord.rank)),
     )
-    if avg_rank == 0:
-        # 回退：从 mentions 明细取
+    if rank_sum == 0:
+        # 回退：从 mentions 明细取排名总和
         mq = (
-            db.query(func.avg(m.AnswerMention.rank))
+            db.query(func.sum(m.AnswerMention.rank))
             .join(m.AnswerRecord, m.AnswerRecord.id == m.AnswerMention.answer_id)
             .filter(m.AnswerRecord.brand_id == brand_id)
             .filter(m.AnswerMention.brand_name == brand_name)
             .filter(m.AnswerMention.rank > 0)
         )
-        avg_rank = _scalar(db, mq)
+        rank_sum = _scalar(db, mq)
+    avg_rank = round(rank_sum / sample_count, 2) if rank_sum > 0 else 0.0
 
     exposure = round(mention_count / sample_count * 100, 2) if sample_count else 0.0
-    avg_rank = round(avg_rank, 2)
     return Metric(
         sample_count=sample_count,
         mention_count=mention_count,
@@ -395,11 +397,11 @@ def prompt_batch_stats(db: Session, brand_id: str, prompt_ids: list[str]) -> dic
             m.AnswerRecord.prompt_id,
             func.count(m.AnswerRecord.id),
             func.sum(case((m.AnswerRecord.mentioned.is_(True), 1), else_=0)),
-            func.avg(
+            func.sum(
                 case(
                     (and_(m.AnswerRecord.mentioned.is_(True), m.AnswerRecord.rank > 0),
                      m.AnswerRecord.rank),
-                    else_=None,
+                    else_=0,
                 )
             ),
         )
@@ -409,28 +411,30 @@ def prompt_batch_stats(db: Session, brand_id: str, prompt_ids: list[str]) -> dic
     )
     out: dict[str, Metric] = {}
     need_fallback: list[str] = []
-    for pid, samples, mentions, avg_rank in rows:
+    for pid, samples, mentions, rank_sum in rows:
         samples = int(samples or 0)
         if samples == 0:
             out[pid] = Metric()
             continue
         mention_count = int(mentions or 0)
-        ar = float(avg_rank) if avg_rank is not None else 0.0
-        if ar == 0 and mention_count > 0:
+        rs = float(rank_sum or 0)
+        if rs == 0 and mention_count > 0:
             need_fallback.append(pid)
+        # 平均排名 = 排名总和 ÷ 总样本数（统计指标定义口径）
+        ar = round(rs / samples, 2) if rs > 0 else 0.0
         exposure = round(mention_count / samples * 100, 2)
         out[pid] = Metric(
             sample_count=samples,
             mention_count=mention_count,
             exposure=exposure,
-            avg_rank=round(ar, 2),
-            score=compute_score(exposure, round(ar, 2)),
+            avg_rank=ar,
+            score=compute_score(exposure, ar),
         )
     if need_fallback:
         brand = db.get(m.Brand, brand_id)
         name = brand.brand_name if brand else ""
         fb = (
-            db.query(m.AnswerRecord.prompt_id, func.avg(m.AnswerMention.rank))
+            db.query(m.AnswerRecord.prompt_id, func.sum(m.AnswerMention.rank))
             .join(m.AnswerRecord, m.AnswerRecord.id == m.AnswerMention.answer_id)
             .filter(
                 m.AnswerRecord.brand_id == brand_id,
@@ -441,10 +445,10 @@ def prompt_batch_stats(db: Session, brand_id: str, prompt_ids: list[str]) -> dic
             .group_by(m.AnswerRecord.prompt_id)
             .all()
         )
-        for pid, ar in fb:
+        for pid, rs in fb:
             mt = out.get(pid)
-            if mt:
-                ar = round(float(ar or 0), 2)
+            if mt and mt.sample_count:
+                ar = round(float(rs or 0) / mt.sample_count, 2)
                 mt.avg_rank = ar
                 mt.score = compute_score(mt.exposure, ar)
     return {pid: out.get(pid, Metric()) for pid in prompt_ids}

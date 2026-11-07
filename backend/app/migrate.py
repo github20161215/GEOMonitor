@@ -116,6 +116,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("product_cards", "widget", "VARCHAR(64) DEFAULT ''"),
     # ---- 提及判定依据拆分（2026-11-05：正负面情况与准确性情况分开存）----
     ("answer_mentions", "accuracy_evidence", "TEXT NULL"),
+    # ---- 提问类别 + 正面率按记录得分（2026-11-06：档位制/字数加权分类标准）----
+    ("prompts", "category", "VARCHAR(20) DEFAULT ''"),
+    ("answer_records", "sentiment_score", "FLOAT NULL"),
 ]
 
 INDEXES: list[tuple[str, str, str]] = [

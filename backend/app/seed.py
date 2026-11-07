@@ -116,8 +116,8 @@ def seed_team(db):
     db.add(
         m.User(
             id=USER_ID,
-            username="yinfan",
-            email="yinfan@talpiotech.com",
+            username="admin",
+            email="",
             status=1,
             is_super_admin=False,
             created_at=datetime(2026, 9, 29),
@@ -444,10 +444,10 @@ def seed_metrics(db):
 
 def seed_issues_reports(db):
     issues = [
-        ("ISSUE-001", "「儿童奶粉哪个牌子口碑好」提及率连续 3 天下降", "critical", "business", "pending", "yinfan", "提及率 -8.3%"),
-        ("ISSUE-002", "竞品伊利在「有机纯牛奶哪个牌子好」中反超", "warning", "competitor", "processing", "yinfan", "排名由 1 降至 2"),
-        ("ISSUE-003", "抖音引用占比过高，自有信源贡献不足", "warning", "source", "verifying", "yinfan", "自有信源占比 0%"),
-        ("ISSUE-004", "10 月 18 日回答记录连续缺失 2 天", "serious", "data", "closed", "yinfan", "样本完整率 92%"),
+        ("ISSUE-001", "「儿童奶粉哪个牌子口碑好」提及率连续 3 天下降", "critical", "business", "pending", "admin", "提及率 -8.3%"),
+        ("ISSUE-002", "竞品伊利在「有机纯牛奶哪个牌子好」中反超", "warning", "competitor", "processing", "admin", "排名由 1 降至 2"),
+        ("ISSUE-003", "抖音引用占比过高，自有信源贡献不足", "warning", "source", "verifying", "admin", "自有信源占比 0%"),
+        ("ISSUE-004", "10 月 18 日回答记录连续缺失 2 天", "serious", "data", "closed", "admin", "样本完整率 92%"),
     ]
     for iid, title, severity, itype, status, owner, impact in issues:
         db.add(
@@ -569,10 +569,10 @@ def seed_billing(db):
 
 def seed_audit(db):
     logs = [
-        ("yinfan", "创建品牌", "brand", BRAND_ID, {"name": "蒙牛"}),
-        ("yinfan", "导入提问", "prompt", GROUP_MENGNIU, {"count": 11}),
+        ("admin", "创建品牌", "brand", BRAND_ID, {"name": "蒙牛"}),
+        ("admin", "导入提问", "prompt", GROUP_MENGNIU, {"count": 11}),
         ("system", "采集完成", "task", BRAND_ID, {"samples": 230}),
-        ("yinfan", "生成报告", "report", "RPT-001", {"template": "月度复盘"}),
+        ("admin", "生成报告", "report", "RPT-001", {"template": "月度复盘"}),
     ]
     for user, action, target_type, target_id, detail in logs:
         db.add(
@@ -675,14 +675,14 @@ MORE_DOMAINS = [
 ]
 
 MORE_ISSUES = [
-    ("ISSUE-005", "「乳糖不耐受的人能喝什么牛奶」连续 5 天未提及蒙牛", "critical", "business", "pending", "yinfan", "提及率 0%"),
-    ("ISSUE-006", "DeepSeek 平台提及率低于其他平台 12 个百分点", "warning", "platform", "processing", "yinfan", "平台差距 12pp"),
-    ("ISSUE-007", "知乎引用占比上升，需补充知乎自有内容", "warning", "source", "verifying", "yinfan", "知乎占比 21%"),
-    ("ISSUE-008", "「学生牛奶品牌排行榜」被竞品榜单型文章占据首位", "serious", "competitor", "pending", "yinfan", "TOP1 为第三方榜单"),
-    ("ISSUE-009", "10 月 12 日 doubao 采集超时导致样本缺失", "serious", "data", "closed", "yinfan", "缺失 11 条"),
-    ("ISSUE-010", "商品卡触达店铺数停留在 3 家，曝光集中度过高", "warning", "business", "processing", "yinfan", "单店占比 42%"),
-    ("ISSUE-011", "「特仑苏」在回答中常被泛称为「蒙牛高端线」，品牌词弱化", "warning", "brand", "verifying", "yinfan", "品牌词占比 31%"),
-    ("ISSUE-012", "素材库 2 份关键文件未解析，影响生文引用", "serious", "content", "pending", "yinfan", "待解析 2 份"),
+    ("ISSUE-005", "「乳糖不耐受的人能喝什么牛奶」连续 5 天未提及蒙牛", "critical", "business", "pending", "admin", "提及率 0%"),
+    ("ISSUE-006", "DeepSeek 平台提及率低于其他平台 12 个百分点", "warning", "platform", "processing", "admin", "平台差距 12pp"),
+    ("ISSUE-007", "知乎引用占比上升，需补充知乎自有内容", "warning", "source", "verifying", "admin", "知乎占比 21%"),
+    ("ISSUE-008", "「学生牛奶品牌排行榜」被竞品榜单型文章占据首位", "serious", "competitor", "pending", "admin", "TOP1 为第三方榜单"),
+    ("ISSUE-009", "10 月 12 日 doubao 采集超时导致样本缺失", "serious", "data", "closed", "admin", "缺失 11 条"),
+    ("ISSUE-010", "商品卡触达店铺数停留在 3 家，曝光集中度过高", "warning", "business", "processing", "admin", "单店占比 42%"),
+    ("ISSUE-011", "「特仑苏」在回答中常被泛称为「蒙牛高端线」，品牌词弱化", "warning", "brand", "verifying", "admin", "品牌词占比 31%"),
+    ("ISSUE-012", "素材库 2 份关键文件未解析，影响生文引用", "serious", "content", "pending", "admin", "待解析 2 份"),
 ]
 
 MORE_REPORTS = [
@@ -896,9 +896,9 @@ def seed_extra(db):
 
     # ---- 团队日志 ----
     actions = [
-        ("yinfan", "新增提问", "prompt"), ("yinfan", "编辑文章", "article"), ("system", "采集完成", "task"),
-        ("yinfan", "生成报告", "report"), ("yinfan", "上传素材", "material"), ("yinfan", "更新问题状态", "issue"),
-        ("system", "平台配置变更", "config"), ("yinfan", "导出记录", "task"),
+        ("admin", "新增提问", "prompt"), ("admin", "编辑文章", "article"), ("system", "采集完成", "task"),
+        ("admin", "生成报告", "report"), ("admin", "上传素材", "material"), ("admin", "更新问题状态", "issue"),
+        ("system", "平台配置变更", "config"), ("admin", "导出记录", "task"),
     ]
     for i in range(30):
         user, action, ttype = actions[i % len(actions)]

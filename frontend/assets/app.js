@@ -285,7 +285,7 @@ function miniLine(values, color = "#2f6fed") {
   return `<svg class="mini-line" viewBox="0 0 ${w} ${h}"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></polyline></svg>`;
 }
 
-/* 创建人单元格：优先用接口返回的 creator_name，没有就显示"—"，不再兜底成写死的 yinfan */
+/* 创建人单元格：优先用接口返回的 creator_name，没有就显示"—"，不再兜底成写死的 admin */
 function creatorCell(name, createdAt, id) {
   if (!name) return `<span class="faint">—</span><div class="tiny">${shortDate(createdAt)}</div>`;
   const initial = String(name).slice(0, 1).toUpperCase();

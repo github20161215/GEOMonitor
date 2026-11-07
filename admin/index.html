@@ -222,9 +222,7 @@
     <div class="nav-item" data-view="prompts"><span>用户提问</span><span class="nav-badge" id="navPrompt">0</span></div>
     <div class="nav-item" data-view="records"><span>回答记录</span></div>
     <div class="nav-label">数据与优化</div>
-    <div class="nav-item" data-view="metricDefs"><span>统计指标定义</span></div>
     <div class="nav-item" data-view="collectRuns"><span>采集批次</span></div>
-    <div class="nav-item" data-view="styleProfiles"><span>风格画像</span></div>
     <div class="nav-item" data-view="knowledge"><span>知识库</span></div>
     <div class="nav-item" data-view="articles"><span>内容管理</span></div>
     <div class="nav-item" data-view="products"><span>商品 GEO</span></div>
@@ -276,7 +274,7 @@
 /* ================= 登录与权限 ================= */
 const NAV_PERMS = [
   ["overview", "概览"], ["brand", "品牌与竞品"], ["prompts", "用户提问"], ["records", "回答记录"],
-  ["metricDefs", "统计指标定义"], ["collectRuns", "采集批次"],
+  ["metricDefs", "AI判定"], ["collectRuns", "采集批次"],
   ["styleProfiles", "风格画像"], ["knowledge", "知识库"], ["articles", "内容管理"], ["products", "商品 GEO"],
   ["issues", "问题中心"], ["reports", "报告中心"], ["audit", "操作日志"],
   ["aigen", "AI 生文"], ["collect", "AI 采集设置"], ["sentiment", "品牌评价设置"], ["browser", "分配采集设置"],
@@ -504,7 +502,7 @@ async function adminApi(path, options = {}) {
 function toast(msg, ok = true) {
   const el = document.createElement("div");
   el.textContent = msg;
-  el.style.cssText = `position:fixed;top:18px;right:18px;z-index:99;padding:10px 16px;border-radius:10px;
+  el.style.cssText = `position:fixed;top:18px;right:18px;z-index:260;padding:10px 16px;border-radius:10px;
     color:#fff;font-size:13px;background:${ok ? "#16a34a" : "#dc2626"};box-shadow:0 4px 16px rgba(0,0,0,.18)`;
   document.body.appendChild(el);
   setTimeout(() => el.remove(), 2600);
@@ -515,7 +513,7 @@ function toast(msg, ok = true) {
 function stickyToast(msg, ok = true) {
   const el = document.createElement("div");
   el.textContent = msg;
-  el.style.cssText = `position:fixed;top:18px;right:18px;z-index:99;padding:10px 16px;border-radius:10px;
+  el.style.cssText = `position:fixed;top:18px;right:18px;z-index:260;padding:10px 16px;border-radius:10px;
     color:#fff;font-size:13px;background:${ok ? "#2563eb" : "#dc2626"};box-shadow:0 4px 16px rgba(0,0,0,.18)`;
   document.body.appendChild(el);
   return el;
@@ -545,6 +543,32 @@ function rowBtn(label, fn, cls = "") {
 function actionBtn(label, fn, kind) {
   return `<button class="action-btn ${kind}" onclick="event.stopPropagation();${fn}">${label}</button>`;
 }
+
+/* 遮罩误关闭守卫（2026-11-06）
+   现象：在弹窗内拖选文字复制时，弹窗会莫名关闭。
+   原因：click 事件在「mousedown 与 mouseup 的共同祖先」上派发。若在弹窗内容里按下、拖到弹窗外的遮罩上松开，
+         click 的目标就变成了遮罩本身，各弹窗的 `if (e.target === mask) close()` 便把它误判成「点了遮罩空白处」。
+   处理：捕获阶段记录真实按下/松开目标，只有两者都落在同一个全屏遮罩上才放行遮罩关闭逻辑。 */
+(function () {
+  let downT = null, upT = null;
+  const isOverlay = (t) => {
+    if (!t || t.nodeType !== 1 || t.parentElement !== document.body) return false;
+    if (t.style && t.style.position !== "fixed") return false;
+    const cs = getComputedStyle(t);
+    if (cs.position !== "fixed") return false;
+    const r = t.getBoundingClientRect();
+    return r.width >= window.innerWidth - 2 && r.height >= window.innerHeight - 2;
+  };
+  document.addEventListener("mousedown", (e) => { downT = e.target; upT = null; }, true);
+  document.addEventListener("mouseup", (e) => { upT = e.target; }, true);
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!isOverlay(t)) return;
+    if (!downT || (downT === t && upT === t)) return; // 真实的点击遮罩空白处，正常放行
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+  }, true);
+})();
 
 /* 提问分组 */
 function closeGroupModal() {
@@ -1452,7 +1476,7 @@ function uiConfirm(message, opts) {
     const mask = document.createElement("div");
     Object.assign(mask.style, {
       position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
-      zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
+      zIndex: "250", display: "flex", alignItems: "center", justifyContent: "center",
     });
     const done = v => { mask.remove(); resolve(v); };
     mask.innerHTML = `
@@ -1565,10 +1589,10 @@ function delIssue(id, title) {
 function fmtPct(v) { return `${Number(v || 0).toFixed(2)}%`; }
 function fmtNum(v, d = 2) { return Number(v || 0).toFixed(d); }
 
-function table(headers, rows, empty = "暂无数据", widths = null) {
+function table(headers, rows, empty = "暂无数据", widths = null, rawHead = false) {
   if (!rows.length) return `<div class="empty">${empty}</div>`;
   const cg = widths ? `<colgroup>${widths.map(w => w ? `<col style="width:${w}">` : "<col>").join("")}</colgroup>` : "";
-  return `<table>${cg}<thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead>
+  return `<table>${cg}<thead><tr>${headers.map(h => `<th>${rawHead ? h : esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 }
 
@@ -1706,7 +1730,7 @@ function artRankCardInner() {
       : ["站外内容", "gray"];
     return [
       i + 1,
-      `<a href="javascript:void(0)" style="color:#2563eb;cursor:pointer" onclick="goCitedArticle('${x.article_id || ""}', this.textContent)">${esc(x.title)}</a>`,
+      `<a href="javascript:void(0)" style="color:#2563eb;cursor:pointer" title="${x.article_id ? "打开该文章详情" : (x.url ? "打开原文（站外链接）" : "进入内容管理查看")}" data-artid="${esc(x.article_id || "")}" data-url="${esc(x.url || "")}" onclick="citedArticleClick(this)">${esc(x.title)}</a>`,
       x.count != null ? x.count : (x.ref_count || 0),
       `<span class="tag ${st[1]}">${st[0]}</span>`,
     ];
@@ -1983,7 +2007,10 @@ async function renderPrompts(opts = {}) {
         : `已通过真实采集获得 ${p.real_sample_count} 条回答`;
     return [
     `<input type="checkbox" class="pSel" value="${esc(p.id)}" ${p.status === 1 && needAssign ? "checked" : ""} ${p.status !== 1 ? 'data-dis="1"' : ""} title="${p.status === 1 ? tip : "提问已停用——不参与采集勾选；如需采集请先点右侧「启用」"}" style="cursor:pointer;accent-color:#2f6df6">`,
-    `<b style="cursor:pointer;color:#2563eb" title="查看该提问关联的文章" onclick="goQueryArticles('${esc(p.id)}')">${esc(p.query_str)}</b>`,
+    `<b style="cursor:pointer;color:#2563eb" title="查看该提问关联的文章" onclick="goQueryArticles('${esc(p.id)}')">${esc(p.query_str)}</b>` +
+    (p.category ? `<span class="tag" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;margin-left:6px;font-size:11px" title="提问类别（AI 自动识别）">${
+      ({ app: "APP类", consumer_brand: "消费品品牌类", company: "品牌类", product: "消费品类" }[p.category] || esc(p.category))
+    }</span>` : ""),
     `<span class="tag" style="cursor:pointer;background:#eef4ff;color:#2f6df6;border:1px solid #c7dbff" title="点击复制提问标题" onclick="copyPromptTitle('${esc(p.id)}')">复制</span>`,
     esc(p.group_name || "-"),
     (() => {
@@ -2005,6 +2032,7 @@ async function renderPrompts(opts = {}) {
     fmtPct(p.exposure),
     fmtNum(p.avg_rank),
     p.status === 1 ? '<span class="tag green">启用</span>' : '<span class="tag">停用</span>',
+      rowBtn("达标情况", `openPromptCompliance('${p.id}')`) +
       rowBtn("编辑", `editPrompt('${p.id}')`) +
       rowBtn(p.status === 1 ? "停用" : "启用", `togglePrompt('${p.id}',${p.status})`) +
       (ME.is_super ? rowBtn("删除", `delPrompt('${p.id}','${esc(p.query_str).replace(/'/g, "&#39;")}')`) : "") +
@@ -2052,10 +2080,31 @@ async function renderPrompts(opts = {}) {
   schedulePromptAutoRefresh();
 }
 
+/* 回答记录日期筛选默认今天（本地时区 YYYY-MM-DD） */
+function _recToday() { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+
+/* 回答记录时间筛选：预设区间 → [start, end]（YYYY-MM-DD，含首尾）
+   today=今天 / week=本周(周一起) / month=本月 / lastmonth=上月 / m3=最近3个月 / m6=最近半年 */
+function _recRangeOf(key) {
+  const t = new Date();
+  const fmtD = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  const T = fmtD(t);
+  if (key === "today") return { start: T, end: T };
+  if (key === "week") {
+    const ws = new Date(t); ws.setDate(ws.getDate() - ((ws.getDay() + 6) % 7)); // 本周一
+    return { start: fmtD(ws), end: T };
+  }
+  if (key === "month") return { start: fmtD(new Date(t.getFullYear(), t.getMonth(), 1)), end: T };
+  if (key === "lastmonth") return { start: fmtD(new Date(t.getFullYear(), t.getMonth() - 1, 1)), end: fmtD(new Date(t.getFullYear(), t.getMonth(), 0)) };
+  if (key === "m3") return { start: fmtD(new Date(t.getFullYear(), t.getMonth() - 2, t.getDate())), end: T };
+  if (key === "m6") return { start: fmtD(new Date(t.getFullYear(), t.getMonth() - 5, t.getDate())), end: T };
+  return { start: T, end: T };
+}
+
 async function renderRecords() {
   const PS = 30;
   const page = Math.max(1, state.recPage || 1);
-  const f = state.recFilters || (state.recFilters = { prompt_id: "", platform: "", day: "" });
+  const f = state.recFilters || (state.recFilters = { prompt_id: "", platform: "", range: "today", ..._recRangeOf("today"), sentiment: "" });
   if (!state.meta?.platforms?.length) {
     try { state.meta = await api("/api/meta"); } catch (e) {}
   }
@@ -2063,18 +2112,40 @@ async function renderRecords() {
     api(`/api/records?brand_id=${BRAND_ID}&page=${page}&page_size=${PS}` +
       (f.prompt_id ? `&prompt_id=${f.prompt_id}` : "") +
       (f.platform ? `&platform=${f.platform}` : "") +
-      (f.day ? `&day=${f.day}` : "")),
+      (f.start ? `&start=${f.start}` : "") +
+      (f.end ? `&end=${f.end}` : "") +
+      (f.sentiment ? `&sentiment=${f.sentiment}` : "")),
     api(`/api/prompts?brand_id=${BRAND_ID}&page=1&page_size=100`).catch(() => ({ prompts: [] })),
   ]);
-  /* 单条回答没有"率"的概念；列展示该提问在全部样本中的提及率（与提问明细同口径） */
-  const expMap = {};
-  (prompts.prompts || []).forEach(p => { if (p.query_str) expMap[p.query_str] = p.exposure; });
   state.recordPrompts = prompts.prompts || [];
   state.records = d.list || [];
   state.recTotal = d.total || 0;
   state.recPageSize = PS;
   const total = Math.max(1, Math.ceil((d.total || 0) / PS));
   state.recTotalPage = total;
+  /* 表头括号：按当前筛选条件聚合（后端 summary；情绪筛选不参与聚合，避免筛单一情绪时比率失真）。
+     口径按「AI判定」：提及率=提及样本占比；
+     正面率=各已判定记录正面得分平均（档位制：正面100%/中性混合50%/负面0%；
+     字数加权：AI 逐句标注后按 (正向字×1+中性字×0.5+负向字×0)÷品牌相关总字数 算实际百分比）；
+     准确率=已判定回答中非负面占比；平均排名=排名的总和÷总样本数（含未提及样本）。 */
+  const sm = d.summary || {};
+  const _fmtAgg = (v, suf = "") => (v === null || v === undefined) ? "—" : v + suf;
+  const _aggTip = `按当前筛选条件聚合（情绪筛选不参与）；口径见「AI判定」`;
+  const _senTip = "正面率 = 各已判定记录「正面得分」平均。档位制（APP类/消费品品牌类）：结论推荐或排第一=100%，仅列举=50%，不推荐/指出缺点=0%；字数加权（品牌类/消费品类）：(正向字×1＋中性字×0.5＋负向字×0)÷品牌相关总字数。口径见「AI判定」";
+  const accCell = (r) => (r.mentioned && r.sentiment)
+    ? (r.sentiment === "negative"
+      ? '<span style="color:#dc2626;font-weight:700" title="已判定：含负面表述，按近似口径记为不准确">no</span>'
+      : '<span style="color:#16a34a;font-weight:700" title="已判定：无明显负面表述">yes</span>')
+    : '<span style="color:#94a3b8" title="未提及或情感未判定">—</span>';
+  /* 情感列：字数加权类别的记录展示实际得分百分比（档位制得分恒为 100/50/0，不重复展示） */
+  const senCell = (r) => {
+    let html = sentTip(r.sentiment, r.sentiment_judged);
+    if (r.mentioned && r.sentiment_judged && r.sentiment_score != null &&
+        ![0, 50, 100].includes(Math.round(r.sentiment_score))) {
+      html += ` <span style="font-size:11px;color:#7c3aed;font-weight:700" title="字数加权得分：(正向字×1＋中性字×0.5＋负向字×0)÷品牌相关总字数，详见 AI 详情">${Number(r.sentiment_score).toFixed(1)}%</span>`;
+    }
+    return html;
+  };
   const rows = d.list.map(r => [
     `<span style="font-size:11px;color:#64748b;cursor:pointer;font-family:ui-monospace,monospace" title="点击复制问答 ID" onclick="copyRecordId('${r.id}')">${esc(r.id)}</span>`,
     (r.share_url
@@ -2086,14 +2157,15 @@ async function renderRecords() {
     recPlatTag(r.platform_code) + (stubAnswerInfo(r)
       ? `<span class="tag" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;margin-left:6px" title="${stubAnswerInfo(r).truncated ? "采集器未确认生成完成，正文可能被截断；下次连接分享会自动补采" : "回答正文过短，疑似只抓到搜索引导文案（采集时 AI 还在思考阶段），建议删除后重新补采"}">⚠ ${stubAnswerInfo(r).truncated ? "截断" : "不全"}</span>`
       : ""),
-    r.query_str in expMap ? fmtPct(expMap[r.query_str]) : '<span style="color:#94a3b8">—</span>',
     r.rank ? `TOP ${r.rank}` : "-", r.mentioned ? '<span class="tag green">已提及</span>' : '<span class="tag">未提及</span>',
-    sentTip(r.sentiment, r.sentiment_judged), `<a href="javascript:void(0)" title="点击查看引用信源列表" onclick="openCitationsModal('${r.id}')" style="color:${(r.citations || []).length ? "#2563eb" : "#94a3b8"};text-decoration:${(r.citations || []).length ? "underline" : "none"};cursor:pointer">${(r.citations || []).length}</a>`, esc(r.collected_at?.slice(0, 10)),
+    senCell(r), accCell(r),
+    `<a href="javascript:void(0)" title="点击查看引用信源列表" onclick="openCitationsModal('${r.id}')" style="color:${(r.citations || []).length ? "#2563eb" : "#94a3b8"};text-decoration:${(r.citations || []).length ? "underline" : "none"};cursor:pointer">${(r.citations || []).length}</a>`, esc(r.collected_at?.slice(0, 10)),
     rowBtn("预览", `previewRecord('${r.id}')`), rowBtn("AI 详情", `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
   ]);
   document.getElementById("app").innerHTML = `
     ${viewHead("大模型回答记录", "逐条追溯 AI 如何描述品牌，以及引用了哪些信源",
-      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openRuleEditor()">⚙ 自定义采集规则</button>` +
+      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openMetricDefsModal()">🤖 AI判定</button>` +
+      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openRuleEditor()">⚙ 自定义AI采集规则</button>` +
       `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openCollectRules()">📋 AI采集规则</button>` +
       `<button style="background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;border:none;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 3px 10px rgba(79,110,247,.35);display:inline-flex;align-items:center;gap:6px" onclick="openShareAdd()">🔗 分享链接添加</button>`)}
     <div class="card">
@@ -2108,11 +2180,38 @@ async function renderRecords() {
           <option value="">全部平台</option>
           ${(state.meta?.platforms || []).map(pl => `<option value="${esc(pl.code)}" ${f.platform === pl.code ? "selected" : ""}>${esc(pl.name || pl.code)}</option>`).join("")}
         </select>
-        <input type="date" title="按采集日期筛选（精确到天）" value="${f.day || ""}" onchange="onRecFilter('day', this.value)"
+        <select onchange="onRecFilter('range', this.value)" title="按采集时间筛选（自定义可设起止日期）"
+          style="border:1px solid #e2e8f0;border-radius:9px;padding:7px 10px;font-size:13px;background:#fff;color:#1e293b">
+          <option value="today" ${f.range === "today" ? "selected" : ""}>今天</option>
+          <option value="week" ${f.range === "week" ? "selected" : ""}>本周</option>
+          <option value="month" ${f.range === "month" ? "selected" : ""}>本月</option>
+          <option value="lastmonth" ${f.range === "lastmonth" ? "selected" : ""}>上月</option>
+          <option value="m3" ${f.range === "m3" ? "selected" : ""}>最近3月</option>
+          <option value="m6" ${f.range === "m6" ? "selected" : ""}>最近半年</option>
+          <option value="custom" ${f.range === "custom" ? "selected" : ""}>自定义</option>
+          <option value="" ${!f.range ? "selected" : ""}>全部时间</option>
+        </select>
+        ${f.range === "custom" ? `
+        <input type="date" title="起始日期" value="${f.start || ""}" onchange="onRecFilter('start', this.value)"
           style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">
-        ${(f.prompt_id || f.platform || f.day) ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
+        <span style="font-size:12px;color:#64748b">至</span>
+        <input type="date" title="结束日期（含当天）" value="${f.end || ""}" onchange="onRecFilter('end', this.value)"
+          style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
+        <select onchange="onRecFilter('sentiment', this.value)" title="按情感判定结果筛选" style="border:1px solid #e2e8f0;border-radius:9px;padding:7px 10px;font-size:13px;background:#fff;color:#1e293b">
+          <option value="">全部情绪</option>
+          <option value="positive" ${f.sentiment === "positive" ? "selected" : ""}>正面</option>
+          <option value="neutral" ${f.sentiment === "neutral" ? "selected" : ""}>中性</option>
+          <option value="negative" ${f.sentiment === "negative" ? "selected" : ""}>负面</option>
+          <option value="mixed" ${f.sentiment === "mixed" ? "selected" : ""}>混合</option>
+        </select>
+        ${(f.prompt_id || f.platform || f.sentiment || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
       </div>
-      ${table(["ID", "提问", "平台", "提问提及率", "排名", "提及", "情感", "引用", "采集时间", "操作"], rows)}
+      ${table(["ID", "提问", "平台",
+        `<span title="${_aggTip}">排名(${_fmtAgg(sm.avg_rank)})</span>`,
+        `<span title="${_aggTip}">提及(${_fmtAgg(sm.mention_rate, "%")})</span>`,
+        `<span title="${_senTip}">情感(正面率 ${_fmtAgg(sm.positive_rate, "%")})</span>`,
+        `<span title="${_aggTip}">准确(准确率 ${_fmtAgg(sm.accuracy_rate, "%")})</span>`,
+        "引用", "采集时间", "操作"], rows, "暂无数据", null, true)}
       <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
         <span style="font-size:12px;color:#64748b;margin-right:auto">第 ${page} / ${total} 页 · 共 ${d.total} 条 · 每页 ${PS} 条</span>
         <button class="btn" ${page <= 1 ? "disabled" : ""} onclick="gotoRecordsPage(${page - 1})">上一页</button>
@@ -2128,10 +2227,31 @@ function gotoRecordsPage(p) {
   renderRecords().then(() => window.scrollTo(0, 0));
 }
 
-/* 回答样本筛选：按提问 / 按平台 / 按采集日期（切换后回到第 1 页） */
+/* 回答样本筛选：按提问 / 按平台 / 按采集时间（预设区间或自定义起止）/ 按情感（切换后回到第 1 页） */
 function onRecFilter(kind, val) {
-  if (kind === "clear") state.recFilters = { prompt_id: "", platform: "", day: "" };
-  else state.recFilters[kind] = val;
+  if (kind === "clear") {
+    state.recFilters = { prompt_id: "", platform: "", range: "today", ..._recRangeOf("today"), sentiment: "" };
+  } else if (kind === "range") {
+    state.recFilters.range = val;
+    if (val === "custom") {
+      // 首次切到自定义：以今天为起点，用户再自行调整起止
+      if (!state.recFilters.start) state.recFilters.start = _recToday();
+      if (!state.recFilters.end) state.recFilters.end = _recToday();
+    } else if (val === "") {
+      state.recFilters.start = ""; state.recFilters.end = "";
+    } else {
+      Object.assign(state.recFilters, _recRangeOf(val));
+    }
+  } else if (kind === "start" || kind === "end") {
+    state.recFilters[kind] = val;
+    state.recFilters.range = "custom";
+    // 防呆：起止颠倒时自动把另一端拉齐
+    if (state.recFilters.start && state.recFilters.end && state.recFilters.start > state.recFilters.end) {
+      state.recFilters[kind === "start" ? "end" : "start"] = val;
+    }
+  } else {
+    state.recFilters[kind] = val;
+  }
   state.recPage = 1;
   renderRecords().then(() => window.scrollTo(0, 0));
 }
@@ -2155,6 +2275,14 @@ function copyElText(el) {
 
 function copyRecordId(id) {
   const done = () => toast("问答 ID 已复制");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(id).then(done).catch(() => { _copyFallback(id, done); });
+  } else _copyFallback(id, done);
+}
+
+/* 稿件 ID（文章 id）：内容管理卡片/详情里点击复制，方便对接 MCP 与接口 */
+function copyArticleId(id) {
+  const done = () => toast("稿件 ID 已复制");
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(id).then(done).catch(() => { _copyFallback(id, done); });
   } else _copyFallback(id, done);
@@ -2395,7 +2523,7 @@ async function saveShareUrl(id, btn) {
   }
 }
 
-/* 疑似抓取不完整：正文过短、只剩搜索引导文案，或采集器/服务端标记为截断 */
+/* 疑似抓取不完整：正文过短、只剩搜索引导文案，或采集器/服务端标记为截断（is_complete=false） */
 function stubAnswerInfo(r) {
   const t = (r.answer_text || "").trim();
   if (!t) return null; /* 空正文是分享占位记录，不算坏抓取 */
@@ -2430,7 +2558,6 @@ function previewRecord(id) {
       <b>${esc(x.brand_name)}</b>${x.is_target ? '<span class="tag green" style="margin-left:6px">本品牌</span>' : '<span class="tag" style="margin-left:6px">竞品</span>'}
       ${x.rank ? `<span class="tag blue" style="margin-left:4px">TOP ${x.rank}</span>` : ""}
       <span class="tag" style="margin-left:4px">${esc(x.sentiment || "neutral")}</span>
-      ${x.evidence ? `<div style="color:#475569;margin-top:4px">${esc(x.evidence)}</div>` : ""}
     </div>`).join("") || '<div style="font-size:12px;color:#94a3b8">未识别到品牌提及</div>';
   const citeRows = (r.citations || []).map((x, i) => `
     <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
@@ -2493,28 +2620,29 @@ function previewRecord(id) {
           <div id="thumb_hint_${r.id}" style="font-size:11px;color:#94a3b8;margin-top:6px;line-height:1.6">${thumb ? "抓到缩略图，可一键复制" : "豆包等 AI 分享页是浏览器渲染，服务端常抓不到图片；可点「手动填图」贴图片直链，或从分享页截图后传图床"}</div>
         </div>
       </div>
-    </div>
-    <div id="sd_box" style="margin-bottom:12px"><div style="font-size:12px;color:#94a3b8">📊 诊断生成中…</div></div>`;
+    </div>`;
+  const sdBox = `<div id="sd_box" style="margin-bottom:12px"><div style="font-size:12px;color:#94a3b8">📊 诊断生成中…</div></div>`;
   const mask = document.createElement("div");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
     zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
   });
   mask.innerHTML = `
-    <div style="width:720px;max-width:94vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px;max-height:90vh;display:flex;flex-direction:column">
+    <div style="width:1280px;max-width:97vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px;max-height:95vh;display:flex;flex-direction:column">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px">
         <h3 style="margin:0;font-size:16px;line-height:1.5">${esc(r.query_str)}</h3>
         <button class="btn" id="prClose" style="flex-shrink:0">关闭</button>
       </div>
       <div style="font-size:12px;color:#64748b;margin-bottom:14px">${meta}</div>
+      <div style="overflow:auto;padding-right:4px;flex:1;min-height:0">
       ${addShareSec}
       ${shareSec}
-      <div style="overflow:auto;padding-right:4px">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-          <div style="font-size:13px;font-weight:700">品牌提及（${(r.mentions || []).length}）</div>
-          <button class="btn" style="padding:3px 12px;font-size:12px" onclick="openAnswerDetail('${r.id}')">查看 AI 回答与信源 →</button>
-        </div>
-        ${mentionRows}
+      ${sdBox}
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <div style="font-size:13px;font-weight:700">品牌提及（${(r.mentions || []).length}）</div>
+        <button class="btn" style="padding:3px 12px;font-size:12px" onclick="openAnswerDetail('${r.id}')">查看 AI 回答与信源 →</button>
+      </div>
+      ${mentionRows}
       </div>
     </div>`;
   mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
@@ -2538,8 +2666,9 @@ function previewRecord(id) {
       relBtn.textContent = "AI 判定";
     }
   };
-  /* 分享记录：异步拉取诊断（顺位/正面率/准确率/原因/预案） */
-  if (isShare) {
+  /* 异步拉取诊断（顺位/正面率/准确率/情感依据/不准确原因/预案）
+     口径按「同品牌 + 同一提问」聚合，与分享链接无关 —— 纯采集记录同样展示 */
+  {
     adminApi(`/records/${r.id}/share-diagnosis`).then(dg => {
       const box = mask.querySelector("#sd_box");
       if (!box) return;
@@ -2559,15 +2688,175 @@ function previewRecord(id) {
           ${mCard("正面率（目标 ≥80%）", rate(dg.positive_rate), `同提问 ${dg.sample_count} 条样本 · 提及 ${dg.mention_count} 条`)}
           ${mCard("准确率（目标 ≥90%）", rate(dg.accuracy_rate), esc(dg.accuracy_note))}
         </div>
-        ${(dg.fail_reasons || []).length ? `<div style="font-size:12px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不达标原因</b><br>${dg.fail_reasons.map(x => "· " + esc(x)).join("<br>")}</div>` : `<div style="font-size:12px;color:#15803d;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不达标原因</b><br>· 暂未发现不达标项</div>`}
-        ${(dg.sentiment_evidences || dg.negative_evidences || []).length ? `<div style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px;white-space:pre-line"><b>正负面情况</b><br>${(dg.sentiment_evidences || dg.negative_evidences).map(x => "· " + esc(x)).join("<br>")}</div>` : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>正负面情况</b><br>· 未发现明显负面表述${dg.sample_count ? "" : "（该提问暂无样本）"}</div>`}
-        ${(dg.accuracy_evidences || []).length ? `<div style="font-size:12px;color:#6d28d9;background:#f5f3ff;border:1px solid #ddd6fe;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px;white-space:pre-line"><b>准确性情况</b><br>${dg.accuracy_evidences.map(x => "· " + esc(x)).join("<br>")}</div>` : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>准确性情况</b><br>· 暂无人工/知识库核对结论</div>`}
+        ${(() => {
+          /* 情感依据（本条各品牌提及的情感判定说明，正/中/负都列）与不准确原因（事实/知识库口径核对）分开两块 */
+          const accEv = dg.accuracy_evidences || [];
+          const sLabel = s => ({ positive: "正面", negative: "负面", mixed: "混合" }[s] || "中性");
+          const sentItems = (r.mentions || [])
+            .filter(x => (x.evidence || "").trim())
+            .map(x => ({ b: x.brand_name || "未命名品牌", target: !!x.is_target,
+                         s: x.sentiment || "neutral", ev: x.evidence.trim() }));
+          const sentEmpty = !(r.mentions || []).length
+            ? "未识别到品牌提及，无可列出的情感依据"
+            : (r.sentiment === "negative"
+                ? "本条被判为负面，但各品牌提及未存具体依据（可在标题行点「AI 判定」重跑）"
+                : "本条各品牌提及未存判定依据（可在标题行点「AI 判定」重跑）");
+          const negN = sentItems.filter(x => x.s === "negative").length;
+          const sentBox = sentItems.length
+            ? `<div style="font-size:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px">
+                 <b>情感依据</b> <span style="color:#64748b;font-weight:400">（本条回答的情感判定说明，按品牌列出；负面 ${negN} 条）</span>
+                 ${sentItems.map(x => `<div style="margin-top:5px;color:${x.s === "negative" ? "#be123c" : "#334155"};${x.s === "negative" ? "background:#fff1f2;border-radius:6px;padding:4px 6px" : ""}">· ${esc(x.b)}${x.target ? "（本品牌）" : ""} · ${esc(sLabel(x.s))}：${esc(x.ev)}</div>`).join("")}
+               </div>`
+            : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>情感依据</b><br>· ${esc(sentEmpty)}</div>`;
+          const accBox = accEv.length
+            ? `<div style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不准确原因</b> <span style="color:#a16207;font-weight:400">（与事实/知识库口径核对）</span><br>${accEv.map(x => "· " + esc(x)).join("<br>")}</div>`
+            : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不准确原因</b><br>· 未发现与事实/知识库口径冲突的表述${dg.sample_count ? "" : "（该提问暂无样本）"}</div>`;
+          return sentBox + accBox;
+        })()}
         <div style="font-size:12px;color:#1e40af;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;line-height:1.8"><b>怎么做（预案）</b><br>${dg.plans.map(x => "· " + esc(x)).join("<br>")}</div>`;
     }).catch(e => {
       const box = mask.querySelector("#sd_box");
       if (box) box.innerHTML = `<div style="font-size:12px;color:#dc2626">诊断加载失败：${esc(e.message)}</div>`;
     });
   }
+}
+
+/* ===== 用户提问 · 达标情况（时间区间，项目级口径） ===== */
+const cpState = { promptId: "", query: "", start: "", end: "" };
+
+function cpDay(offset) {
+  const d = new Date();
+  d.setDate(d.getDate() + (offset || 0));
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function openPromptCompliance(promptId) {
+  const p = (state.prompts || []).find(x => String(x.id) === String(promptId)) || {};
+  cpState.promptId = promptId;
+  cpState.query = p.query_str || "";
+  cpState.end = cpDay(0);
+  cpState.start = cpDay(-29);
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)", zIndex: "200",
+    display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  const inp = `border:1px solid #cbd5e1;border-radius:8px;padding:6px 8px;font-size:12px;color:#1e293b;background:#fff`;
+  mask.innerHTML = `
+    <div style="width:1180px;max-width:96vw;max-height:92vh;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.28);padding:20px 22px;display:flex;flex-direction:column;box-sizing:border-box">
+      <div style="display:flex;align-items:flex-start;gap:12px;margin-bottom:12px">
+        <div style="flex:1;min-width:0">
+          <b style="font-size:16px">达标情况</b>
+          <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6">${esc(cpState.query || "（该提问没有文本）")}</div>
+        </div>
+        <button class="btn" id="cpClose" style="flex-shrink:0">关闭</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px">
+        <span style="font-size:12px;color:#475569">时间区间</span>
+        <input type="date" id="cpStart" value="${cpState.start}" style="${inp}">
+        <span style="font-size:12px;color:#94a3b8">至</span>
+        <input type="date" id="cpEnd" value="${cpState.end}" style="${inp}">
+        <button class="btn" onclick="cpQuick(7)">近7天</button>
+        <button class="btn" onclick="cpQuick(30)">近30天</button>
+        <button class="btn" onclick="cpQuick('month')">本月</button>
+        <button class="btn primary" onclick="cpLoad()">查询</button>
+        <span id="cpTip" style="font-size:12px;color:#94a3b8;margin-left:auto"></span>
+      </div>
+      <div id="cpBody" style="overflow:auto;flex:1;min-height:0;padding-right:4px">
+        <div style="font-size:12px;color:#94a3b8;padding:8px 0">加载中…</div>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector("#cpClose").onclick = () => mask.remove();
+  mask.onclick = e => { if (e.target === mask) mask.remove(); };
+  cpLoad();
+}
+
+function cpQuick(kind) {
+  cpState.end = cpDay(0);
+  if (kind === "month") {
+    const d = new Date();
+    cpState.start = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
+  } else {
+    cpState.start = cpDay(-(kind - 1));
+  }
+  const s = document.getElementById("cpStart"); if (s) s.value = cpState.start;
+  const e = document.getElementById("cpEnd"); if (e) e.value = cpState.end;
+  cpLoad();
+}
+
+async function cpLoad() {
+  const body = document.getElementById("cpBody");
+  if (!body) return;
+  const sEl = document.getElementById("cpStart"), eEl = document.getElementById("cpEnd");
+  const start = (sEl && sEl.value) || cpState.start;
+  const end = (eEl && eEl.value) || cpState.end;
+  if (start > end) { toast("开始日期不能晚于结束日期", false); return; }
+  cpState.start = start; cpState.end = end;
+  const tip = document.getElementById("cpTip");
+  if (tip) tip.textContent = "统计中…";
+  body.innerHTML = `<div style="font-size:12px;color:#94a3b8;padding:8px 0">加载中…</div>`;
+  let d;
+  try {
+    d = await adminApi(`/prompts/${cpState.promptId}/compliance?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`);
+  } catch (err) {
+    body.innerHTML = `<div style="font-size:12px;color:#dc2626;padding:8px 0">加载失败：${esc(err.message)}</div>`;
+    if (tip) tip.textContent = "";
+    return;
+  }
+  if (tip) tip.textContent = "";
+  const t = d.totals || {};
+  const VCOLOR = { "达标": "#16a34a", "不达标": "#dc2626", "未判定": "#d97706", "无数据": "#64748b" };
+  const vc = VCOLOR[d.verdict] || "#64748b";
+  const na = `<span style="color:#94a3b8;font-weight:400;font-size:13px">未判定</span>`;
+  const pctV = (v, ok) => (v == null ? na : `<b style="color:${ok ? "#16a34a" : "#dc2626"}">${v}%</b>`);
+  const card = (label, val, note) => `<div style="flex:1;min-width:140px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px">
+      <div style="font-size:11px;color:#94a3b8">${label}</div>
+      <div style="font-size:17px;font-weight:700;margin-top:2px">${val}</div>
+      ${note ? `<div style="font-size:10px;color:#94a3b8;margin-top:3px;line-height:1.5">${note}</div>` : ""}
+    </div>`;
+  const bar = (v, color) => `<div style="height:5px;background:#e2e8f0;border-radius:3px;margin-top:4px"><div style="width:${Math.max(0, Math.min(100, v || 0))}%;height:5px;background:${color};border-radius:3px"></div></div>`;
+
+  const platRows = (d.platforms || []).map(x => [
+    esc(x.name || x.code || "未知"),
+    fmtNum(x.sample_count, 0),
+    fmtPct(x.exposure),
+    pctV(x.positive_rate, (x.positive_rate || 0) >= 80),
+    pctV(x.accuracy_rate, (x.accuracy_rate || 0) >= 90),
+    x.avg_rank ? ("TOP " + x.avg_rank) : "—",
+    `<span class="tag ${x.verdict === "达标" ? "green" : (x.verdict === "不达标" ? "red" : "")}">${esc(x.verdict)}</span>`,
+  ]);
+  const dailyRows = (d.daily || []).filter(x => x.sample_count).map(x => [
+    esc(x.date),
+    fmtNum(x.sample_count, 0),
+    fmtNum(x.mention_count, 0),
+    x.positive_rate == null ? "—" : `${x.positive_rate}%${bar(x.positive_rate, "#16a34a")}`,
+    x.accuracy_rate == null ? "—" : `${x.accuracy_rate}%${bar(x.accuracy_rate, "#2563eb")}`,
+    x.avg_rank ? ("TOP " + x.avg_rank) : "—",
+  ]);
+
+  body.innerHTML = `
+    <div style="border:1px solid ${vc}33;background:${vc}0f;border-radius:10px;padding:12px 14px;margin-bottom:12px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span style="font-size:13px;font-weight:700;color:#fff;background:${vc};border-radius:999px;padding:3px 12px">${esc(d.verdict)}</span>
+        <span style="font-size:12px;color:#475569">${esc(d.start)} ~ ${esc(d.end)}</span>
+      </div>
+      <div style="font-size:13px;color:#1e293b;line-height:1.9;margin-top:8px">${esc(d.summary || "")}</div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      ${card("样本数", fmtNum(t.sample_count, 0), `提及 ${fmtNum(t.mention_count, 0)} 条 · 已判定 ${fmtNum(t.judged_count, 0)} 条`)}
+      ${card("提及率", fmtPct(t.exposure), "提及品牌的样本占比")}
+      ${card("正面率（目标 ≥80%）", pctV(t.positive_rate, (t.positive_rate || 0) >= 80), `正面 ${fmtNum(t.positive_count, 0)} / 负面 ${fmtNum(t.negative_count, 0)} / 中性 ${fmtNum(t.neutral_count, 0)}`)}
+      ${card("准确率（目标 ≥90%）", pctV(t.accuracy_rate, (t.accuracy_rate || 0) >= 90), "近似口径：无负面表述占比")}
+      ${card("平均顺位（目标 TOP3）", t.avg_rank ? ("TOP " + t.avg_rank) : na, "被提及回答的平均排名")}
+    </div>
+    ${(d.reasons || []).length ? `<div style="font-size:12px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不达标原因</b><br>${d.reasons.map(x => "· " + esc(x)).join("<br>")}</div>` : ""}
+    <div style="font-size:12px;color:#1e40af;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:12px"><b>怎么做（建议）</b><br>${(d.plans || []).map(x => "· " + esc(x)).join("<br>")}</div>
+    <div style="font-size:13px;font-weight:700;margin:14px 0 8px">分平台达标情况</div>
+    ${platRows.length ? table(["平台", "样本", "提及率", "正面率", "准确率", "平均顺位", "结论"], platRows, "该区间内没有样本") : `<div style="font-size:12px;color:#94a3b8">该区间内没有样本</div>`}
+    <div style="font-size:13px;font-weight:700;margin:16px 0 8px">按天趋势（仅有样本的日期）</div>
+    ${dailyRows.length ? table(["日期", "样本", "提及", "正面率", "准确率", "平均顺位"], dailyRows, "该区间内没有样本") : `<div style="font-size:12px;color:#94a3b8">该区间内没有样本</div>`}`;
 }
 
 /* AI 回答 + 引用信源 独立弹窗（列表「AI 详情」按钮，渲染视图与前台一致） */
@@ -2601,7 +2890,7 @@ function openAnswerDetail(id) {
   const stub = stubAnswerInfo(r);
   const stubBanner = stub ? `
         <div style="max-width:94%;margin:0 0 12px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;border-radius:10px;padding:10px 14px;font-size:12px;line-height:1.8">
-          <b>⚠️ ${stub.truncated ? "采集截断，待补采" : "疑似抓取不完整"}</b>：正文只有 ${stub.len} 字（去掉搜索引导行后净内容 ${stub.core} 字）${stub.truncated ? "，采集器未确认生成完成就返回了当前内容" : "，很可能只抓到了「搜索引导文案」"}。该记录不计入「当天已成功」，重新连接分享会自动补采；也可<b>删除该记录后重新补采</b>。
+          <b>⚠️ ${stub.truncated ? "采集截断，待补采" : "疑似抓取不完整"}</b>：正文只有 ${stub.len} 字（去掉搜索引导行后净内容 ${stub.core} 字）${stub.truncated ? "，采集器未确认生成完成就返回了当前内容" : "，很可能只抓到了「搜索引导文案」——采集时 AI 还在思考/搜索阶段就被判定完成落库"}。该记录不计入「当天已成功」，重新连接分享会自动补采；也可<b>删除该记录后重新补采</b>。
         </div>` : "";
   const mask = document.createElement("div");
   Object.assign(mask.style, {
@@ -2705,8 +2994,8 @@ async function openRuleEditor(adminId) {
         <label style="display:inline-flex;align-items:center;gap:4px"><input data-k="skip" type="checkbox" ${r.skip_today === false ? "" : "checked"}> 当天已采则跳过</label>
         <span style="color:#94a3b8;font-size:11.5px">留空 = 跟随各平台默认</span>
       </div>
-      <textarea data-k="rem" maxlength="200" rows="10" placeholder="补充要求（选填，最多 200 字，对所有平台生效）"
-        style="width:100%;box-sizing:border-box;margin-top:10px;font-size:12.5px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-family:inherit">${esc(r.remark || "")}</textarea>
+      <textarea data-k="rem" maxlength="5000" rows="14" placeholder="补充要求（选填，最多 5000 字，对所有平台生效）"
+        style="width:100%;box-sizing:border-box;margin-top:10px;font-size:12.5px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-family:inherit;line-height:1.7">${esc(r.remark || "")}</textarea>
     </div>`;
   const bodyHtml = () => rowHtml(uniRule());
   const initSnap = () => {
@@ -2784,6 +3073,75 @@ async function openRuleEditor(adminId) {
     if (errs.length) { msg.innerHTML = `<span style="color:#b91c1c">失败 ${errs.length} 项：${esc(errs.join("；"))}</span>`; }
     else if (n) { msg.innerHTML = `<span style="color:#15803d">已保存，对之后创建的分配采集立即生效</span>`; snap = initSnap(); }
     else { msg.textContent = "没有改动"; }
+  });
+}
+
+/* 自定义文章规则：每个管理员一条补充要求（权限同「自定义采集规则」——普通管理员只读写自己的，超管可代改） */
+let _artRuleEd = null;
+async function openArticleRuleEditor() {
+  let d;
+  try { d = await api("/api/admin/article-rules"); }
+  catch (e) { toast("加载失败：" + e.message, false); return; }
+  const rules = d.rules || [];
+  let targetId = rules.length ? rules[0].admin_id : 1;
+  _artRuleEd = { data: d, targetId, isSuper: !!d.is_super };
+  const mask = document.createElement("div");
+  mask.setAttribute("data-artrule", "1");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "92", display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
+  const cur = () => rules.find(r => r.admin_id === _artRuleEd.targetId) || { remark: "" };
+  const taHtml = () => `
+    <textarea id="artRuleText" maxlength="5000" rows="14" placeholder="文章补充要求（选填，最多 5000 字，每个管理员一条）"
+      style="width:100%;box-sizing:border-box;font-size:12.5px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-family:inherit;line-height:1.7">${esc(cur().remark || "")}</textarea>`;
+  const superBar = d.is_super ? `
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px">
+      <b>编辑对象：</b>
+      <select id="artRuleAdmin" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px">
+        ${((d.admins && d.admins.length) ? d.admins : rules).map(a =>
+          `<option value="${a.admin_id}" ${a.admin_id === targetId ? "selected" : ""}>${esc(a.admin_name)}${a.admin_id === 1 ? "（超管）" : ""}</option>`).join("")}
+      </select>
+      <span style="color:#94a3b8;font-size:12px">切换后可编辑对应管理员的文章规则</span>
+    </div>` : "";
+  mask.innerHTML = `
+    <div style="background:#f8fafc;border-radius:14px;width:min(880px,94vw);min-height:min(560px,86vh);max-height:88vh;overflow:auto;padding:24px 26px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+        <b style="font-size:16px">📄 自定义文章规则${d.is_super ? "" : "（本人名下）"}</b>
+        <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-artrule]').remove()">关闭</button>
+      </div>
+      <p style="font-size:12px;color:#64748b;margin:0 0 10px">每个管理员一条文章补充要求；权限与「自定义采集规则」一致：普通管理员只能编辑本人名下这条，超级管理员可切换代改。</p>
+      ${superBar}
+      <div id="artRuleRows">${taHtml()}</div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
+        <button class="btn" id="artRuleSave" style="background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;border:none;padding:8px 22px;border-radius:10px;font-weight:600">保存修改</button>
+        <span id="artRuleMsg" style="font-size:12.5px;color:#64748b"></span>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const sel = mask.querySelector("#artRuleAdmin");
+  if (sel) sel.addEventListener("change", () => {
+    _artRuleEd.targetId = parseInt(sel.value, 10) || 1;
+    mask.querySelector("#artRuleRows").innerHTML = taHtml();
+  });
+  mask.querySelector("#artRuleSave").addEventListener("click", async () => {
+    const msg = mask.querySelector("#artRuleMsg");
+    const btn = mask.querySelector("#artRuleSave");
+    const text = (mask.querySelector("#artRuleText") || {}).value || "";
+    const body = { remark: text.trim() };
+    if (_artRuleEd.isSuper && _artRuleEd.targetId) body.admin_id = _artRuleEd.targetId;
+    btn.disabled = true; msg.textContent = "保存中…"; msg.style.color = "#64748b";
+    try {
+      const r = await api("/api/admin/article-rules", { method: "PUT", body: JSON.stringify(body) });
+      btn.disabled = false;
+      msg.innerHTML = `<span style="color:#15803d">已保存（${(r.remark || "").length} 字 · ${esc(r.admin_name || "")}）</span>`;
+      const row = (_artRuleEd.data.rules || []).find(x => x.admin_id === (r.admin_id || _artRuleEd.targetId));
+      if (row) { row.remark = r.remark || ""; row.updated_at = r.updated_at || ""; }
+    } catch (e) {
+      btn.disabled = false;
+      msg.innerHTML = `<span style="color:#b91c1c">保存失败：${esc(String(e.message || e).slice(0, 80))}</span>`;
+    }
   });
 }
 
@@ -3076,13 +3434,15 @@ async function renderArticles() {
         <div style="font-size:12px;color:#64748b;line-height:1.6;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">
           ${esc(a.summary || (a.content ? (a.content.length > 120 ? a.content.slice(0, 120) + "…" : a.content) : "暂无内容，点击「查看」补录或生成"))}
         </div>
-        <div style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:11px;color:#94a3b8">
+        <div style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:11px;color:#94a3b8;flex-wrap:wrap">
           <span title="归属管理员（MCP 生成 = 令牌所属管理员；超管点击可划归）">归属：${ownerTag("article", a)}</span>
-          <span>${esc((a.created_at || "").slice(0, 10))}</span>
+          <span class="code" title="稿件 ID（MCP / 接口定位用），点击复制" style="cursor:pointer" onclick="event.stopPropagation();copyArticleId('${a.id}')">ID：${esc(a.id)}</span>
+          <span title="生成时间" style="white-space:nowrap">生成：${esc((a.created_at || "").replace("T", " ").slice(0, 19))}</span>
+          <span title="最近修改时间" style="white-space:nowrap">修改：${esc((a.updated_at || "").replace("T", " ").slice(0, 19))}</span>
           ${a.publish_url ? `<a class="code" href="${esc(a.publish_url)}" target="_blank" rel="noopener" title="点击打开追踪链接" onclick="event.stopPropagation()" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none">${esc(a.publish_url)}</a>
           <a href="javascript:void(0)" title="复制链接" data-u="${esc(a.publish_url)}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>` : ""}
           ${tr.link_count ? `<span title="最近检测：${esc(tr.last_checked_at || "未检测")}">监控 ${tr.ok_count}/${tr.link_count} 可达 · ${tr.mention_count} 命中品牌</span>` : ""}
-          <span style="flex:1"></span>
+          <span style="flex-basis:100%;height:0;overflow:hidden"></span><span style="flex:1"></span>
           ${st === "deprecated"
             ? rowBtn("查看", `showArticleDetail('${a.id}')`) +
               rowBtn("恢复", `restoreArticle('${a.id}')`)
@@ -3106,7 +3466,7 @@ async function renderArticles() {
   }).join("") || '<div class="card" style="padding:30px;text-align:center;color:#94a3b8">' + (artState.queryId ? "该提问下暂无关联文章 —— 点右上角「＋ 文章」创建，或在文章编辑里关联此提问。" : '暂无文章 —— 点右上角「＋ 文章」开始创建。') + '</div>';
 
   document.getElementById("app").innerHTML = `
-    ${viewHead("内容管理", "文章生成、发布、追踪全链路", rowBtn("参考格式", "openArticleFormat()") + rowBtn("核验标准", "openVerifyStandard()") + rowBtn("＋ 文章", "openArticleCreateModal()", "primary") + rowBtn("批量导入", "toast('批量导入为演示占位，后续接入')"))}
+    ${viewHead("内容管理", "文章生成、发布、追踪全链路", rowBtn("自定义AI文章规则", "openArticleRuleEditor()") + rowBtn("风格画像", "openStyleProfilesModal()") + rowBtn("参考格式", "openArticleFormat()") + rowBtn("核验标准", "openVerifyStandard()") + rowBtn("＋ 文章", "openArticleCreateModal()", "primary") + rowBtn("批量导入", "toast('批量导入为演示占位，后续接入')"))}
     <div style="display:flex;gap:4px;margin:14px 0 4px;flex-wrap:wrap" id="artTabs">${tabs}</div>
     <div style="display:flex;gap:10px;margin:10px 0 14px;align-items:center">
       <input type="text" id="artSearch" placeholder="搜索文章标题…" value="${esc(artState.q)}"
@@ -3352,9 +3712,18 @@ async function goQueryArticles(promptId) {
 }
 
 /* 文章详情弹窗：正文 + 状态切换 + 摘要/链接编辑 */
-/* 概览「引用文章排行」点标题 → 进内容管理；系统内登记过的文章直接打开详情，
-   未登记的按标题自动搜索过滤，方便定位 */
-async function goCitedArticle(id, title) {
+/* 概览「引用文章排行」点标题：内部文章（系统内登记过，有 article_id）→ 进内容管理并打开详情；
+   站外链接（未登记但有原文 URL）→ 直接新标签页打开原文；只有标题没有链接 → 按标题搜索过滤定位 */
+function citedArticleClick(el) {
+  if (!el) return;
+  goCitedArticle(el.dataset.artid || "", el.textContent, el.dataset.url || "");
+}
+
+async function goCitedArticle(id, title, url) {
+  if (!id && url && /^https?:\/\//i.test(String(url).trim())) {
+    window.open(String(url).trim(), "_blank", "noopener");
+    return;
+  }
   await switchView("articles");
   if (id) { showArticleDetail(id); return; }
   const t = (title || "").trim();
@@ -3385,6 +3754,7 @@ async function showArticleDetail(id) {
     <div style="background:#fff;border-radius:14px;width:min(760px,92vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden">
       <div style="display:flex;align-items:center;gap:8px;padding:16px 20px;border-bottom:1px solid #f1f5f9">
         <b id="artDetailTitle" style="font-size:15px;flex:1;cursor:pointer" title="点击复制标题">${esc(a.title)}</b>
+        <span class="code" style="cursor:pointer;flex-shrink:0" title="稿件 ID（MCP / 接口定位用），点击复制" onclick="copyArticleId('${a.id}')">ID：${esc(a.id)}</span>
         <button class="btn" id="artDetailClose">关闭</button>
       </div>
       <div style="padding:16px 20px;overflow-y:auto">
@@ -3412,11 +3782,16 @@ async function showArticleDetail(id) {
             <input type="text" id="art_platform_other" placeholder="输入平台名称，如：雪球 / 36氪 / 虎嗅…" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px;margin-top:6px;display:none"></div>
           <div><div style="font-size:11px;color:#94a3b8">发布链接</div>
             <input type="text" id="art_url" value="${esc(a.publish_url || "")}" placeholder="https://…" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px"></div>
-          <div><div style="font-size:11px;color:#94a3b8">AI 评分（按核验标准）</div>
-            <div style="font-size:12px;padding:7px 0;line-height:1.5">${a.quality_score != null ? scoreBadge(a.quality_score, "") + `<div style="color:#64748b;margin-top:2px">${esc(a.quality_reason || "")}</div>` : '<span style="color:#94a3b8">未评分，点列表「评分」按钮</span>'}</div></div>
           <div><div style="font-size:11px;color:#94a3b8">关联 Query</div>
             <input type="hidden" id="art_query" value="${esc(a.query_id || "")}">
             <div id="art_query_dd"></div></div>
+        </div>
+        <!-- AI 评分 + 核验说明：两个字段各占一框，独占一行，避免长依据把上面的网格撑变形 -->
+        <div style="display:grid;grid-template-columns:240px 1fr;gap:10px;margin-bottom:14px">
+          <div><div style="font-size:11px;color:#94a3b8;margin-bottom:4px">AI 评分（按核验标准）</div>
+            <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;font-size:13px;min-height:40px;display:flex;align-items:center;background:#fafbfc">${a.quality_score != null ? scoreBadge(a.quality_score, a.quality_reason) : '<span style="color:#94a3b8">未评分，点列表「评分」按钮</span>'}</div></div>
+          <div><div style="font-size:11px;color:#94a3b8;margin-bottom:4px">核验说明</div>
+            <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;font-size:12.5px;line-height:1.7;color:#475569;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow-y:auto;background:#fafbfc">${a.quality_score != null ? (esc(a.quality_reason || "") || '<span style="color:#94a3b8">（无评分依据）</span>') : '<span style="color:#94a3b8">—</span>'}</div></div>
         </div>
         <div style="margin-bottom:14px">
           <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">摘要</div>
@@ -4397,6 +4772,47 @@ function spRubricStat(s) {
   return { count: keys.length, total };
 }
 
+/* 风格画像现在挂在「内容管理」里以弹窗打开：同一套渲染函数，输出目标在页面(#app)与弹窗(#spModalBody)之间切换 */
+let spModalEl = null;
+function spInModal() { return !!(spModalEl && document.body.contains(spModalEl)); }
+function spMount() {
+  return spInModal() ? spModalEl.querySelector("#spModalBody") : document.getElementById("app");
+}
+/* 弹窗态用紧凑标题栏（含关闭），页面态沿用 viewHead */
+function spHead(title, sub, actions) {
+  if (!spInModal()) return viewHead(title, sub, actions || "");
+  return `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px">
+      <div style="min-width:0">
+        <div style="font-size:17px;font-weight:700;line-height:1.45">${title}</div>
+        <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6">${sub || ""}</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-shrink:0">${actions || ""}
+        <button class="btn" onclick="closeStyleProfilesModal()">关闭</button>
+      </div>
+    </div>`;
+}
+function openStyleProfilesModal() {
+  if (spModalEl) { spModalEl.remove(); spModalEl = null; }
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)", zIndex: "120",
+    display: "flex", alignItems: "center", justifyContent: "center", padding: "16px", boxSizing: "border-box",
+  });
+  mask.innerHTML = `<div style="width:1400px;max-width:97vw;height:92vh;background:#f8fafc;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:18px 22px;box-sizing:border-box;display:flex;flex-direction:column">
+      <div id="spModalBody" style="flex:1;min-height:0;overflow:auto;padding-right:4px"></div>
+    </div>`;
+  mask.addEventListener("click", (e) => { if (e.target === mask) closeStyleProfilesModal(); });
+  document.body.appendChild(mask);
+  spModalEl = mask;
+  spState.mode = "list"; spState.editingId = null;
+  renderStyleProfiles();
+}
+function closeStyleProfilesModal() {
+  if (spModalEl) { spModalEl.remove(); spModalEl = null; }
+  spState.mode = "list"; spState.editingId = null;
+  renderArticles();
+}
+
 async function renderStyleProfiles() {
   if (spState.brandId !== BRAND_ID) {
     spState.brandId = BRAND_ID; spState.mode = "list";
@@ -4420,7 +4836,7 @@ async function spPickOwner(defaultId) {
     `<option value="${val}"${active ? " selected" : ""}>${esc(label)}</option>`;
   const mask = document.createElement("div");
   Object.assign(mask.style, {
-    position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "115",
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "130",
     display: "flex", alignItems: "center", justifyContent: "center",
   });
   mask.innerHTML = `
@@ -4484,8 +4900,8 @@ async function renderSpList() {
     ];
   });
   const canCreate = !filtered || spState.ownerFilter === meId;
-  document.getElementById("app").innerHTML = `
-    ${viewHead("风格画像", "一篇文章「怎么写」的硬结构：结构骨架 / 实体口径 / 证据规则 / 篇幅 / 评分表 / 提示词模板", canCreate ? rowBtn("＋ 新建画像", "spShowEdit(null)", "primary") : "")}
+  spMount().innerHTML = `
+    ${spHead("风格画像", "一篇文章「怎么写」的硬结构：结构骨架 / 实体口径 / 证据规则 / 篇幅 / 评分表 / 提示词模板", canCreate ? rowBtn("＋ 新建画像", "spShowEdit(null)", "primary") : "")}
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>画像列表${filtered ? ` · 仅看 ${esc(spState.ownerFilterName)}（只读）` : ""}</h3>
         <span>${spState.profiles.length} 套${filtered ? `　${rowBtn("切换管理员", "spPickOwner()")}` : ""}</span></div>
@@ -4528,8 +4944,8 @@ function renderSpView() {
   const chip = (label, val) => `<div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px">
       <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">${label}</div>
       <div style="font-weight:600;font-size:13px">${val}</div></div>`;
-  document.getElementById("app").innerHTML = `
-    ${viewHead(`风格画像 · ${esc(s.name || "")}`, `${esc(spPlatformText(s.platform))} · ${esc(spTypeText(s.content_type))}${s.intent ? " · " + esc(s.intent) : ""}`)}
+  spMount().innerHTML = `
+    ${spHead(`风格画像 · ${esc(s.name || "")}`, `${esc(spPlatformText(s.platform))} · ${esc(spTypeText(s.content_type))}${s.intent ? " · " + esc(s.intent) : ""}`)}
     <div class="card" style="margin-top:16px">
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px">
         ${chip("画像", `#${esc(s.id.slice(-6))}`)}
@@ -4570,8 +4986,8 @@ function renderSpEdit(id) {
       <label style="display:block;font-size:12px;color:#475569;margin-bottom:4px">${label}</label>
       ${rows_ ? `<textarea id="${inner[0]}" rows="${inner[1]}" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${inner[2]}</textarea>`
         : inner}</div>`;
-  document.getElementById("app").innerHTML = `
-    ${viewHead(id ? `编辑风格画像` : "新建风格画像", id ? "改完保存立即生效；本轮文章引用联动尚未接入，不存在快照影响。" : "名字、平台、类型是检索画像的依据；结构化字段按「一行一条」写即可，不用手打 JSON。")}
+  spMount().innerHTML = `
+    ${spHead(id ? `编辑风格画像` : "新建风格画像", id ? "改完保存立即生效；本轮文章引用联动尚未接入，不存在快照影响。" : "名字、平台、类型是检索画像的依据；结构化字段按「一行一条」写即可，不用手打 JSON。", id ? rowBtn("返回列表", "spShowList()") : "")}
     <div class="card" style="margin-top:16px;max-width:920px">
       ${f("画像名称 name（同品牌内不重名）", `<input type="text" id="sp_name" maxlength="128" value="${val(s && s.name)}" placeholder="如：头条号 · 对比评测" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">`)}
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
@@ -4673,15 +5089,52 @@ async function fetchMaterial(id) {
   }
 }
 
-/* ---------------- 统计指标定义（新增）：在「采集批次」上方，定义可增改的统计指标 ---------------- */
+/* ---------------- AI判定（新增）：在「采集批次」上方，定义可增改的统计指标 ---------------- */
 const mdState = { items: [], mode: "list", editingId: null };
+
+/* AI判定挂在「回答记录」里以弹窗打开：同一套渲染函数，输出目标在页面(#app)与弹窗(#mdModalBody)之间切换 */
+let mdModalEl = null;
+function mdInModal() { return !!(mdModalEl && document.body.contains(mdModalEl)); }
+function mdMount() { return mdInModal() ? mdModalEl.querySelector("#mdModalBody") : document.getElementById("app"); }
+function mdHead(title, sub, actions) {
+  if (!mdInModal()) return viewHead(title, sub, actions || "");
+  return `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px">
+      <div style="min-width:0">
+        <div style="font-size:17px;font-weight:700;line-height:1.45">${title}</div>
+        <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6">${sub || ""}</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-shrink:0">${actions || ""}
+        <button class="btn" onclick="closeMetricDefsModal()">关闭</button>
+      </div>
+    </div>`;
+}
+function openMetricDefsModal() {
+  if (mdModalEl) { mdModalEl.remove(); mdModalEl = null; }
+  const mask = document.createElement("div");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)", zIndex: "120",
+    display: "flex", alignItems: "center", justifyContent: "center", padding: "16px", boxSizing: "border-box",
+  });
+  mask.innerHTML = `<div style="width:1240px;max-width:97vw;height:88vh;background:#f8fafc;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:18px 22px;box-sizing:border-box;display:flex;flex-direction:column">
+      <div id="mdModalBody" style="flex:1;min-height:0;overflow:auto;padding-right:4px"></div>
+    </div>`;
+  mask.addEventListener("click", (e) => { if (e.target === mask) closeMetricDefsModal(); });
+  document.body.appendChild(mask);
+  mdModalEl = mask;
+  mdState.mode = "list"; mdState.editingId = null;
+  renderMetricDefs();
+}
+function closeMetricDefsModal() {
+  if (mdModalEl) { mdModalEl.remove(); mdModalEl = null; }
+  mdState.mode = "list"; mdState.editingId = null;
+}
 
 async function renderMetricDefs() {
   let d;
   try {
     d = await adminApi(`/metric-defs?brand_id=${BRAND_ID}`);
   } catch (e) {
-    document.getElementById("app").innerHTML = `<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`;
+    mdMount().innerHTML = `<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`;
     return;
   }
   mdState.items = d.list || [];
@@ -4695,21 +5148,24 @@ async function renderMetricDefs() {
       : '<span style="color:#94a3b8">—</span>',
     x.target ? `<span class="tag blue">${esc(x.target)}</span>` : '<span style="color:#94a3b8">—</span>',
     `<span style="color:#94a3b8">${esc((x.updated_at || "").slice(0, 16).replace("T", " "))}</span>`,
-    rowBtn("编辑", `mdShowEdit('${x.id}')`) + (ME.is_super ? rowBtn("删除", `mdDelete('${x.id}','${esc(x.name || "").replace(/'/g, "&#39;")}')`) : ""),
+    `<div style="display:flex;flex-direction:column;gap:6px;align-items:flex-start">
+       <div style="display:flex;gap:6px">${rowBtn("编辑", `mdShowEdit('${x.id}')`)}${rowBtn("删除", `mdDelete('${x.id}','${esc(x.name || "").replace(/'/g, "&#39;")}')`)}</div>
+     </div>`,
   ]);
-  document.getElementById("app").innerHTML = `
-    ${viewHead("统计指标定义", `沉淀品牌 GEO 监测的指标口径与达标标准：提及率 / 正面率 / 信息准确率 / 各达标天数 / 执行亮点。可按品牌新增、编辑${ME.is_super ? "、删除" : "（删除仅限超级管理员）"}。`, rowBtn("＋ 新增指标", "mdShowEdit(null)", "primary"))}
+  mdMount().innerHTML = `
+    ${mdHead("AI判定", `沉淀品牌 GEO 监测的指标口径与达标标准：提及率 / 正面率 / 信息准确率 / 各达标天数 / 执行亮点。每个管理员一套，可新增、编辑、删除自己的指标。`, rowBtn("＋ 新增指标", "mdShowEdit(null)", "primary"))}
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>指标列表</h3><span>${mdState.items.length} 项</span></div>
       ${mdState.items.length ? table(["编号", "指标名称", "指标定义 / 口径", "达标标准", "更新时间", "操作"], rows)
         : '<div class="empty">还没有指标定义 —— 点右上角「＋ 新增指标」添加。</div>'}
-    </div>`;
+    </div>
+`;
 }
 
 async function seedMetricDefs() {
   const defs = [
     { name: "提及率", definition: "品牌在 AI 回答中被提及的比例 = 被提及样本数 / 总样本数 × 100%。", target: "例如 ≥ 60%" },
-    { name: "正面率", definition: "被提及的回答中，评价为正面 / 褒贬不一偏正面的占比。", target: "例如 ≥ 80%" },
+    { name: "正面率", definition: "正面率 = 统计周期内各已判定回答「正面得分」的平均值（未判定的记录不计入）。\n每条回答的得分按提问类别计算（类别由 AI 自动识别）：\n· APP类 / 消费品品牌类 = 档位制：结论推荐 / 首提 / 排第一 = 100%（APP类即使讲了缺点、只要结论仍推荐也算；消费品品牌类明确指出缺点即 0%）；仅列举无褒贬 = 50%；结论不推荐 = 0%\n· 品牌类 / 消费品类 = 字数加权：（正向字×1 + 中性字×0.5 + 负向字×0）÷ 提及品牌总字数 × 100%（通篇纯客观讲规则约得 50%）", target: "例如 ≥ 80%" },
     { name: "信息准确率", definition: "回答中品牌相关信息的准确程度，依据核验标准或人工复核判定。", target: "例如 ≥ 90%" },
     { name: "提及达标天数", definition: "统计周期内，提及率达到目标值的天数。", target: "例如 ≥ 20 天" },
     { name: "正面达标天数", definition: "统计周期内，正面率达到目标值的天数。", target: "例如 ≥ 20 天" },
@@ -4724,7 +5180,7 @@ async function seedMetricDefs() {
     mdState.mode = "list"; mdState.editingId = null;
     await renderMetricDefs();
   } catch (e) {
-    document.getElementById("app").innerHTML = `<div class="card"><div class="empty">默认指标载入失败：${esc(e.message)}</div></div>`;
+    mdMount().innerHTML = `<div class="card"><div class="empty">默认指标载入失败：${esc(e.message)}</div></div>`;
   }
 }
 
@@ -4743,8 +5199,8 @@ function renderMetricDefEdit(id) {
   const val = (v) => esc(v == null ? "" : v);
   const f = (label, inner) => `<div style="margin-top:12px">
       <label style="display:block;font-size:12px;color:#475569;margin-bottom:4px">${label}</label>${inner}</div>`;
-  document.getElementById("app").innerHTML = `
-    ${viewHead(id ? "编辑统计指标" : "新增统计指标", "定义指标的口径与达标标准；同名指标在本品牌内不可重复。")}
+  mdMount().innerHTML = `
+    ${mdHead(id ? "编辑统计指标" : "新增统计指标", "定义指标的口径与达标标准；同一管理员名下不可重名。")}
     <div class="card" style="margin-top:16px;max-width:860px">
       ${f("指标名称 name（同品牌内不重名）", `<input type="text" id="md_name" maxlength="128" value="${val(x && x.name)}" placeholder="如：提及率" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">`)}
       ${f("指标定义 / 口径 definition", `<textarea id="md_def" rows="6" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${val(x && x.definition)}</textarea>`)}

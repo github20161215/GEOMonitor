@@ -300,6 +300,9 @@ class Prompt(Base):
     is_shared = Column(Boolean, default=False)
     share_source_brand_id = Column(String(32), default="0")
     share_source_prompt_id = Column(String(32), default="0")
+    # 提问类别（2026-11-06 正面率分类标准）：app=APP类 / consumer_brand=消费品品牌类 /
+    # company=品牌类（公司）/ product=消费品类；空=旧数据，运行时按规则兜底归类
+    category = Column(String(20), default="")
     trace_article_cnt = Column(Integer, default=0)
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
@@ -335,7 +338,22 @@ class CollectRuleConfig(Base):
     stable_secs = Column(Float, default=0)
     min_answer_chars = Column(Integer, default=0)
     skip_today = Column(Boolean, default=True)
-    remark = Column(String(200), default="")
+    remark = Column(Text, default="")  # 补充要求（2026-11-06 由 200 字扩到 5000 字，DB TEXT）
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class ArticleRuleConfig(Base):
+    """自定义文章规则：每个管理员一条补充要求文本（AI 文章环节用）。
+
+    权限同采集规则（collect_rule_configs）：普通管理员只读写自己名下那条，超管可带 admin_id 代改。
+    独立新表，不与采集规则共用。"""
+    __tablename__ = "article_rule_configs"
+    __table_args__ = (UniqueConstraint("owner_admin_id", name="uq_article_rule"),)
+
+    id = Column(String(32), primary_key=True)
+    owner_admin_id = Column(Integer, index=True, default=0)
+    owner_admin_name = Column(String(64), default="")
+    remark = Column(Text, default="")
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
 
 
@@ -352,6 +370,9 @@ class AnswerRecord(Base):
     rank = Column(Float, default=0)
     sentiment = Column(String(20), default="neutral")
     sentiment_judged = Column(Boolean, default=False)  # 模型是否已判定过（区分「判了是中性」与「从未判定」）
+    # 单条回答的正面得分（2026-11-06）：0~100。档位制=100/50/0；字数加权=按句子标注算出的实际百分比。
+    # 正面率 = 各已判定记录该字段的平均。旧数据已按旧口径回填（positive=100/neutral,mixed=50/negative=0）。
+    sentiment_score = Column(Float)
     mentioned = Column(Boolean, default=False)
     score = Column(Float, default=0)
     sample_count = Column(Integer, default=1)
@@ -559,6 +580,7 @@ class MetricDef(Base):
 
     id = Column(String(32), primary_key=True)
     brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    owner_admin_id = Column(Integer, index=True, nullable=True)  # 归属管理员：每人一套指标定义
     name = Column(String(128), nullable=False)
     definition = Column(Text, default="")        # 指标定义 / 口径
     target = Column(String(255), default="")     # 达标标准（如 ≥ 60% / ≥ 20 天）

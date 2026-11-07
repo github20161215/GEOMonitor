@@ -35,7 +35,7 @@ Answerbit agent
 BETA
 Y
 
-yinfan
+admin
 
 管理员
 内容管理
@@ -169,7 +169,7 @@ System
 2026年健身APP推荐与实测体验
 
 y
-yinfan
+admin
 ·
 2026-09-29
 添加标签
@@ -183,7 +183,7 @@ yinfan
 2026居家运动App选购指南
 
 y
-yinfan
+admin
 ·
 2026-09-29
 添加标签

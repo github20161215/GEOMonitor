@@ -35,7 +35,7 @@ Answerbit agent
 BETA
 Y
 
-yinfan
+admin
 
 管理员
 概览
