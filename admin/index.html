@@ -2231,6 +2231,10 @@ async function renderRecords() {
     recPlatTag(r.platform_code) + (stubAnswerInfo(r)
       ? `<span class="tag" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;margin-left:6px" title="${stubAnswerInfo(r).truncated ? "采集器未确认生成完成，正文可能被截断；下次连接分享会自动补采" : "回答正文过短，疑似只抓到搜索引导文案（采集时 AI 还在思考阶段），建议删除后重新补采"}">⚠ ${stubAnswerInfo(r).truncated ? "截断" : "不全"}</span>`
       : ""),
+    `<span class="tag ${recordMentionValue(r) ? "green" : ""}" style="font-weight:700">${recordMentionValue(r)}</span>`,
+    recordRankValue(r) > 0
+      ? `<span class="tag blue" style="font-weight:700">TOP ${recordRankValue(r)}</span>`
+      : '<span style="color:#94a3b8">—</span>',
     rateCell(r.positive_rate), rateCell(r.accuracy_rate),
     esc(r.collected_at?.slice(0, 10)),
     rowBtn("关联提问", `editRecordPrompt('${r.id}')`), rowBtn("预览", `previewRecord('${r.id}')`), rowBtn(`AI 详情（${(r.citations || []).length}）（${(r.answer_text || "").trim().length}字）`, `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
@@ -2271,7 +2275,7 @@ async function renderRecords() {
           style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
         ${(f.prompt_id || f.platform || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
       </div>
-      ${table(["ID", "提问", "平台", "正面情况", "准确", "采集时间", "操作"], rows, "暂无数据", null, true)}
+      ${table(["ID", "提问", "平台", "提及", "排名", "正面情况", "准确", "采集时间", "操作"], rows, "暂无数据", null, true)}
       <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
         <span style="font-size:12px;color:#64748b;margin-right:auto">第 ${page} / ${total} 页 · 共 ${d.total} 条 · 每页 ${PS} 条</span>
         <button class="btn" ${page <= 1 ? "disabled" : ""} onclick="gotoRecordsPage(${page - 1})">上一页</button>
@@ -2321,6 +2325,18 @@ function recPlatTag(code) {
   const color = ({ doubao: "#3d5afe", qwen: "#7c5cf7", deepseek: "#0d9488", yuanbao: "#0052d9",
     kimi: "#b45309", manus: "#e11d48", chatgpt: "#15803d", gemini: "#d97706" }[code] || "#475569");
   return `<span class="tag" style="background:${color}14;color:${color};border:1px solid ${color}40;font-weight:600">${esc(code)}</span>`;
+}
+
+function recordMentionValue(r) {
+  const aj = r && r.ai_judgement && typeof r.ai_judgement === "object" ? r.ai_judgement : {};
+  if (aj.mention_rate != null) return Number(aj.mention_rate) ? 1 : 0;
+  return r && r.mentioned ? 1 : 0;
+}
+
+function recordRankValue(r) {
+  const aj = r && r.ai_judgement && typeof r.ai_judgement === "object" ? r.ai_judgement : {};
+  const value = Number(r?.rank ?? aj.rank ?? 0);
+  return Number.isFinite(value) ? value : 0;
 }
 
 /* 点击元素复制其文本内容（提问明细等场景） */
@@ -2653,6 +2669,8 @@ function previewRecord(id) {
     kimi: "#0f766e", manus: "#e11d48", chatgpt: "#10a37f", gemini: "#d97706" }[r.platform_code] || "#475569");
   const meta = [
     `平台：${platName}`,
+    `提及：${recordMentionValue(r)}`,
+    `品牌排名：${recordRankValue(r) > 0 ? `TOP ${recordRankValue(r)}` : "—"}`,
     stubAnswerInfo(r) ? `<span style="color:#b91c1c;font-weight:700">⚠ ${stubAnswerInfo(r).truncated ? "采集截断，待补采" : "疑似抓取不完整"}</span>` : "",
     `采集时间：${r.collected_at?.slice(0, 10) || "-"}`,
   ].filter(Boolean).join(" · ");
@@ -2787,6 +2805,8 @@ function openAnswerDetail(id) {
     kimi: "#0f766e", manus: "#e11d48", chatgpt: "#10a37f", gemini: "#d97706" }[r.platform_code] || "#475569");
   const meta = [
     `平台：${platName}`,
+    `提及：${recordMentionValue(r)}`,
+    `品牌排名：${recordRankValue(r) > 0 ? `TOP ${recordRankValue(r)}` : "—"}`,
     `采集时间：${r.collected_at?.slice(0, 10) || "-"}`,
   ].filter(Boolean).join(" · ");
   const stub = stubAnswerInfo(r);

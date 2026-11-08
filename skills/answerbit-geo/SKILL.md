@@ -118,7 +118,7 @@ MCP 工具只能碰六个模块：**风格画像 / 知识库 / 内容管理 / �
   - `positive_rate`（正面情况）和 `accuracy_rate`（准确）：均为 0~100 的百分率，
     数据库类型为 `DOUBLE`，`NULL` 表示未判定；服务端保留两位小数。
 - AI 判定写入：`answerbit_record_judgement_update(answer_id, judgement)` —— 原子写入
-  `mention_rate / positive_rate / accuracy_rate / positive_reason / negative_quotes /
+  `mention_rate / rank / positive_rate / accuracy_rate / positive_reason / negative_quotes /
   accuracy_reason / inaccurate_items`，完整结果保存到 `answer_records.ai_judgement`
   JSON，并同步更新列表使用的数值字段。
   - 改动前先 `record_get` 拿现值给用户确认。

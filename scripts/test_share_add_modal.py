@@ -90,6 +90,8 @@ def test_ui() -> None:
                 "answer_text": "测试回答",
                 "positive_rate": 100,
                 "accuracy_rate": 66.6,
+                "mentioned": True,
+                "rank": 3,
                 "ai_judgement": {
                     "mention_rate": 1,
                     "positive_rate": 100,
@@ -127,8 +129,13 @@ def test_ui() -> None:
             page.goto(base + "/admin/#/records", wait_until="networkidle")
             assert page.get_by_role("button", name="AI 详情（2）（4字）").count() == 1
             assert page.locator("th", has_text="引用").count() == 0
+            assert page.locator("th", has_text="提及").count() == 1
+            assert page.locator("th", has_text="排名").count() == 1
+            assert page.get_by_text("TOP 3").first.is_visible()
             page.get_by_role("button", name="预览").click()
             assert page.get_by_text("AI判定依据").is_visible()
+            assert page.get_by_text("提及：1").is_visible()
+            assert page.get_by_text("品牌排名：TOP 3").is_visible()
             assert page.get_by_text("回答推荐本品牌").is_visible()
             assert page.get_by_text("客服响应较慢").is_visible()
             assert page.get_by_text("错误的市场数据").is_visible()

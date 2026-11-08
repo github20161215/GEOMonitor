@@ -499,6 +499,7 @@ def answerbit_record_judgement_update(answer_id: str, judgement: Any) -> dict:
 
     judgement 支持 JSON 对象或 JSON 字符串，推荐字段：
     - mention_rate: 0 或 1
+    - rank: 品牌在 AI 回答中的展示排名；0 表示未入榜
     - positive_rate / accuracy_rate: 0~100 的百分率；accuracy_rate 可为 null
     - positive_reason: 正面情况判定理由
     - negative_quotes: 负面信息原话数组

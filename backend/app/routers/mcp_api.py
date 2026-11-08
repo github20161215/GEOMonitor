@@ -81,10 +81,9 @@ def _row(obj) -> dict:
 
 
 def _record_row(obj) -> dict:
-    """回答记录输出：不返回已废弃的打标字段。"""
+    """回答记录输出：提及、排名和 AI 判定均返回；其余旧打标字段隐藏。"""
     d = _row(obj)
-    for key in ("rank", "mentioned", "sentiment", "sentiment_judged",
-                "sentiment_score", "score", "sample_count"):
+    for key in ("sentiment", "sentiment_judged", "sentiment_score", "score", "sample_count"):
         d.pop(key, None)
     return d
 
@@ -1366,6 +1365,16 @@ def update_record_judgement(answer_id: str, payload: RecordJudgementIn,
                 raise HTTPException(422, "mention_rate 必须是 0 或 1")
             rec.mentioned = bool(int(mention))
             judgement["mention_rate"] = int(mention)
+
+        if "rank" in data:
+            try:
+                rank = round(float(data.get("rank") or 0), 2)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "rank 必须是数字")
+            if rank < 0 or rank > 100:
+                raise HTTPException(422, "rank 必须在 0~100 之间")
+            rec.rank = rank
+            judgement["rank"] = rank
 
         if "positive_rate" in data:
             rec.positive_rate = rate_value("positive_rate")

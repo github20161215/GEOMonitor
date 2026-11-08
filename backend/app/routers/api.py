@@ -64,9 +64,8 @@ def row(obj):
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
 
 
-# 历史库仍有打标列，但采集/接口不再使用，也不对外返回。
-_TAG_FIELDS = ("rank", "mentioned", "sentiment", "sentiment_judged",
-               "sentiment_score", "score", "sample_count")
+# 提及和排名是 AI 判定后的正式展示字段；其余历史打标字段不对外返回。
+_TAG_FIELDS = ("sentiment", "sentiment_judged", "sentiment_score", "score", "sample_count")
 
 
 def _record_row(obj):

@@ -191,6 +191,7 @@ def main() -> None:
                         "answer_id": "answer-test",
                         "judgement": {
                             "mention_rate": 1,
+                            "rank": 2,
                             "positive_rate": 100,
                             "accuracy_rate": 66.6,
                             "positive_reason": "the brand is recommended first",
@@ -204,6 +205,8 @@ def main() -> None:
                     })
                     judged_record = judged["record"]
                     assert judged_record["ai_judgement"]["mention_rate"] == 1
+                    assert judged_record["mentioned"] is True
+                    assert judged_record["rank"] == 2.0
                     assert judged_record["positive_rate"] == 100.0
                     assert judged_record["accuracy_rate"] == 66.6
                     assert judged_record["ai_judgement"]["negative_quotes"] == ["slow support"]
