@@ -69,6 +69,7 @@ def main() -> None:
             prompt_id="prompt-test", platform_code="manual",
             query_str="MCP accuracy rate test", answer_text="MCP test answer",
             share_url="https://chat.deepseek.com/share/existing",
+            is_complete=False,
         )
         answer_without_share = m.AnswerRecord(
             id="answer-no-share", brand_id="brand-test",
@@ -100,10 +101,15 @@ def main() -> None:
     def fake_share_capture(url: str, out_path: Path):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"x" * 4000)
+        links = (
+            ["https://source.example/keep-only"]
+            if "keep-citations" in url
+            else [f"https://source.example/article/{i}" for i in range(1, 13)]
+        )
         return {
             "ok": True, "bytes": 4000, "text_len": 120,
             "text": "用户提问：测试问题\nAI回答：这是分享页采集到的有效正文。" * 3,
-            "links": ["https://source.example/article/1"],
+            "links": links,
             "reason": "", "elapsed_ms": 10,
         }
 
@@ -193,9 +199,11 @@ def main() -> None:
                         "prompt_id": "prompt-test",
                     })
                     assert existing["mode"] == "existing_record"
-                    assert existing["citation_count"] == 1
+                    assert existing["citation_count"] == 12
                     assert existing["citations_replaced"] is True
-                    assert existing["stored_citation_count"] == 1
+                    assert existing["stored_citation_count"] == 12
+                    assert existing["is_complete"] is True
+                    assert len(existing["record"]["citations"]) == 12
                     assert existing["screenshot_ok"] is True
                     assert existing["record"]["share_thumb"].endswith("/share-shot.png")
 

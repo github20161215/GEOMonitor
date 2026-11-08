@@ -1429,7 +1429,8 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
                 continue
             seen.add(key)
             citations.append(collector.Citation(domain=host[:200], url=link[:1000], title=host[:500]))
-            if len(citations) >= collector.MAX_CITATIONS:
+            # 分享页采集保留全部去重信源；全局 MAX_CITATIONS 仅用于普通采集通道。
+            if len(citations) >= 200:
                 break
 
         citations_replaced = False
@@ -1438,6 +1439,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             rec = collector.write_answer(
                 ctx.db, brand, prompt, raw, platform_code or "share",
                 surface="mcp", extra={"run_id": f"mcp-share-{uuid.uuid4().hex[:12]}"},
+                is_complete=True,
             )
             citations_replaced = bool(citations)
         else:
@@ -1445,6 +1447,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             rec.share_url = url
             rec.platform_code = platform_code or rec.platform_code or "share"
             rec.surface = "mcp"
+            rec.is_complete = True
             if prompt is not None:
                 rec.prompt_id = prompt.id
                 rec.query_str = prompt.query_str
@@ -1484,6 +1487,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
                 len(citations) if citations_replaced else stored_citation_count
             ),
             "citations_replaced": citations_replaced,
+            "is_complete": bool(rec.is_complete),
             "screenshot_ok": screenshot_ok,
             "screenshot_error": "" if screenshot_ok else (shot.get("reason") or ""),
         }
