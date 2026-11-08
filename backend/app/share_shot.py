@@ -33,6 +33,8 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(".tmp.png")
     text_len = 0
+    page_text = ""
+    page_links: list[str] = []
     started = time.time()
     try:
         from playwright.sync_api import sync_playwright
@@ -95,6 +97,15 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                         page.wait_for_timeout(500)
                 except Exception:  # noqa: BLE001 撑高失败退回原行为，不影响出图
                     pass
+                try:
+                    page_text = (page.inner_text("body") or "").strip()[:50000]
+                    page_links = page.eval_on_selector_all(
+                        "a[href]",
+                        "els => els.map(e => e.href).filter(Boolean)",
+                    ) or []
+                except Exception:  # noqa: BLE001
+                    page_text = ""
+                    page_links = []
                 page.screenshot(path=str(tmp_path), full_page=full_page)
             finally:
                 browser.close()
@@ -103,10 +114,12 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
         if not ok:
             tmp_path.unlink(missing_ok=True)
             return {"ok": False, "bytes": 0, "text_len": text_len,
-                    "reason": f"截图无效（{size}B / 正文采样 {text_len} 字，疑似拦截页或空白页）"}
+                    "reason": f"截图无效（{size}B / 正文采样 {text_len} 字，疑似拦截页或空白页）",
+                    "text": page_text, "links": page_links}
         os.replace(tmp_path, out_path)
         return {"ok": True, "bytes": size, "text_len": text_len, "reason": "",
-                "elapsed_ms": int((time.time() - started) * 1000)}
+                "elapsed_ms": int((time.time() - started) * 1000),
+                "text": page_text, "links": page_links}
     except Exception as exc:  # noqa: BLE001 尽力而为：失败时保持原缩略图状态
         try:
             tmp_path.unlink(missing_ok=True)
@@ -114,4 +127,5 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
             pass
         log.warning("share screenshot failed %s: %s", url, exc)
         return {"ok": False, "bytes": 0, "text_len": text_len,
-                "reason": f"{type(exc).__name__}: {exc}"}
+                "reason": f"{type(exc).__name__}: {exc}",
+                "text": page_text, "links": page_links}

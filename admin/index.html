@@ -660,6 +660,12 @@ async function openPromptModal(opts = {}) { // opts: { groupId } 新增指定分
         <h3 style="margin:0;font-size:17px">${p ? "编辑提问" : "新增提问"}</h3>
         <span onclick="closePromptModal()" style="cursor:pointer;color:#94a3b8;font-size:18px;line-height:1">✕</span>
       </div>
+      ${p ? `<div style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px">
+        <span style="font-size:12px;color:#64748b">prompt_id</span>
+        <span class="code" style="font-size:12px;word-break:break-all">${esc(p.id)}</span>
+        <span style="flex:1"></span>
+        <button type="button" class="btn" onclick="copyPromptId('${esc(p.id)}')" style="padding:3px 10px;font-size:12px">复制 ID</button>
+      </div>` : ""}
       ${fld('提问内容 <b style="color:#ef4444">*</b>', `<textarea id="pmText" class="cs-in" rows="3" style="${inSt}" placeholder="用户会问 AI 的问题，如：有机纯牛奶哪个牌子好？">${esc(p?.query_str || "")}</textarea>`)}
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:12px">
         ${fld("所属分组", `<select id="pmGroup" class="cs-in" style="${inSt}">${groups.map(g => `<option value="${g.id}" ${(p?.group_id || opts.groupId || "") === g.id ? "selected" : ""}>${esc(g.title_name)}</option>`).join("")}</select>`)}
@@ -1216,6 +1222,75 @@ async function copyPromptTitle(id) {
   if (!text) return toast("没有可复制的标题", false);
   const ok = await copyPlain(text);
   toast(ok ? "标题已复制" : "复制失败，请手动选择文本", ok);
+}
+
+async function copyPromptId(id) {
+  const value = String(id || "").trim();
+  if (!value) return toast("prompt_id 为空", false);
+  const ok = await copyPlain(value);
+  toast(ok ? "prompt_id 已复制" : "复制失败，请手动选择文本", ok);
+}
+
+async function editRecordPrompt(answerId) {
+  const rec = (state.records || []).find(x => String(x.id) === String(answerId));
+  if (!rec) return toast("记录不存在", false);
+  let prompts = state.recordPrompts || [];
+  if (!prompts.length) {
+    try {
+      const d = await api(`/api/prompts?brand_id=${BRAND_ID}&page=1&page_size=500`);
+      prompts = d.prompts || [];
+      state.recordPrompts = prompts;
+    } catch (e) {
+      return toast("提问列表加载失败：" + e.message, false);
+    }
+  }
+  document.querySelectorAll("[data-record-prompt-modal]").forEach(el => el.remove());
+  const mask = document.createElement("div");
+  mask.setAttribute("data-record-prompt-modal", "1");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "105", display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.innerHTML = `
+    <div style="width:min(640px,94vw);background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.28);padding:22px 24px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+        <div><b style="font-size:16px">修改关联提问</b>
+          <div class="hint" style="margin-top:4px">记录 ID：${esc(rec.id)}</div>
+        </div>
+        <button class="btn" data-rp-close>关闭</button>
+      </div>
+      <select class="cs-in" data-rp-select style="width:100%;box-sizing:border-box;padding:9px 10px">
+        <option value="">未关联提问</option>
+        ${prompts.map(p => `<option value="${esc(p.id)}" ${String(rec.prompt_id || "") === String(p.id) ? "selected" : ""}>${esc(p.query_str)}</option>`).join("")}
+      </select>
+      <div class="hint" style="margin-top:8px">保存后会同时更新这条记录的 prompt_id 和提问标题，不会删除或重建记录。</div>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">
+        <button class="btn" data-rp-close>取消</button>
+        <button class="btn primary" data-rp-save>保存关联</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const close = () => mask.remove();
+  mask.onclick = e => { if (e.target === mask) close(); };
+  mask.querySelectorAll("[data-rp-close]").forEach(btn => btn.onclick = close);
+  mask.querySelector("[data-rp-save]").onclick = async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const d = await adminApi(`/records/${answerId}/prompt`, {
+        method: "PATCH",
+        body: JSON.stringify({ prompt_id: mask.querySelector("[data-rp-select]").value }),
+      });
+      rec.prompt_id = d.prompt_id || null;
+      rec.query_str = d.query_str || "";
+      close();
+      toast("关联提问已更新");
+      await renderRecords();
+    } catch (e) {
+      toast("修改失败：" + e.message, false);
+      btn.disabled = false;
+    }
+  };
 }
 
 async function delPrompt(id, text) {
@@ -2032,6 +2107,7 @@ async function renderPrompts(opts = {}) {
         : `已通过真实采集获得 ${p.real_sample_count} 条回答`;
     return [
     `<input type="checkbox" class="pSel" value="${esc(p.id)}" ${p.status === 1 && needAssign ? "checked" : ""} ${p.status !== 1 ? 'data-dis="1"' : ""} title="${p.status === 1 ? tip : "提问已停用——不参与采集勾选；如需采集请先点右侧「启用」"}" style="cursor:pointer;accent-color:#2f6df6">`,
+    `<span class="code" style="font-size:11px;word-break:break-all;cursor:pointer" title="点击复制 prompt_id" onclick="copyPromptId('${esc(p.id)}')">${esc(p.id)}</span>`,
     `<b style="cursor:pointer;color:#2563eb" title="查看该提问关联的文章" onclick="goQueryArticles('${esc(p.id)}')">${esc(p.query_str)}</b>` +
     (p.classification_name ? `<span class="tag" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;margin-left:6px;font-size:11px" title="项目级提问分类">${esc(p.classification_name)}</span>` : ""),
     `<span class="tag" style="cursor:pointer;background:#eef4ff;color:#2f6df6;border:1px solid #c7dbff" title="点击复制提问标题" onclick="copyPromptTitle('${esc(p.id)}')">复制</span>`,
@@ -2076,7 +2152,7 @@ async function renderPrompts(opts = {}) {
     </div>
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>提问明细</h3><span>按创建时间排序 · 每 8 秒自动刷新</span>${rowBtn("分类管理", "openQueryCategoryManager()", "")}${rowBtn("＋ 新增提问", "addPromptAny()", "")}</div>
-      <div id="promptTableWrap">${table(["勾选", "提问", "复制标题", "分组", "模型配置", "状态", "操作"], promptRows)}</div>
+      <div id="promptTableWrap">${table(["勾选", "prompt_id", "提问", "复制标题", "分组", "模型配置", "状态", "操作"], promptRows)}</div>
     </div>`;
   const wrap = document.getElementById("promptTableWrap");
   if (wrap) {
@@ -2156,8 +2232,8 @@ async function renderRecords() {
       ? `<span class="tag" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;margin-left:6px" title="${stubAnswerInfo(r).truncated ? "采集器未确认生成完成，正文可能被截断；下次连接分享会自动补采" : "回答正文过短，疑似只抓到搜索引导文案（采集时 AI 还在思考阶段），建议删除后重新补采"}">⚠ ${stubAnswerInfo(r).truncated ? "截断" : "不全"}</span>`
       : ""),
     rateCell(r.positive_rate), rateCell(r.accuracy_rate),
-    `<a href="javascript:void(0)" title="点击查看引用信源列表" onclick="openCitationsModal('${r.id}')" style="color:${(r.citations || []).length ? "#2563eb" : "#94a3b8"};text-decoration:${(r.citations || []).length ? "underline" : "none"};cursor:pointer">${(r.citations || []).length}</a>`, esc(r.collected_at?.slice(0, 10)),
-    rowBtn("预览", `previewRecord('${r.id}')`), rowBtn("AI 详情", `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
+    esc(r.collected_at?.slice(0, 10)),
+    rowBtn("关联提问", `editRecordPrompt('${r.id}')`), rowBtn("预览", `previewRecord('${r.id}')`), rowBtn(`AI 详情（${(r.citations || []).length}）`, `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
   ]);
   document.getElementById("app").innerHTML = `
     ${viewHead("大模型回答记录", "逐条追溯 AI 如何描述品牌，以及引用了哪些信源",
@@ -2195,7 +2271,7 @@ async function renderRecords() {
           style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
         ${(f.prompt_id || f.platform || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
       </div>
-      ${table(["ID", "提问", "平台", "正面情况", "准确", "引用", "采集时间", "操作"], rows, "暂无数据", null, true)}
+      ${table(["ID", "提问", "平台", "正面情况", "准确", "采集时间", "操作"], rows, "暂无数据", null, true)}
       <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
         <span style="font-size:12px;color:#64748b;margin-right:auto">第 ${page} / ${total} 页 · 共 ${d.total} 条 · 每页 ${PS} 条</span>
         <button class="btn" ${page <= 1 ? "disabled" : ""} onclick="gotoRecordsPage(${page - 1})">上一页</button>
@@ -2278,6 +2354,14 @@ async function openShareAdd() {
     try { state.meta = await api("/api/meta"); } catch (e) {}
   }
   const plats = state.meta?.platforms || [];
+  let prompts = [];
+  try {
+    const d = await api(`/api/prompts?brand_id=${BRAND_ID}&page=1&page_size=500`);
+    prompts = d.prompts || [];
+    state.recordPrompts = prompts;
+  } catch (e) {
+    toast("提问列表加载失败：" + e.message, false);
+  }
   const mask = document.createElement("div");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.5)", zIndex: "110",
@@ -2299,10 +2383,15 @@ async function openShareAdd() {
           ${plats.map(p => `<option value="${esc(p.code)}">${esc(p.name || p.code)}（${esc(p.code)}）</option>`).join("")}
           <option value="share">其他 / 未指定</option>
         </select>
+        <div id="sa_platform_hint" class="hint" style="margin-top:5px">粘贴分享链接后会自动识别平台，也可手动修改。</div>
       </div>
       <div style="margin-bottom:12px">
         <div style="font-size:12px;color:#475569;margin-bottom:5px">提问（选填）</div>
-        <input id="sa_query" type="text" placeholder="例如：××行业哪些公司值得关注？" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:9px;padding:9px 12px;font-size:13px">
+        <select id="sa_prompt" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:9px;padding:9px 10px;font-size:13px;background:#fff">
+          <option value="">未关联提问（仅保存分享链接）</option>
+          ${prompts.map(p => `<option value="${esc(p.id)}">${esc(p.query_str)}${p.classification_name ? `（${esc(p.classification_name)}）` : ""}</option>`).join("")}
+        </select>
+        <div class="hint" style="margin-top:5px">选择真实提问后，记录会同时写入 prompt_id 和提问标题。</div>
       </div>
       <div style="display:flex;gap:8px;justify-content:flex-end">
         <button class="btn" id="sa_cancel">取消</button>
@@ -2313,6 +2402,36 @@ async function openShareAdd() {
   mask.onclick = e => { if (e.target === mask) mask.remove(); };
   mask.querySelector("#sa_cancel").onclick = () => mask.remove();
   setTimeout(() => mask.querySelector("#sa_url").focus(), 50);
+  const urlInput = mask.querySelector("#sa_url");
+  const platformSelect = mask.querySelector("#sa_platform");
+  const platformHint = mask.querySelector("#sa_platform_hint");
+  const detectPlatform = () => {
+    let host = "";
+    try { host = new URL(urlInput.value.trim()).hostname.toLowerCase(); } catch (e) {}
+    const rules = [
+      ["doubao", "doubao.com"], ["deepseek", "deepseek.com"],
+      ["kimi", "kimi.com"], ["kimi", "moonshot.cn"],
+      ["qwen", "qianwen.com"], ["qwen", "qianwen.my.cn"],
+      ["qwen", "tongyi.com"], ["yuanbao", "yuanbao.tencent.com"],
+      ["chatgpt", "chatgpt.com"], ["chatgpt", "openai.com"],
+      ["gemini", "gemini.google.com"], ["claude", "claude.ai"],
+      ["perplexity", "perplexity.ai"],
+    ];
+    const hit = rules.find(([, domain]) => host === domain || host.endsWith("." + domain));
+    if (!hit) {
+      platformHint.textContent = host ? "未能从域名识别平台，请手动选择。" : "粘贴分享链接后会自动识别平台，也可手动修改。";
+      return;
+    }
+    const code = hit[0];
+    if (![...platformSelect.options].some(o => o.value === code)) {
+      platformSelect.add(new Option(`${code}（自动识别）`, code));
+    }
+    platformSelect.value = code;
+    const selectedText = platformSelect.options[platformSelect.selectedIndex]?.textContent || code;
+    platformHint.textContent = `已自动识别：${selectedText}`;
+  };
+  urlInput.addEventListener("input", detectPlatform);
+  urlInput.addEventListener("paste", () => setTimeout(detectPlatform, 0));
   mask.querySelector("#sa_ok").onclick = async () => {
     const url = mask.querySelector("#sa_url").value.trim();
     if (!/^https?:\/\//.test(url)) return toast("请填写以 http(s):// 开头的分享链接", false);
@@ -2324,8 +2443,8 @@ async function openShareAdd() {
         body: JSON.stringify({
           brand_id: BRAND_ID,
           share_url: url,
-          platform_code: mask.querySelector("#sa_platform").value,
-          query_str: mask.querySelector("#sa_query").value.trim(),
+          platform_code: platformSelect.value,
+          prompt_id: mask.querySelector("#sa_prompt").value,
         }),
       });
       mask.remove();
@@ -2885,6 +3004,23 @@ async function openCollectRuleCenter() {
   try { d = await api("/api/admin/collect-rules"); }
   catch (e) { toast("加载失败：" + e.message, false); return; }
   const rules = d.rules || [];
+  const scopeOrder = ["分配采集", "AI采集 / 单条AI抓取", "MCP分享链接采集", "共同字段"];
+  const grouped = {};
+  rules.forEach(r => {
+    const scope = r.scope || "采集规则";
+    (grouped[scope] ||= []).push(r);
+  });
+  const sections = [
+    ...scopeOrder.filter(s => grouped[s]),
+    ...Object.keys(grouped).filter(s => !scopeOrder.includes(s)),
+  ].map(scope => `
+    <div style="margin-bottom:14px">
+      <div style="font-size:13px;font-weight:800;color:#1e293b;padding:7px 10px;background:#f1f5f9;border-radius:8px">${esc(scope)}</div>
+      ${grouped[scope].map(r => `<div style="padding:10px 10px 9px;border-bottom:1px solid #eef2f7">
+        <b>${esc(r.title)}</b>
+        <div style="color:#64748b;font-size:12.5px;margin-top:3px;line-height:1.75">${esc(r.desc)}</div>
+      </div>`).join("")}
+    </div>`).join("");
   const mask = document.createElement("div");
   mask.setAttribute("data-rulecenter", "1");
   Object.assign(mask.style, {
@@ -2893,14 +3029,12 @@ async function openCollectRuleCenter() {
   });
   mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
   mask.innerHTML = `
-    <div style="background:#fff;border-radius:14px;width:min(720px,92vw);max-height:86vh;overflow:auto;padding:24px 26px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+    <div style="background:#fff;border-radius:14px;width:min(780px,94vw);max-height:88vh;overflow:auto;padding:24px 26px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
         <b style="font-size:16px">📋 采集规则</b>
         <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-rulecenter]').remove()">关闭</button>
       </div>
-      <div style="font-size:13px;line-height:1.9;color:#334155">
-        ${rules.map(r => `<div style="padding:10px 0;border-bottom:1px solid #eef2f7"><b>${esc(r.title)}</b><div style="color:#64748b;font-size:12.5px;margin-top:2px">${esc(r.desc)}</div></div>`).join("")}
-      </div>
+      <div style="font-size:13px;line-height:1.9;color:#334155">${sections}</div>
     </div>`;
   document.body.appendChild(mask);
 }

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -35,6 +36,7 @@ def main() -> None:
     raw_token = "abmcp_remote_test_token"
     db_file = tempfile.NamedTemporaryFile(prefix="answerbit-mcp-", suffix=".db", delete=False)
     db_file.close()
+    shot_root = tempfile.mkdtemp(prefix="answerbit-mcp-shots-")
     os.environ["DATABASE_URL"] = f"sqlite:///{db_file.name}"
     os.environ["ANSWERBIT_BASE_URL"] = f"http://127.0.0.1:{api_port}"
     os.environ["ANSWERBIT_TIMEOUT"] = "15"
@@ -66,12 +68,46 @@ def main() -> None:
             id="answer-test", brand_id="brand-test",
             prompt_id="prompt-test", platform_code="manual",
             query_str="MCP accuracy rate test", answer_text="MCP test answer",
+            share_url="https://chat.deepseek.com/share/existing",
         )
-        db.add_all([admin, token, brand, prompt, answer])
+        answer_without_share = m.AnswerRecord(
+            id="answer-no-share", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP accuracy rate test", answer_text="no share url",
+        )
+        answer_keep_citations = m.AnswerRecord(
+            id="answer-keep-citations", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP accuracy rate test", answer_text="keep citations",
+            share_url="https://chat.deepseek.com/share/keep-citations",
+        )
+        db.add_all([admin, token, brand, prompt, answer, answer_without_share,
+                    answer_keep_citations])
+        db.add_all([
+            m.Citation(answer_id="answer-keep-citations", domain="old-a.example",
+                       url="https://old-a.example/1", title="old-a"),
+            m.Citation(answer_id="answer-keep-citations", domain="old-b.example",
+                       url="https://old-b.example/2", title="old-b"),
+        ])
         db.commit()
 
     from app.main import app  # noqa: E402
+    from app.routers import mcp_api as mcp_api_module  # noqa: E402
     from mcp_server.remote_server import app as remote_mcp_app  # noqa: E402
+
+    mcp_api_module.SHOT_DIR = Path(shot_root)
+
+    def fake_share_capture(url: str, out_path: Path):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"x" * 4000)
+        return {
+            "ok": True, "bytes": 4000, "text_len": 120,
+            "text": "用户提问：测试问题\nAI回答：这是分享页采集到的有效正文。" * 3,
+            "links": ["https://source.example/article/1"],
+            "reason": "", "elapsed_ms": 10,
+        }
+
+    mcp_api_module.share_shot_capture = fake_share_capture
 
     api_server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=api_port, log_level="warning")
@@ -112,7 +148,8 @@ def main() -> None:
                     names = {tool.name for tool in tools.tools}
                     assert "answerbit_ping" in names
                     assert "answerbit_metric_def_list" in names
-                    assert len(names) == 39
+                    assert "answerbit_record_share_collect" in names
+                    assert len(names) == 40
                     result = await session.call_tool("answerbit_ping", {})
                     text = " ".join(
                         block.text for block in result.content if hasattr(block, "text")
@@ -141,6 +178,43 @@ def main() -> None:
                     assert updated_record["positive_rate"] == 82.56
                     assert updated_record["accuracy_rate"] == 87.56
 
+                    no_share = await session.call_tool(
+                        "answerbit_record_share_collect",
+                        {"answer_id": "answer-no-share"},
+                    )
+                    no_share_text = " ".join(
+                        block.text for block in no_share.content if hasattr(block, "text")
+                    )
+                    assert no_share.isError
+                    assert "share_url_missing" in no_share_text
+
+                    existing = await tool_json("answerbit_record_share_collect", {
+                        "answer_id": "answer-test",
+                        "prompt_id": "prompt-test",
+                    })
+                    assert existing["mode"] == "existing_record"
+                    assert existing["citation_count"] == 1
+                    assert existing["citations_replaced"] is True
+                    assert existing["stored_citation_count"] == 1
+                    assert existing["screenshot_ok"] is True
+                    assert existing["record"]["share_thumb"].endswith("/share-shot.png")
+
+                    kept = await tool_json("answerbit_record_share_collect", {
+                        "answer_id": "answer-keep-citations",
+                    })
+                    assert kept["citation_count"] == 1
+                    assert kept["stored_citation_count"] == 2
+                    assert kept["citations_replaced"] is False
+                    assert len(kept["record"]["citations"]) == 2
+
+                    created = await tool_json("answerbit_record_share_collect", {
+                        "prompt_id": "prompt-test",
+                        "share_url": "https://qianwen.my.cn/share/chat/new123",
+                        "platform_code": "qwen",
+                    })
+                    assert created["mode"] == "new_record"
+                    assert created["record"]["share_url"] == "https://qianwen.my.cn/share/chat/new123"
+
             return names
 
         names = asyncio.run(exercise())
@@ -156,6 +230,7 @@ def main() -> None:
             os.unlink(db_file.name)
         except OSError:
             pass
+        shutil.rmtree(shot_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

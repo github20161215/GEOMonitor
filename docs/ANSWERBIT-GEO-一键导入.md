@@ -3,7 +3,7 @@
 > **怎么用**：把本文件拖进 AI 助手对话框，说一句「按这个文件安装」，助手会按第 1–4 步落盘并验证。
 > **适用**：DeepSeek Harness（DSH）桌面端 · Windows（macOS / Linux 只需换掉路径分隔符）
 > **版本**：2026-11-07 · 远程版（Streamable HTTP）
-> **安装内容**：1 个技能（`answerbit-geo`）+ 1 个远程 MCP 服务（`answerbit-geo`，39 个工具）
+> **安装内容**：1 个技能（`answerbit-geo`）+ 1 个远程 MCP 服务（`answerbit-geo`，40 个工具）
 > **替代**：早先的「本地 stdio 版」安装包（不再需要 Python 与仓库脚本；旧模式保留在附录 C）
 
 ---
@@ -103,7 +103,7 @@ curl -i https://geo.zs-sy.com/mcp
 
 验收话术（可直接回给用户）：
 
-> 安装完成：技能 `answerbit-geo` 已落到 `~\.dsh\skills\answerbit-geo\SKILL.md`；远程 MCP `answerbit-geo`（`https://geo.zs-sy.com/mcp`，streamable-http）已注册并连通，39 个工具可用，`ping` 返回管理员「XXX」，可用模块按实际权限返回。
+> 安装完成：技能 `answerbit-geo` 已落到 `~\.dsh\skills\answerbit-geo\SKILL.md`；远程 MCP `answerbit-geo`（`https://geo.zs-sy.com/mcp`，streamable-http）已注册并连通，40 个工具可用，`ping` 返回管理员「XXX」，可用模块按实际权限返回。
 
 ---
 
@@ -157,7 +157,7 @@ user-invocable: true
 # AnswerBit GEO 操作技能
 
 本技能把 DeepSeek Harness 接到 AnswerBit GEO 的**远程 MCP 服务**（Streamable HTTP：
-`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，39 个工具），不需要本机 Python 进程。
+`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，40 个工具），不需要本机 Python 进程。
 MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / 回答记录 / AI判定 / 核验标准 / 商品卡**。
 
 > **工具名**：本技能里的工具名是简写，实际调用要带 MCP 前缀，形如
@@ -277,12 +277,25 @@ MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / �
   - 记录没有 `share_url` 返回 400；分享页打不开/被拦截返回 502，**已有截图与 share_thumb 不受影响**。
   - 成功返回 `share_thumb`（后台地址）与 `image_url`（MCP 令牌 Bearer 头可 GET 的图片地址）；
     服务端会做正文有效性判定（正文采样 <200 字按拦截页处理，不落盘）。
-### 4.1 采集规则（MCP 只读，2026-11-07 起固定 5 项）
+- 分享链接完整采集：`answerbit_record_share_collect(answer_id="", prompt_id="", share_url="",
+  platform_code="")`
+  - `answer_id` 模式：记录没有 `share_url` 时立即终止；可附 `prompt_id` 修正提问归属。
+  - `share_url + prompt_id` 模式：新建记录；相同品牌和链接已存在时复用原记录。
+  - 一次完成问答正文、信源和分享页整页截图；对话长图仍需手动生成。
+### 4.1 采集规则（MCP 只读，按采集链路区分）
 
-采集只记录：**问答正文、分享链接、信源、标题、平台**。
+- **分配采集**：只采集问答正文、分享链接、信源。
+- **AI采集 / 单条AI抓取**：问答正文为必需内容；接口返回公开分享链接或信源时一并采集。
+- **MCP分享链接采集（answer_id 模式）**：传已有记录 ID；没有分享链接立即终止，可附带确认后的
+  `prompt_id` 修正提问归属。
+- **MCP分享链接采集（分享链接模式）**：传 `prompt_id` 和公开分享链接新建记录；相同链接复用原记录。
+- 两种模式都会提取问答正文和可识别信源，并额外保存分享页整页截图。
+- 信源只做增量升级：新提取数量大于已入库数量时，才清空旧列表并整体替换；否则保留原列表。
+- **问答对话长图**：不自动生成，由用户需要时手动一键生成。
+- **共同结构字段**：每条记录写入提问标题和所属平台。
 
 - 旧的「每管理员 × 平台参数」「当天跳过开关」「自定义备注」「平台生效值」等规则已全部删除。
-- 后台「采集规则」弹窗和 MCP `answerbit_collect_rule_get()` 都只返回这 5 条只读说明；
+- 后台「采集规则」弹窗和 MCP `answerbit_collect_rule_get()` 都返回上述只读说明；
   没有修改入口，`admin_id` 仅保留兼容参数，会被忽略。
 - 等待、稳定窗、最小字数等运行参数只保留代码内置默认值，不再由管理员配置。
 
@@ -465,7 +478,7 @@ MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / �
 
 ## 附录 D：来源与维护
 
-- 服务端实现：`mcp_server/remote_server.py`（Streamable HTTP + 令牌中间件）、`mcp_server/answerbit_mcp.py`（39 个工具定义）、`mcp_server/Dockerfile`
+- 服务端实现：`mcp_server/remote_server.py`（Streamable HTTP + 令牌中间件）、`mcp_server/answerbit_mcp.py`（40 个工具定义）、`mcp_server/Dockerfile`
 - 部署：`docker-compose.yml` 的 `geomonitor-mcp` 服务（容器内 8091）、`deploy/geo.zs-sy.com.conf` 的 `location = /mcp` 与 `/mcp/`
 - 接口文档：`文档/MCP接入说明.md`、`mcp_server/README.md`
 - 技能源文件：`skills/answerbit-geo/SKILL.md`（与附录 A 一致）

@@ -84,7 +84,7 @@ set ANSWERBIT_MCP_TOKEN=abmcp_xxxxxxxx
 
 保存后到「连接器管理」右上角的自定义连接器入口，对新 server 点「信任」启用。
 
-## 5. 工具清单（39 个）
+## 5. 工具清单（40 个）
 
 | 模块 | 工具 |
 |---|---|
@@ -92,7 +92,7 @@ set ANSWERBIT_MCP_TOKEN=abmcp_xxxxxxxx
 | 风格画像 | `answerbit_style_profile_list/get/create/update/delete` |
 | 知识库 | `answerbit_knowledge_list/get/create/create_folder/update/delete` |
 | 内容管理 | `answerbit_article_list/get/create/update/delete` |
-| 回答记录 | `answerbit_record_list/get/import` |
+| 回答记录 | `answerbit_record_list/get/import/update/delete/share_collect/share_shot` |
 | 核验标准 | `answerbit_verification_get/update` |
 | 参考格式 | `answerbit_article_format_get/update` |
 | 商品卡 | `answerbit_product_card_list/get/stats/create/update/delete/import` |

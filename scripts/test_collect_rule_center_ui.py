@@ -1,4 +1,4 @@
-"""Browser regression: the collection-rule dialog is read-only and has exactly 5 items."""
+"""Browser regression: distribution and AI collection rules are shown separately."""
 
 from __future__ import annotations
 
@@ -13,11 +13,18 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parent.parent
 
 RULES = [
-    {"title": "问答", "desc": "只采集用户提问与 AI 回答正文。"},
-    {"title": "分享链接", "desc": "采集平台分享/会话链接；平台没有或获取失败时留空，不影响正文采集。"},
-    {"title": "信源", "desc": "采集回答引用的来源链接；没有引用时留空，不影响正文采集。"},
-    {"title": "标题", "desc": "记录提问标题（提问内容）。"},
-    {"title": "平台", "desc": "记录回答所属平台。"},
+    {"scope": "分配采集", "title": "问答", "desc": "采集用户提问与 AI 回答正文。"},
+    {"scope": "分配采集", "title": "分享链接", "desc": "采集公开分享链接。"},
+    {"scope": "分配采集", "title": "信源", "desc": "采集回答引用的来源链接。"},
+    {"scope": "AI采集 / 单条AI抓取", "title": "问答", "desc": "采集接口返回的问答正文。"},
+    {"scope": "AI采集 / 单条AI抓取", "title": "分享链接", "desc": "接口有公开分享链接时一并采集。"},
+    {"scope": "AI采集 / 单条AI抓取", "title": "信源", "desc": "接口有引用信源时一并采集。"},
+    {"scope": "MCP分享链接采集", "title": "answer_id 模式", "desc": "没有分享链接立即终止，可附 prompt_id。"},
+    {"scope": "MCP分享链接采集", "title": "分享链接模式", "desc": "传 prompt_id 和分享链接新建记录。"},
+    {"scope": "MCP分享链接采集", "title": "问答与信源", "desc": "从分享页提取问答和可识别信源。"},
+    {"scope": "MCP分享链接采集", "title": "分享页整页截图", "desc": "额外保存分享页整页截图；对话长图手动生成。"},
+    {"scope": "MCP分享链接采集", "title": "对话长图", "desc": "不自动生成，由用户手动一键生成。"},
+    {"scope": "共同字段", "title": "标题与平台", "desc": "记录提问标题和所属平台。"},
 ]
 
 
@@ -81,10 +88,16 @@ def main() -> None:
             modal = page.locator("[data-rulecenter='1']")
             modal.wait_for()
             text = modal.inner_text()
+            assert "分配采集" in text
+            assert "AI采集 / 单条AI抓取" in text
+            assert "MCP分享链接采集" in text
+            assert "分享页整页截图" in text
+            assert "对话长图" in text
+            assert "共同字段" in text
             for rule in RULES:
                 assert rule["title"] in text, rule["title"]
                 assert rule["desc"] in text, rule["desc"]
-            for old in ("自定义参数", "平台生效值", "采集归属统计", "保存"):
+            for old in ("自定义参数", "平台生效值", "采集归属统计", "保存修改"):
                 assert old not in text, old
             assert errors == []
             browser.close()

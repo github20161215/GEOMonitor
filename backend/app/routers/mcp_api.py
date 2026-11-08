@@ -1199,6 +1199,13 @@ class RecordUpdateIn(BaseModel):
     accuracy_rate: Optional[float] = None   # 准确百分率 0~100
 
 
+class ShareCollectIn(BaseModel):
+    answer_id: str = ""
+    prompt_id: str = ""
+    share_url: str = ""
+    platform_code: str = ""
+
+
 @mcp_router.put("/records/{answer_id}")
 def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Depends(mcp_auth)):
     """更新一条回答记录（整条数据的所有字段均可操作，不按归属限制）。
@@ -1311,6 +1318,175 @@ def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Dep
             .filter(m.Citation.answer_id == rec.id).all()
         ]
         return d
+
+
+@mcp_router.post("/records/share-collect")
+def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_auth)):
+    """从公开分享页采集问答与信源、截整页图，并更新已有记录或新建记录。
+
+    - answer_id 模式：处理后台已创建的占位记录；记录没有分享链接时立即终止。
+      可附带 prompt_id，把记录确认归属到正确提问。
+    - share_url + prompt_id 模式：新建记录；相同品牌和分享链接已存在时复用原记录。
+    """
+    ctx.ensure("records")
+    from urllib.parse import urlparse
+
+    def platform_from_url(url: str) -> str:
+        host = (urlparse(url).hostname or "").lower()
+        for code, token in (
+            ("doubao", "doubao.com"), ("deepseek", "deepseek.com"),
+            ("kimi", "kimi.com"), ("qwen", "qianwen.com"),
+            ("qwen", "qianwen.my.cn"), ("yuanbao", "yuanbao.tencent.com"),
+        ):
+            if host == token or host.endswith("." + token):
+                return code
+        return "share"
+
+    with _traced(ctx, "record_share_collect", "records", "share_collect",
+                 {"answer_id": payload.answer_id, "prompt_id": payload.prompt_id,
+                  "share_url": payload.share_url}) as box:
+        rec = None
+        prompt = None
+        mode = "existing_record" if payload.answer_id else "new_record"
+        if payload.answer_id:
+            rec = ctx.db.get(m.AnswerRecord, payload.answer_id)
+            if not rec:
+                raise HTTPException(404, "回答记录不存在")
+            url = (rec.share_url or "").strip()
+            if not url:
+                raise HTTPException(400, "share_url_missing：该回答记录没有分享链接，已终止")
+            prompt_id = payload.prompt_id or (rec.prompt_id or "")
+            if prompt_id:
+                prompt = ctx.db.get(m.Prompt, prompt_id)
+                if not prompt or prompt.brand_id != rec.brand_id:
+                    raise HTTPException(422, "prompt_id 无效或与该记录不在同一品牌")
+            brand = ctx.db.get(m.Brand, rec.brand_id)
+            if not brand:
+                raise HTTPException(404, "记录所属品牌不存在")
+            platform_code = payload.platform_code.strip() or (rec.platform_code or "")
+        else:
+            url = (payload.share_url or "").strip()
+            prompt_id = (payload.prompt_id or "").strip()
+            if not url:
+                raise HTTPException(422, "answer_id 和 share_url 至少提供一个")
+            if not prompt_id:
+                raise HTTPException(422, "新建分享链接记录时必须提供 prompt_id")
+            prompt = ctx.db.get(m.Prompt, prompt_id)
+            if not prompt:
+                raise HTTPException(404, "提问不存在（prompt_id 无效）")
+            brand = ctx.db.get(m.Brand, prompt.brand_id)
+            if not brand or brand.deleted_at is not None:
+                raise HTTPException(404, "提问所属品牌不存在")
+            rec = ctx.db.query(m.AnswerRecord).filter(
+                m.AnswerRecord.brand_id == brand.id,
+                m.AnswerRecord.share_url == url,
+            ).order_by(m.AnswerRecord.collected_at.desc()).first()
+            if rec:
+                mode = "existing_share_url"
+            platform_code = payload.platform_code.strip() or platform_from_url(url)
+
+        from ..collector_http import _is_share_url
+        if not _is_share_url(url, platform_code):
+            raise HTTPException(422, "分享链接不是可采集的公开地址")
+
+        lock_key = rec.id if rec else f"share:{brand.id}:{url}"
+        lock = lock_for(lock_key)
+        if not lock.acquire(timeout=30):
+            raise HTTPException(429, "该分享链接已有采集任务在执行，请稍后重试")
+        tmp_name = f"share_collect_{uuid.uuid4().hex}.png"
+        tmp_shot = SHOT_DIR / tmp_name
+        try:
+            shot = share_shot_capture(url, tmp_shot)
+        finally:
+            lock.release()
+
+        text = (shot.get("text") or "").strip()
+        if len(text) < 50:
+            tmp_shot.unlink(missing_ok=True)
+            reason = shot.get("reason") or "未提取到有效问答正文"
+            raise HTTPException(502, f"分享页采集失败：{reason}")
+
+        stored_citation_count = (
+            ctx.db.query(m.Citation).filter(m.Citation.answer_id == rec.id).count()
+            if rec else 0
+        )
+        citations = []
+        seen = set()
+        share_host = (urlparse(url).hostname or "").lower()
+        for link in shot.get("links") or []:
+            link = str(link or "").strip()
+            try:
+                parsed = urlparse(link)
+            except ValueError:
+                continue
+            if parsed.scheme not in ("http", "https"):
+                continue
+            host = (parsed.hostname or "").lower()
+            if not host or host == share_host or link == url:
+                continue
+            key = link.split("#", 1)[0]
+            if key in seen:
+                continue
+            seen.add(key)
+            citations.append(collector.Citation(domain=host[:200], url=link[:1000], title=host[:500]))
+            if len(citations) >= collector.MAX_CITATIONS:
+                break
+
+        citations_replaced = False
+        if rec is None:
+            raw = collector.RawAnswer(answer_text=text, citations=citations, share_url=url)
+            rec = collector.write_answer(
+                ctx.db, brand, prompt, raw, platform_code or "share",
+                surface="mcp", extra={"run_id": f"mcp-share-{uuid.uuid4().hex[:12]}"},
+            )
+            citations_replaced = bool(citations)
+        else:
+            rec.answer_text = text
+            rec.share_url = url
+            rec.platform_code = platform_code or rec.platform_code or "share"
+            rec.surface = "mcp"
+            if prompt is not None:
+                rec.prompt_id = prompt.id
+                rec.query_str = prompt.query_str
+            rec.raw = dict(rec.raw or {}) | {"fetched_from_share": True, "collect_mode": "mcp"}
+            # 信源只做增量升级：只有新提取数量更多时才整体替换，避免少量结果覆盖原列表。
+            if len(citations) > stored_citation_count:
+                ctx.db.query(m.Citation).filter(m.Citation.answer_id == rec.id).delete()
+                for c in citations:
+                    ctx.db.add(m.Citation(
+                        answer_id=rec.id, domain=c.domain, url=c.url, title=c.title,
+                    ))
+                citations_replaced = True
+
+        screenshot_ok = bool(shot.get("ok"))
+        if screenshot_ok:
+            final_shot = SHOT_DIR / f"{rec.id}.png"
+            final_shot.parent.mkdir(parents=True, exist_ok=True)
+            tmp_shot.replace(final_shot)
+            rec.share_thumb = f"{SHOT_URL_PREFIX}{rec.id}/share-shot.png"
+        else:
+            tmp_shot.unlink(missing_ok=True)
+        rec.surface = "mcp"
+        ctx.db.commit()
+        box["count"] = 1
+        d = _record_row(rec)
+        d["citations"] = [
+            _row(x) for x in ctx.db.query(m.Citation)
+            .filter(m.Citation.answer_id == rec.id).all()
+        ]
+        return {
+            "ok": True,
+            "mode": mode,
+            "record": d,
+            "answer_chars": len(text),
+            "citation_count": len(citations),
+            "stored_citation_count": (
+                len(citations) if citations_replaced else stored_citation_count
+            ),
+            "citations_replaced": citations_replaced,
+            "screenshot_ok": screenshot_ok,
+            "screenshot_error": "" if screenshot_ok else (shot.get("reason") or ""),
+        }
 
 
 @mcp_router.delete("/records/{answer_id}")

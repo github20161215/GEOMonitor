@@ -513,6 +513,36 @@ def answerbit_record_share_shot(answer_id: str) -> dict:
     return _request("POST", f"/records/{answer_id}/share-shot")
 
 
+@mcp.tool()
+def answerbit_record_share_collect(
+    answer_id: str = "",
+    prompt_id: str = "",
+    share_url: str = "",
+    platform_code: str = "",
+) -> dict:
+    """从公开分享链接采集问答正文、信源并截分享页整页图。
+
+    模式一：只传 answer_id，处理后台已创建的分享记录。
+      - 记录没有 share_url 时立即终止，不新建、不修改、不截图；
+      - 可附带 prompt_id，确认并修正该记录归属的真实提问。
+    模式二：传 prompt_id + share_url，新建回答记录。
+      - 相同品牌和分享链接已存在时，自动更新已有记录，避免重复。
+    信源按增量升级：新提取数量大于已入库数量时才整体替换，否则保留原列表。
+    只自动生成分享页整页截图；问答对话长图仍由用户在后台手动生成。
+    一次调用可能耗时 10~30 秒，客户端超时建议 ≥60 秒。
+    """
+    body = {}
+    for key, value in (
+        ("answer_id", answer_id), ("prompt_id", prompt_id),
+        ("share_url", share_url), ("platform_code", platform_code),
+    ):
+        if value:
+            body[key] = value
+    if not body.get("answer_id") and not body.get("share_url"):
+        raise ValueError("answer_id 和 share_url 至少提供一个")
+    return _request("POST", "/records/share-collect", body=body)
+
+
 # --------------------------------------------------------------------------
 # 采集规则（只读查看，MCP 无修改权限）
 # --------------------------------------------------------------------------
@@ -520,7 +550,11 @@ def answerbit_record_share_shot(answer_id: str) -> dict:
 def answerbit_collect_rule_get(admin_id: str = "") -> dict:
     """查看采集规则（只读，MCP 无修改权限）。
 
-    采集只记录 5 项：问答正文、分享链接、信源、标题、平台。
+    分配采集：问答正文、分享链接、信源。
+    AI采集 / 单条AI抓取：问答正文为主；接口返回分享链接或信源时一并采集。
+    MCP分享链接采集：从分享页提取问答和可用信源，并额外保存分享页整页截图。
+    问答对话长图不自动生成，由用户按需手动一键生成。
+    标题与平台是所有记录的结构字段。
     旧的每管理员采集参数、当天跳过开关、自定义备注已全部删除；admin_id 仅保留兼容，忽略。
     """
     return _request("GET", "/collect-rules")

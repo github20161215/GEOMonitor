@@ -1691,6 +1691,7 @@ def put_article_format(brand_id: str, payload: ArticleFormatUpdate,
 class ShareRecordCreate(BaseModel):
     brand_id: str
     share_url: str
+    prompt_id: str = ""
     platform_code: str = ""
     query_str: str = ""
     note: str = ""
@@ -1729,11 +1730,33 @@ def create_share_record(payload: ShareRecordCreate, db: Session = Depends(get_db
     url = payload.share_url.strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(400, "分享链接需以 http(s):// 开头")
+    prompt = None
+    if payload.prompt_id.strip():
+        prompt = db.get(m.Prompt, payload.prompt_id.strip())
+        if not prompt or prompt.brand_id != payload.brand_id:
+            raise HTTPException(400, "所选提问不存在或不属于当前品牌")
+    platform_code = (payload.platform_code or "").strip()
+    if not platform_code or platform_code == "share":
+        host = (_url_host(url) or "").lower()
+        for code, token in (
+            ("doubao", "doubao.com"), ("deepseek", "deepseek.com"),
+            ("kimi", "kimi.com"), ("qwen", "qianwen.com"),
+            ("qwen", "qianwen.my.cn"), ("yuanbao", "yuanbao.tencent.com"),
+            ("chatgpt", "chatgpt.com"), ("chatgpt", "openai.com"),
+            ("gemini", "gemini.google.com"), ("claude", "claude.ai"),
+            ("perplexity", "perplexity.ai"),
+        ):
+            if host == token or host.endswith("." + token):
+                platform_code = code
+                break
+    platform_code = platform_code or "share"
+    query_str = prompt.query_str if prompt else (payload.query_str or "").strip()
     me = get_current_admin()
     rec = m.AnswerRecord(
-        id=_new_id(), brand_id=payload.brand_id, prompt_id=None,
-        platform_code=(payload.platform_code or "share").strip(),
-        query_str=(payload.query_str or "").strip(),
+        id=_new_id(), brand_id=payload.brand_id,
+        prompt_id=(prompt.id if prompt else None),
+        platform_code=platform_code,
+        query_str=query_str,
         answer_text="", rank=0, sentiment="neutral", mentioned=False,
         share_url=url, share_thumb=_fetch_share_thumb(url),
         surface="", collected_at=now_cn(),
@@ -1748,7 +1771,8 @@ def create_share_record(payload: ShareRecordCreate, db: Session = Depends(get_db
     return {"ok": True, "record": {
         "id": rec.id, "brand_id": rec.brand_id, "platform_code": rec.platform_code,
         "share_url": rec.share_url, "share_thumb": rec.share_thumb,
-        "query_str": rec.query_str, "collected_at": now_cn().strftime("%Y-%m-%d %H:%M"),
+        "prompt_id": rec.prompt_id, "query_str": rec.query_str,
+        "collected_at": now_cn().strftime("%Y-%m-%d %H:%M"),
     }}
 
 
@@ -1783,6 +1807,37 @@ def update_share_thumb(answer_id: str, payload: ShareThumbUpdate, db: Session = 
 class ShareUrlUpdate(BaseModel):
     share_url: str = ""
     fetch_thumb: bool = True
+
+
+class RecordPromptUpdate(BaseModel):
+    prompt_id: str = ""
+
+
+@router.patch("/records/{answer_id}/prompt")
+def update_record_prompt(answer_id: str, payload: RecordPromptUpdate,
+                         db: Session = Depends(get_db)):
+    """修改分享记录关联的提问；prompt_id 为空表示取消关联。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    prompt_id = (payload.prompt_id or "").strip()
+    prompt = None
+    if prompt_id:
+        prompt = db.get(m.Prompt, prompt_id)
+        if not prompt or prompt.brand_id != rec.brand_id:
+            raise HTTPException(400, "所选提问不存在或不属于当前品牌")
+    old_prompt_id = rec.prompt_id or ""
+    rec.prompt_id = prompt.id if prompt else None
+    rec.query_str = prompt.query_str if prompt else ""
+    if prompt:
+        collector.apply_query_owner(rec, prompt)
+    _audit(db, "修改记录关联提问", "record", rec.id,
+           {"old_prompt_id": old_prompt_id, "new_prompt_id": rec.prompt_id or ""})
+    db.commit()
+    return {
+        "ok": True, "id": rec.id, "prompt_id": rec.prompt_id or "",
+        "query_str": rec.query_str or "",
+    }
 
 
 @router.patch("/records/{answer_id}/share-url")
