@@ -1,19 +1,31 @@
 ---
 name: answerbit-geo
 description: 通过 MCP 操作 AnswerBit GEO 平台（GEO 监测后台）的风格画像、知识库、内容管理、回答记录、核验标准、商品卡（商品GEO）六个模块。用户提到 AnswerBit / Answerbit GEO / GEO 后台、风格画像、素材/知识库、内容管理/文章、回答记录/大模型回答、核验标准、商品卡/商品GEO/店铺曝光，或要求"把这些内容存到我的账号下"时使用。所有调用必须携带 MCP 令牌；新建数据会自动归属令牌对应的管理员。
+whenToUse: 用户要操作 GEO 监测后台的数据（风格画像、知识库素材、内容文章、回答记录、核验标准、商品卡），或询问商品卡/店铺曝光/不含商品卡等商品GEO 指标时。
+user-invocable: true
 ---
 
 # AnswerBit GEO 操作技能
 
-本技能把 WorkBuddy 接到 AnswerBit GEO 后台的 MCP 服务（server 名 `answerbit-geo`）。
+本技能把 DeepSeek Harness 接到 AnswerBit GEO 的**远程 MCP 服务**（Streamable HTTP：
+`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，39 个工具），不需要本机 Python 进程。
 MCP 工具只能碰六个模块：**风格画像 / 知识库 / 内容管理 / 回答记录 / 核验标准 / 商品卡**。
+
+> **工具名**：本技能里的工具名是简写，实际调用要带 MCP 前缀，形如
+> `mcp__answerbit-geo__answerbit_ping`、`mcp__answerbit-geo__answerbit_product_card_stats`。
+>
+> **服务未就绪时**：先确认工具列表里有没有 `mcp__answerbit-geo__*`；没有说明 MCP 服务没加载，
+> 检查 `~/.dsh/profiles/desktop/cordis.patch.yml` 里的 `mcp-answerbit-geo` 条目：
+> `transport` 必须是 `streamable-http`，`url` 必须是 `https://geo.zs-sy.com/mcp`，
+> `headers.Authorization` 必须是 `Bearer <abmcp_ 令牌>`（远程模式下不再读 `ANSWERBIT_*` 环境变量）。
+> 改完要重启 DSH 才生效。
 
 ## 前置检查（每次会话第一次调用前）
 
 1. 先调 `answerbit_ping`：
    - 确认返回 `ok=true`，记下 `admin.username`（数据将归属这个管理员）与 `modules`（可操作模块）。
-   - 若报 401：令牌缺失/停用/过期，提示用户到后台「管理员管理 → 对应管理员行的 Skill 接入」重新生成，并把新令牌写进
-     `ANSWERBIT_MCP_TOKEN` 环境变量。**不要**在对话里反复索要令牌明文，也不要猜测。
+   - 若报 401：令牌缺失/停用/过期，提示用户到后台「管理员管理 → 对应管理员行的 Skill 接入」重新生成，
+     并把新令牌写进 `cordis.patch.yml` 的 `headers.Authorization`。**不要**在对话里反复索要令牌明文，也不要猜测。
    - 若 `modules` 里没有用户要用的模块：说明该令牌所属管理员没有对应栏目权限，
      让管理员在「管理员管理」里勾选栏目后重新生成令牌。
 2. 再调 `answerbit_meta`（可带 `brand_id`）拿到 `brands / platforms / groups / prompts`。
@@ -85,32 +97,29 @@ MCP 工具只能碰六个模块：**风格画像 / 知识库 / 内容管理 / �
 ### 4. 回答记录（`answerbit_record_*`）
 
 - 列表：`answerbit_record_list(brand_id, platform="", prompt_id="", start="YYYY-MM-DD",
-  end="YYYY-MM-DD", mentioned=None)`，返回含 `mentions` 明细。
-- 详情：`answerbit_record_get(answer_id)`，含完整正文、提及、引用信源。
+  end="YYYY-MM-DD")`，返回问答正文、分享链接、信源、标题、平台。
+- 详情：`answerbit_record_get(answer_id)`，含完整正文、引用信源。
 - 导入：`answerbit_record_import(prompt_id, answer_text, platform_code="manual",
   citations=[{domain,url,title}], collected_at="")`
-  - 服务端会用与采集器一致的口径解析品牌提及并重算指标，**导入前确认 prompt_id 正确**。
+  - 与采集器一致，只写原始字段，不做品牌提及/情感/准确率打标；**导入前确认 prompt_id 正确**。
   - 回答记录是监测数据，默认只读；只有用户明确要求"导入一条回答"时才用导入工具。
 - 更新：`answerbit_record_update(answer_id, answer_text="", answer_html="", platform_code="",
   collected_at="", prompt_id="", citations=None, share_url="", share_thumb="",
   profile_id="", login_state="", region="", proxy_id="", model_version="",
-  surface="", parser_version="", target_evidence="", target_accuracy_evidence="")`
+  surface="", parser_version="", positive_rate=None, accuracy_rate=None)`
   —— 只传要改的字段，其余留空不动。**整条记录的所有字段均可操作，不按归属限制。**
-  - `answer_text` 变更时服务端按采集器同口径**重新解析品牌提及**（排名/提及/情感）并重算指标，
-    情感判定状态重置为未判定；`citations` 传数组即整体替换引用信源；`prompt_id` 只能迁到同品牌提问。
+  - `answer_text` 变更时只更新正文，不重新打标；`citations` 传数组即整体替换引用信源；`prompt_id` 只能迁到同品牌提问。
   - `share_url` / `share_thumb`：补填分享链接与截图地址；补填 `share_url` 后如需重新截图
     生成缩略图，再调 `answerbit_record_share_shot`。
   - `answer_html` / `profile_id` / `login_state` / `region` / `proxy_id` / `model_version`：
     回答 HTML 与采集通道元数据，可直接补填（如 API 导入的三条记录补 profile/login_state/region）。
   - `surface`（采集通道：api / browser / demo / mcp，其他值 422）、`parser_version`（解析器版本，如 "1"）：
     同样可直接补填/修改。
-  - `target_evidence` / `target_accuracy_evidence`（2026-11-05 起）：目标品牌提及的判定依据
-    **分开存两个字段**——`evidence` 只放**正负面情况**（正面点/负面点 + 程度），`accuracy_evidence`
-    只放**准确性情况**（与事实/知识库口径的核对结论）。不要把两类内容混进一个字段；
-    传空串清空对应字段，都不传则不动提及。诊断弹框按此分「正负面情况」「准确性情况」两块展示。
+  - `positive_rate`（正面情况）和 `accuracy_rate`（准确）：均为 0~100 的百分率，
+    数据库类型为 `DOUBLE`，`NULL` 表示未判定；服务端保留两位小数。
   - 改动前先 `record_get` 拿现值给用户确认。
 - 删除：`answerbit_record_delete(answer_id)` —— **高风险**，会一并删除该回答的
-  品牌提及、引用信源与商品卡快照（含本地截图文件）并重算品牌指标；删除前必须向用户说明
+  引用信源与商品卡快照（含本地截图文件）；删除前必须向用户说明
   影响范围并取得明确确认。有回答记录权限的令牌即可操作。
 - 重截分享页截图：`answerbit_record_share_shot(answer_id)` —— 为有分享链接的回答重新生成
   整页截图（豆包/千问/DeepSeek 分享页需浏览器渲染，只能无头截图）。
@@ -118,30 +127,14 @@ MCP 工具只能碰六个模块：**风格画像 / 知识库 / 内容管理 / �
   - 记录没有 `share_url` 返回 400；分享页打不开/被拦截返回 502，**已有截图与 share_thumb 不受影响**。
   - 成功返回 `share_thumb`（后台地址）与 `image_url`（MCP 令牌 Bearer 头可 GET 的图片地址）；
     服务端会做正文有效性判定（正文采样 <200 字按拦截页处理，不落盘）。
-- 重跑情感打标：`answerbit_record_relabel(answer_id, overwrite_evidence=False)` —— 同步调用打标模型（1~3 秒/条），
-  返回 `sentiment`（positive/negative/mixed/neutral）、`sentiment_judged` 与 `evidence`（写入后的正负面情况）。
-  - **通常不需要手动调用**：采集入库、导入、改文、分享链接补填都会自动打标；
-    只在自动打标失败或怀疑判定不准时用它强制重判。
-  - 2026-11-05 起打标模型同时给出判定理由（正面点/负面点 + 原话摘录），
-    **默认只补进「空」的 `evidence`**，不覆盖人工/MCP 写过的内容，也从不写 `accuracy_evidence`。
-  - `overwrite_evidence=True`：用模型理由**覆盖**旧 `evidence`（人工核对过的内容会被替换），
-    仅在明确要求"重判并按 AI 理由重写"时使用；`accuracy_evidence` 任何情况都不覆盖。
-  - 记录没有正文返回 400；品牌未配置「AI 情感打标」模型返回 400。
+### 4.1 采集规则（MCP 只读，2026-11-07 起固定 5 项）
 
-### 4.1 AI 采集规则 / 自定义采集规则（MCP 只读，2026-11-05）
+采集只记录：**问答正文、分享链接、信源、标题、平台**。
 
-每管理员 × 平台一套采集参数（表 `collect_rule_configs`）：**数值 0 = 跟随平台默认**；
-规则按「分配采集分享创建人」应用：谁创建的分享，采集时就用谁的参数。
-
-- **查看（2026-11-05 重新开放，只读）**：`answerbit_collect_rule_get(admin_id="")`
-  返回三块：`custom_rules`（自定义采集规则 = 本人名下补充要求文本 remark，数值参数不输出）、
-  `global_rules`（AI 采集规则全局说明 7 条）、`platforms`（豆包/千问/元宝等待参数的
-  平台默认值 + 当前管理员生效值）。超管令牌可传 `admin_id` 查看别人的；普通令牌只看自己的（403）。
-- **修改回收**：`answerbit_collect_rule_set` 与后端 PUT `/api/mcp/collect-rules` 仍为回收状态
-  （不存在）。规则只能通过后台「回答记录 → ⚙ 自定义采集规则」按钮编辑：
-  普通管理员只能改自己名下的（改他人 403）；超管可在弹窗里切换管理员代改；
-  范围 min_wait_secs 0~180 秒 / stable_secs 0~60 秒 / min_answer_chars 0~5000 字；
-  修改写入操作日志（audit_logs）。
+- 旧的「每管理员 × 平台参数」「当天跳过开关」「自定义备注」「平台生效值」等规则已全部删除。
+- 后台「采集规则」弹窗和 MCP `answerbit_collect_rule_get()` 都只返回这 5 条只读说明；
+  没有修改入口，`admin_id` 仅保留兼容参数，会被忽略。
+- 等待、稳定窗、最小字数等运行参数只保留代码内置默认值，不再由管理员配置。
 
 ### 5. 核验标准与参考格式（`answerbit_verification_*` / `answerbit_article_format_*`）
 
@@ -157,7 +150,7 @@ MCP 工具只能碰六个模块：**风格画像 / 知识库 / 内容管理 / �
 - 核验标准是生文评分标准（E-E-A-T、百分制目标 90+），AI 生文按「执行人」自己那套执行；
   参考格式是文章交付格式底线。权限对应后台「品牌与竞品」栏目。
 
-### 6. 商品卡（`answerbit_product_card_*`）
+### 7. 商品卡（`answerbit_product_card_*`）
 
 对应后台「商品 GEO」栏目（权限 key `products`），三层结构：**提问分组 → 商品卡 → 商品 → 店铺**。
 

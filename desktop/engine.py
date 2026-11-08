@@ -581,11 +581,37 @@ class Engine:
                     if needed_set is not None and not needed_set:
                         self.log("  全部目标平台已有成功回答，跳过本条")
 
+                    reported_ok: set[str] = set()
+                    last_status = ""
+
+                    def add_result(result: dict) -> None:
+                        """一个平台完成就立刻回传，避免其它平台卡住时已抓正文丢失。"""
+                        nonlocal last_status
+                        results.append(result)
+                        code = result.get("platform") or ""
+                        with self._lock:
+                            self._phase = "reporting"
+                        self._set_channel_status(
+                            pid, code, result.get("status") or "failed",
+                            result.get("error") or "",
+                        )
+                        try:
+                            resp = remote.report_prompt(run_id, pid, [result])
+                            reported_ok.add(code)
+                            last_status = resp.get("prompt_status") or "failed"
+                            self.log(
+                                f"  已回传 {code}：{last_status} · "
+                                f"入库 {resp.get('records', 0)} 条"
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self.log(f"  回传 {code} 失败：{exc}")
+                            self._error = str(exc)
+
                     for p in platforms:
                         code = p.get("code") or ""
                         name = p.get("name") or code
                         if needed_set is not None and code not in needed_set:
-                            results.append({"platform": code, "status": "skipped",
+                            add_result({"platform": code, "status": "skipped",
                                             "error": "已有成功回答，补采略过"})
                             if needed_set:
                                 self.log(f"  跳过 {name}：已有成功回答，补采略过")
@@ -595,11 +621,11 @@ class Engine:
                             reason = "用户手动停止"
                             break
                         if not p.get("chat_url"):
-                            results.append({"platform": code, "status": "skipped",
+                            add_result({"platform": code, "status": "skipped",
                                             "error": "平台未配置对话页地址 chat_url"})
                             continue
                         if code in skip_batch:
-                            results.append({"platform": code, "status": "failed",
+                            add_result({"platform": code, "status": "failed",
                                             "error": skip_batch[code]})
                             self.log(f"  跳过 {name}：{skip_batch[code]}")
                             continue
@@ -614,9 +640,11 @@ class Engine:
                                 phase_cb=lambda name, _pid=pid: self._set_phase(_pid, name),
                             )
                             first[code] = False
-                            results.append({
+                            add_result({
                                 "platform": code, "status": "success",
-                                "answer_text": text, "links": links, "error": "",
+                                "answer_text": text, "links": links,
+                                "share_url": getattr(self._collector, "last_share_url", ""),
+                                "error": "",
                                 # False = 等到总超时按当前内容返回，服务端标记补采
                                 "complete": bool(getattr(self._collector, "last_complete", True)),
                                 # stream = 网络层判定生成结束；dom = 正文稳定判稳；timeout = 总超时
@@ -629,7 +657,7 @@ class Engine:
                                    else "（未确认生成完成，已要求补采）")
                             )
                         except CaptchaError as exc:
-                            results.append({"platform": code, "status": "failed",
+                            add_result({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})
                             self.log(f"  ⚠ {name} 触发风控：{exc}")
                             cooldown = self._collector.record_risk_hit(code)
@@ -647,7 +675,7 @@ class Engine:
                                 contexts.pop(code, None)
                                 pages.pop(code, None)
                         except QuotaExceededError as exc:
-                            results.append({"platform": code, "status": "failed",
+                            add_result({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})
                             skip_batch[code] = "账号额度不足：本批跳过该平台"
                             self.log(f"  ⚠ {name} 额度不足：{exc}")
@@ -666,7 +694,7 @@ class Engine:
                             # flag 只是提示：真实页面校验失败时立即摘掉，UI 会显示“去登录”
                             self._collector.clear_login_flag(code)
                             skip_batch[code] = "登录失效：本批已跳过该平台"
-                            results.append({"platform": code, "status": "failed",
+                            add_result({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})
                             self.log(f"  ⚠ {name} 登录态失效：{exc}")
                             self.log("  登录失效：已跳过该平台，继续其他平台")
@@ -678,14 +706,14 @@ class Engine:
                                 contexts.pop(code, None)
                                 pages.pop(code, None)
                         except PageInitTimeout as exc:
-                            results.append({"platform": code, "status": "failed",
+                            add_result({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})
                             self.log(f"  ⚠ {name} 页面初始化超时：{exc}")
                             aborted = True
                             reason = str(exc)
                             break
                         except Exception as exc:  # noqa: BLE001
-                            results.append({"platform": code, "status": "failed",
+                            add_result({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})
                             self.log(f"  ✗ {name}：{str(exc)[:160]}")
                         if self._stop_event.wait(random.uniform(2.0, 6.0)):
@@ -693,26 +721,27 @@ class Engine:
                             reason = "用户手动停止"
                             break
 
-                    # 每条提问无论成败都回传，服务端统一解析并记录
-                    with self._lock:
-                        self._phase = "reporting"
-                    for result in results:
-                        self._set_channel_status(
-                            pid, result.get("platform") or "",
-                            result.get("status") or "failed",
-                            result.get("error") or "",
-                        )
-                    try:
-                        resp = remote.report_prompt(run_id, pid, results)
-                        self.log(f"  已回传：{resp.get('prompt_status')} · 入库 {resp.get('records', 0)} 条")
+                    # 逐平台已回传；这里只补传失败的平台，并落最终状态
+                    pending = [r for r in results
+                               if (r.get("platform") or "") not in reported_ok]
+                    if pending:
+                        try:
+                            resp = remote.report_prompt(run_id, pid, pending)
+                            last_status = resp.get("prompt_status") or last_status
+                            self.log(
+                                f"  补回传 {len(pending)} 个平台：{last_status} · "
+                                f"入库 {resp.get('records', 0)} 条"
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            self.log(f"  回传失败：{exc}")
+                            self._error = str(exc)
+                            last_status = "failed"
+                    if last_status:
                         with self._lock:
                             if self._batch is not None:
                                 pr = dict(self._batch.get("prompt_results") or {})
-                                pr[pid] = resp.get("prompt_status") or "failed"
+                                pr[pid] = last_status
                                 self._batch["prompt_results"] = pr
-                    except Exception as exc:  # noqa: BLE001
-                        self.log(f"  回传失败：{exc}")
-                        self._error = str(exc)
                     self._sync_logs()
 
                     with self._lock:

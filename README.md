@@ -67,14 +67,13 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8088
 
 包含：
 
-- 品牌概览：提及率 / 平均排名 / 曝光分数、品牌趋势、竞品对比、分组表现、引用域名与文章
-- 用户提问：分组卡片、模型标签、提及率/排名/趋势、提问详情抽屉
-- 洞察分析：核心表现、交叉诊断（平台 × 时间热力图）、信源与内容、回答证据
-- 大模型回答记录：平台筛选、回答卡片、完整回答/品牌提及/引用信源抽屉
+- 品牌与竞品：品牌空间、竞品管理
+- 用户提问：分组卡片、模型标签、提问详情
+- 大模型回答记录：正文、分享链接、引用信源；不再展示提及/排名/情感/准确率等打标指标
 - 内容管理：文章统计、筛选、详情、新建/编辑文章
 - 素材库：文件列表、解析状态
-- 商品 GEO：商品卡触发率、本品牌占比、曝光流向（提问分组 → 商品卡 → 商品 → 店铺）、同框竞品
-- 团队视图、计量中心、品牌管理、大模型监控配置、团队日志
+- 商品 GEO：商品卡曝光流向（提问分组 → 商品卡 → 商品 → 店铺）、同框竞品
+- 问题中心、报告中心、操作日志、采集设置
 - Answerbit agent：基于当前 MySQL 数据的对话分析
 
 前端文件：
@@ -107,8 +106,8 @@ mysql -u root -p -P 3306 -h 127.0.0.1 --default-character-set=utf8mb4 < backend\
 | GET   | `/api/brands`                          | 品牌列表（含竞品）              |
 | GET   | `/api/brands/{id}`                     | 品牌详情                   |
 | GET   | `/api/prompt-groups?brand_id=...`      | 提问分组                   |
-| GET   | `/api/prompts?brand_id=...`            | 用户提问（含标签）              |
-| GET   | `/api/records?brand_id=...`            | 大模型回答记录（含提及与引用）        |
+| GET   | `/api/prompts?brand_id=...`            | 用户提问（基础信息与标签）           |
+| GET   | `/api/records?brand_id=...`            | 大模型回答记录（正文/分享链接/引用）     |
 | GET   | `/api/articles?brand_id=...`           | 内容管理                   |
 | GET   | `/api/materials?brand_id=...`          | 素材库                    |
 | GET   | `/api/product-cards?brand_id=...`      | 商品 GEO                 |
@@ -126,14 +125,14 @@ mysql -u root -p -P 3306 -h 127.0.0.1 --default-character-set=utf8mb4 < backend\
 - 组织：`teams`、`users`、`team_members`
 - 品牌：`brands`、`competitors`、`brand_platform_configs`
 - 提问：`prompt_groups`、`prompts`、`prompt_tags`、`prompt_tag_rel`
-- 监测：`answer_records`、`answer_mentions`、`citations`
-- 指标：`metric_daily`、`domain_ranks`
+- 监测：`answer_records`、`citations`；`answer_mentions`、`metric_daily` 为历史打标/指标表，保留数据但不再写入新打标
+- 引用：`domain_ranks`
 - 内容：`articles`、`article_prompts`、`article_tags`、`materials`
 - 商品：`products`、`stores`、`product_cards`
 - 交付：`issues`、`reports`
 - 治理：`audit_logs`、`billing_plans`、`subscriptions`、`credit_ledger`
 
-字段命名与前端接口保持一致（如 `exposure`、`avg_rank`、`score`、`ref_count`、`query_str`、`title_name` 等），便于前端直接对接。
+字段命名与前端接口保持一致（如 `ref_count`、`query_str`、`title_name` 等）；历史打标列（`rank`、`mentioned`、`sentiment`、`exposure`、`avg_rank`、`score`）保留在库中，但不再对外展示或生成。
 
 ## 桌面采集组件
 
@@ -148,12 +147,14 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 ## MCP / Skill 接入
 
 后台「MCP 接入」页可为每个管理员生成访问令牌（可设有效期、可停用/删除），
-WorkBuddy 通过 `mcp_server/answerbit_mcp.py` 调用，可操作四个模块：
+WorkBuddy 通过 `mcp_server/answerbit_mcp.py` 调用，可按令牌权限操作以下模块：
 
 - 风格画像 `style_profiles`
 - 知识库（素材）`materials`
 - 内容管理（文章）`articles`
 - 回答记录 `answer_records`
+- 核验标准 / 参考格式
+- 商品卡（商品 GEO）
 
 通过令牌新建的数据会写入 `owner_admin_id / owner_admin_name`，归属令牌对应的管理员；
 每次调用写入 `mcp_operation_logs`，后台可按管理员/模块/状态分页查看。

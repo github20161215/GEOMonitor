@@ -1,22 +1,13 @@
 """数据采集器骨架。
 
-现状说明
+采集规则
 --------
-本项目目前**没有真实采集管线**，库里的数据来自 `crawl/api/*.json` 快照 + `seed.py` 仿造。
-本模块把采集入口搭好：平台适配器可插拔，先提供 DemoAdapter 保证链路可跑，
-真实平台（豆包/元宝/DeepSeek…）按同一接口补 Adapter 即可接入。
+只记录 5 项：问答正文、分享链接、信源、标题（query_str）、平台。
+不解析品牌提及/排名/情感/准确率，不写 AnswerMention，不做任何自动打标。
 
-设计原则（针对上一轮发现的"432 条双源矛盾"）
-----------------------------------------------
-旧 seed 的毛病：`answer_records.mentioned` 和 `answer_mentions` 分开造，互相打架。
-新规矩：**品牌提及的判定只做一次**（得到 mentions 明细），
-然后 `answer_records.mentioned / rank / sentiment` 一律从这份明细**推导**写库：
-
-    mentioned = 明细里存在 is_target=True 的行
-    rank      = 该行的 rank
-    sentiment = 该行的 sentiment
-
-这样两个表永远自洽，`/api/meta/quality` 的 consistency 检查永远通过。
+设计原则
+--------
+平台适配器只负责拿到原始回答、引用与分享链接；写库统一交给 ``write_answer()``。
 
 用法
 ----
@@ -25,7 +16,7 @@
     python -m app.collector run --limit 5        # 每平台只采 5 条提问
     python -m app.collector adapters             # 列出可用适配器
 
-写完后自动触发 metrics 重算（metric_daily / prompts / groups 全部刷新）。
+写完后只落库原始字段，不再触发任何打标/指标重算。
 """
 
 from __future__ import annotations
@@ -48,7 +39,6 @@ from sqlalchemy.orm import Session
 from . import failures
 from . import models as m
 from .database import SessionLocal
-from .recompute import run as recompute_all
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("collector")
@@ -57,25 +47,10 @@ log = logging.getLogger("collector")
 MAX_CITATIONS = 3
 # 解析器版本（9.28）：解析逻辑升级时递增，配合原始物料落盘可离线重解析
 PARSER_VERSION = "1"
-# write_answer(extra=...) 允许写入的 answer_records 通道元数据列（白名单）
-_META_FIELDS = {
-    "login_state", "profile_id", "proxy_id", "model_version", "region",
-    "run_id", "parser_version", "raw_html_path", "screenshot_path",
-}
-
 
 # --------------------------------------------------------------------------
 # 数据结构
 # --------------------------------------------------------------------------
-@dataclass
-class Mention:
-    """一个品牌在某条回答里的出现情况。"""
-    brand_name: str
-    rank: int          # 1 开始；0 表示只出现但无序（不参与排名统计）
-    is_target: bool
-    sentiment: str = "neutral"
-
-
 @dataclass
 class Citation:
     domain: str
@@ -85,21 +60,21 @@ class Citation:
 
 @dataclass
 class RawAnswer:
-    """适配器从平台抓回的原始回答（解析后的结构化结果）。"""
+    """适配器从平台抓回的原始回答：正文、信源、分享链接。"""
     answer_text: str
     answer_html: str = ""
-    mentions: list[Mention] = field(default_factory=list)
     citations: list[Citation] = field(default_factory=list)
+    share_url: str = ""
 
 
 # --------------------------------------------------------------------------
 # 适配器
 # --------------------------------------------------------------------------
 class PlatformAdapter(ABC):
-    """平台适配器：给定提问，返回解析好的回答。
+    """平台适配器：给定提问，返回回答正文、信源和分享链接。
 
     实现真实平台时注意：
-      - 把"是否提及某品牌 / 排到第几"的判定集中在这里，输出 mentions 列表
+      - 采集规则只要求 answer_text / citations / share_url，不要解析提及/排名/情感
       - 不要绕过 RawAnswer 自己写库
       - 网络失败抛异常即可，外层会记 audit 并继续下一条
     """
@@ -139,43 +114,10 @@ def _names_of(name: str, alias: str | None) -> list[str]:
     return sorted(set(out), key=len, reverse=True)
 
 
-def parse_mentions(text: str, brand: "m.Brand", competitors: list["m.Competitor"]) -> list[Mention]:
-    """从回答正文里解析品牌出现情况。
-
-    规则：
-      - 每个品牌取其名称与别名，找正文中最早出现的位置
-      - 按位置升序给 rank（1 开始），未出现的品牌不入列
-      - 目标品牌的行标 is_target=True
-    这样 rank 表示"回答里被提到的先后顺序"，与 metrics 的口径一致。
-    """
-    if not text:
-        return []
-    low = text.lower()
-    hits: list[tuple[int, str, bool]] = []
-    candidates = [(brand.brand_name, brand.alias, True)]
-    candidates += [(c.name, c.alias, False) for c in competitors]
-
-    for name, alias, is_target in candidates:
-        pos = -1
-        for cand in _names_of(name, alias):
-            idx = low.find(cand.lower())
-            if idx >= 0 and (pos < 0 or idx < pos):
-                pos = idx
-        if pos >= 0:
-            hits.append((pos, name, is_target))
-
-    hits.sort(key=lambda x: x[0])
-    return [
-        Mention(brand_name=name, rank=i, is_target=is_target, sentiment="neutral")
-        for i, (_, name, is_target) in enumerate(hits, start=1)
-    ]
-
-
 class DemoAdapter(PlatformAdapter):
     """演示适配器：不访问网络，按确定规则生成回答。
 
-    用途：跑通"采集 → 写库 → 重算 → 前端展示"整条链路。
-    规则与 seed.py 类似但**判定单源**：先掷骰子决定品牌顺序，再由顺序推导 mentions。
+    仅用于跑通采集 → 写库链路，不生成任何品牌提及/排名/情感打标。
     """
     code = "demo"
     name = "演示采集（本地生成）"
@@ -193,7 +135,7 @@ class DemoAdapter(PlatformAdapter):
 
     def fetch_answer(self, prompt: m.Prompt, brand: m.Brand, competitors: list[m.Competitor]) -> RawAnswer:
         pool = [brand.brand_name] + [c.name for c in competitors]
-        # 洗牌得到本次回答的品牌顺位（排名 = 洗牌后的位置）
+        # 洗牌只决定演示回答里品牌出现的顺序，不写入排名
         order = pool[:]
         self._rnd.shuffle(order)
 
@@ -203,12 +145,8 @@ class DemoAdapter(PlatformAdapter):
             lines.append(f"{i}. {name}：口碑稳定，{('适合' if i == 1 else '亦可考虑')}关注。")
         answer_text = f"针对「{prompt.query_str}」，" + "\n".join(lines)
 
-        mentions = [
-            Mention(brand_name=name, rank=i, is_target=(name == brand.brand_name), sentiment="neutral")
-            for i, name in enumerate(mentioned, start=1)
-        ]
         citations = self._fake_citations()
-        return RawAnswer(answer_text=answer_text, mentions=mentions, citations=citations)
+        return RawAnswer(answer_text=answer_text, citations=citations)
 
     def _fake_citations(self) -> list[Citation]:
         domains = ["www.mengniu.com.cn", "zhihu.com", "baijiahao.baidu.com", "sohu.com", "163.com"]
@@ -296,16 +234,14 @@ def write_answer(db: Session, brand: m.Brand, prompt: m.Prompt, raw: RawAnswer,
                  platform: str, collected_at: datetime | None = None,
                  surface: str = "", extra: dict | None = None,
                  is_complete: bool = True) -> m.AnswerRecord:
-    """把一条 RawAnswer 落库。mentioned/rank/sentiment 从 mentions 推导，保证双源一致。
+    """把一条回答落库。
 
-    surface:     采集通道标识（api/browser/demo），API/浏览器口径分离与校准用（9.28）；
-    extra:       通道元数据，key 限 _META_FIELDS 白名单（run_id/model_version/截图路径等）；
-    is_complete: False 表示采集超时/疑似截断，不计入「当天已成功」，下次连接自动补采。
+    只存问答正文、分享链接、信源、标题（query_str）、平台。
+    不写品牌提及/排名/情感/准确率，不创建 AnswerMention。
+    surface/extra 仅为兼容旧调用保留，采集链路不再写入。
     """
     now = collected_at or now_cn()
     rec_id = _make_id(int(now.timestamp() * 1000), random.randint(0, 9999))
-
-    target_mention = next((x for x in raw.mentions if x.is_target), None)
     rec = m.AnswerRecord(
         id=rec_id,
         brand_id=brand.id,
@@ -313,32 +249,22 @@ def write_answer(db: Session, brand: m.Brand, prompt: m.Prompt, raw: RawAnswer,
         platform_code=platform,
         query_str=prompt.query_str,
         answer_text=raw.answer_text,
-        answer_html=raw.answer_html,
-        rank=float(target_mention.rank) if target_mention else 0.0,
-        sentiment=target_mention.sentiment if target_mention else "neutral",
-        mentioned=target_mention is not None,
-        score=0.0,  # score 属于聚合指标，由 recompute 统一算，单条记录不存
+        answer_html="",
+        # 历史打标列仍为 NOT NULL，写中性默认值占位；不再产生任何打标含义
+        rank=0.0,
+        sentiment="neutral",
+        mentioned=False,
+        score=0.0,
         sample_count=1,
         collected_at=now,
-        raw={"adapter": raw.__class__.__module__, "mention_count": len(raw.mentions)},
-        surface=(surface or "")[:16],
+        raw={},
+        surface="",
         is_complete=bool(is_complete),
+        share_url=(raw.share_url or "").strip()[:1000],
     )
-    for k, v in (extra or {}).items():
-        if k in _META_FIELDS and v is not None:
-            setattr(rec, k, v if isinstance(v, str) else str(v))
-    apply_query_owner(rec, prompt)  # query 是谁的，回答就归谁
+    apply_query_owner(rec, prompt)
     db.add(rec)
     db.flush()
-
-    for mn in raw.mentions:
-        db.add(m.AnswerMention(
-            answer_id=rec_id,
-            brand_name=mn.brand_name,
-            is_target=mn.is_target,
-            rank=float(mn.rank),
-            sentiment=mn.sentiment,
-        ))
     for ci in raw.citations:
         db.add(m.Citation(
             answer_id=rec_id,
@@ -449,7 +375,7 @@ def run_collection(
     ad = get_adapter(adapter or platform, db)
     run_id = uuid.uuid4().hex[:16]
     t0 = now_cn()
-    new_sen: list[tuple[str, str]] = []  # (brand_id, answer_id)：落库后异步情感打标
+    collected_brand_ids: set[str] = set()
     stats = {"records": 0, "citations": 0, "prompts": 0, "skipped_platforms": 0, "errors": 0,
              "last_error": "", "errors_by_type": {}, "hard_stop": "", "run_id": run_id,
              "details": []}  # 每条提问的采集明细（9.58 采集详情弹框）
@@ -554,12 +480,8 @@ def run_collection(
                     "time": t_q.isoformat(), "cost": round(time.time() - c0, 1),
                 })
                 if not dry_run:
-                    rec = write_answer(
-                        db, brand, p, raw, platform,
-                        surface=getattr(ad, "surface", ""),
-                        extra={"run_id": run_id, **(ad.meta() if hasattr(ad, "meta") else {})},
-                    )
-                    new_sen.append((brand.id, rec.id))
+                    rec = write_answer(db, brand, p, raw, platform)
+                    collected_brand_ids.add(brand.id)
                     stats["citations"] += len(raw.citations)
                     stats["records"] += 1
             if stats["hard_stop"]:
@@ -574,17 +496,6 @@ def run_collection(
                 "采集完成：平台=%s 提问=%s 新增回答=%s 引用=%s",
                 platform, stats["prompts"], stats["records"], stats["citations"],
             )
-            # 写完立刻重算，前端数值立即可见
-            log.info("触发指标重算 ...")
-            recompute_all()
-            # 品牌评价设置启用时，后台线程对新入库回答打情感标（失败不影响采集）
-            if new_sen and not stats["hard_stop"]:
-                from . import sentiment as sen_svc
-                grouped: dict[str, list[str]] = {}
-                for bid, rid in new_sen:
-                    grouped.setdefault(bid, []).append(rid)
-                for bid, ids in grouped.items():
-                    sen_svc.label_records_async(bid, ids)
     except Exception:
         db.rollback()
         raise
@@ -595,7 +506,7 @@ def run_collection(
             pass
         # 采集批次明细（9.57）：非 dry-run 都落一条，让「有效回答」能对上账
         try:
-            brand_ids = sorted({bid for bid, _ in new_sen}) or (
+            brand_ids = sorted(collected_brand_ids) or (
                 [brand_id] if brand_id else []
             )
             db.add(m.CollectionRun(
@@ -637,7 +548,6 @@ def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: st
     _ensure_adapters()
     db = SessionLocal()
     run_id = uuid.uuid4().hex[:16]
-    new_sen: list[tuple[str, str]] = []  # (brand_id, answer_id)：落库后异步情感打标
     stats = {"records": 0, "citations": 0, "platforms": [], "skipped_platforms": 0, "errors": 0,
              "last_error": "", "errors_by_type": {}, "hard_stop": "", "run_id": run_id}
     try:
@@ -737,12 +647,7 @@ def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: st
                     continue
                 _run_row(platform, 1, 0, 1, 0, ebt, "", t_p, fail_detail)
                 continue
-            rec = write_answer(
-                db, brand, p, raw, platform,
-                surface=getattr(ad, "surface", ""),
-                extra={"run_id": run_id, **(ad.meta() if hasattr(ad, "meta") else {})},
-            )
-            new_sen.append((brand.id, rec.id))
+            rec = write_answer(db, brand, p, raw, platform)
             stats["citations"] += len(raw.citations)
             stats["records"] += 1
             stats["platforms"].append(platform)
@@ -750,27 +655,12 @@ def run_single_prompt(prompt_id: str, adapter: str, log_fn=None, profile_dir: st
                      detail={"prompt": (p.query_str or "")[:120], "prompt_id": p.id,
                              "status": "success", "error": "",
                              "time": t_p.isoformat(), "cost": round(time.time() - t0, 1)})
-            hits = "、".join(
-                f"{x.brand_name}(第{x.rank}名{'·我' if x.is_target else ''})"
-                for x in (raw.mentions or [])
-            ) or "未提及任何品牌"
-            _log(f"  ✓ {platform}：回答 {len(raw.answer_text)} 字 · 引用 {len(raw.citations)} 条 · 命中：{hits}（耗时 {time.time() - t0:.0f}s）")
-            _log(f"  ✓ {platform}：已入库（回答记录 + 提及明细 + 引用）")
+            _log(f"  ✓ {platform}：回答 {len(raw.answer_text)} 字 · 引用 {len(raw.citations)} 条（耗时 {time.time() - t0:.0f}s）")
+            _log(f"  ✓ {platform}：已入库（回答记录 + 引用）")
         db.commit()
         _log(f"落库完成：成功 {stats['records']} 个平台 · 失败 {stats['errors']} · 跳过 {stats['skipped_platforms']}")
         if stats["records"]:
             log.info("单条采集完成：adapter=%s 新增=%s 引用=%s 平台=%s", adapter, stats["records"], stats["citations"], stats["platforms"])
-            _log("触发指标重算 ...")
-            recompute_all()
-            _log("指标已重算")
-            # 品牌评价设置启用时，后台线程对新入库回答打情感标（失败不影响采集）
-            if new_sen and not stats["hard_stop"]:
-                from . import sentiment as sen_svc
-                grouped: dict[str, list[str]] = {}
-                for bid, rid in new_sen:
-                    grouped.setdefault(bid, []).append(rid)
-                for bid, ids in grouped.items():
-                    sen_svc.label_records_async(bid, ids)
     except Exception:
         db.rollback()
         raise
@@ -849,11 +739,7 @@ def run_curiosity_probe(brand_id: str, adapter: str, log_fn=None) -> dict:
                 continue
             stats["answers"] += 1
             stats["platforms"].append(platform)
-            hits = parse_mentions(raw.answer_text, brand, competitors)
-            _log(
-                f"  ✓ {platform}：回答 {len(raw.answer_text)} 字 · "
-                f"{'命中品牌 ' + '、'.join(x.brand_name for x in hits) if hits else '未提及品牌'} · 不入库"
-            )
+            _log(f"  ✓ {platform}：回答 {len(raw.answer_text)} 字 · 不入库")
         q.used_count = (q.used_count or 0) + 1
         q.last_used_at = now_cn().isoformat()
         db.commit()

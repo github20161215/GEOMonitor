@@ -37,7 +37,6 @@ from sqlalchemy.orm import Session
 from .. import collector
 from .. import models as m
 from ..database import get_db
-from ..recompute import run as recompute_run
 from .. import vs_standard as vs
 from ..timeutil import now_cn
 from .auth_admin import get_current_admin, guard
@@ -47,7 +46,9 @@ from fastapi.responses import FileResponse
 log = logging.getLogger(__name__)
 
 # 允许通过 MCP 操作的模块（与后台栏目 key 一致；brand = 核验标准）
-MCP_MODULES = ("styleProfiles", "knowledge", "articles", "records", "products", "brand")
+MCP_MODULES = (
+    "styleProfiles", "knowledge", "articles", "records", "products", "brand",
+)
 MODULE_LABELS = {
     "styleProfiles": "风格画像",
     "knowledge": "知识库",
@@ -77,6 +78,15 @@ def _new_id() -> str:
 
 def _row(obj) -> dict:
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
+
+
+def _record_row(obj) -> dict:
+    """回答记录输出：不返回已废弃的打标字段。"""
+    d = _row(obj)
+    for key in ("rank", "mentioned", "sentiment", "sentiment_judged",
+                "sentiment_score", "score", "sample_count"):
+        d.pop(key, None)
+    return d
 
 
 def _client_ip(request: Request) -> str:
@@ -262,6 +272,12 @@ def ping(ctx: McpContext = Depends(mcp_auth)):
             "module_labels": {k: MODULE_LABELS[k] for k in modules},
             "server_time": now_cn().isoformat(),
         }
+
+
+@mcp_router.get("/auth-check")
+def auth_check(ctx: McpContext = Depends(mcp_auth)):
+    """Remote MCP gateway token check; intentionally does not write an operation log."""
+    return {"ok": True, "admin_id": ctx.admin.id, "admin_name": ctx.admin.username}
 
 
 @mcp_router.get("/meta")
@@ -714,55 +730,154 @@ def delete_material(material_id: str, ctx: McpContext = Depends(mcp_auth)):
 # ------------------------------- 采集规则（只读） -------------------------------
 @mcp_router.get("/collect-rules")
 def mcp_get_collect_rules(admin_id: int = 0, ctx: McpContext = Depends(mcp_auth)):
-    """查看采集规则（只读，MCP 无修改权限）。
-
-    - custom_rules：自定义采集规则（本人名下，仅补充要求 remark 文本；数值参数在后台设置）；
-      超管可传 admin_id 查看其他管理员的，普通令牌只看自己的。
-    - global_rules + platforms：AI 采集规则——全局规则说明（7 条）与浏览器通道各平台
-      等待参数（平台默认值 + 当前管理员生效值）。
-    """
-    from .. import collect_rules as cr
-    from ..collector_browser import PLATFORM_SELECTORS
+    """查看采集规则（只读）：问答正文、分享链接、信源、标题、平台。"""
+    from ..collect_rules import COLLECT_RULES
     with _traced(ctx, "collect_rules_get", "collect", "get", {"admin_id": admin_id}) as box:
-        me = ctx.admin
-        target_id = int(admin_id or 0) or me.id
-        if target_id != me.id and not ctx.is_super:
-            raise HTTPException(403, "只有超级管理员可以查看其他管理员的采集规则")
-        target = ctx.db.get(m.AdminUser, target_id)
-        if not target:
-            raise HTTPException(404, f"管理员不存在：{target_id}")
-        pmap = {p.code: p.name for p in ctx.db.query(m.Platform).all()}
-        plats = []
-        for code in ("doubao", "deepseek", "qwen", "yuanbao"):
-            sel = PLATFORM_SELECTORS.get(code) or {}
-            plats.append({
-                "code": code,
-                "name": pmap.get(code, code),
-                "min_wait_secs": sel.get("min_wait_secs", 0),
-                "stable_secs": float(sel.get("stable_secs") or 2.5),
-                "min_answer_chars": sel.get("min_answer_chars", 0),
-            })
-        # 生效值 = 本人自定义规则覆盖（通用 '*'），无覆盖用平台默认
-        rmap = cr.rules_for(ctx.db, target_id)
-        _uni = rmap.get(cr.UNIVERSAL_CODE)
-        for p in plats:
-            r = rmap.get(p["code"]) or _uni
-            p["overridden"] = bool(r)
-            p["eff_min_wait_secs"] = float(r.min_wait_secs) if r and r.min_wait_secs else p["min_wait_secs"]
-            p["eff_stable_secs"] = float(r.stable_secs) if r and r.stable_secs else p["stable_secs"]
-            p["eff_min_answer_chars"] = int(r.min_answer_chars) if r and r.min_answer_chars else p["min_answer_chars"]
-            p["eff_skip_today"] = bool(r.skip_today) if r else True
-        # 自定义采集规则只输出补充要求文本
-        custom = [{"remark": (r.remark or "").replace("\\n", "\n")}
-                  for r in ctx.db.query(m.CollectRuleConfig)
-                  .filter(m.CollectRuleConfig.owner_admin_id == target_id)
-                  .order_by(m.CollectRuleConfig.platform_code.asc()).all()]
         box["count"] = 1
-        box["target_admin"] = target_id
-        return {"admin_id": target_id, "admin_name": target.username,
-                "is_super": ctx.is_super,
-                "custom_rules": custom,
-                "global_rules": cr.GLOBAL_RULES, "platforms": plats}
+        return {"rules": COLLECT_RULES}
+
+
+# ------------------------------- AI判定（指标定义） -------------------------------
+class MetricDefIn(BaseModel):
+    brand_id: str
+    admin_id: int = 0
+    name: str
+    definition: str = ""
+    target: str = ""
+    sort_order: int = 0
+
+
+class MetricDefPatch(BaseModel):
+    name: Optional[str] = None
+    definition: Optional[str] = None
+    target: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+@mcp_router.get("/metric-defs")
+def list_metric_defs(
+    brand_id: str,
+    admin_id: int = 0,
+    page: int = 1,
+    page_size: int = 20,
+    ctx: McpContext = Depends(mcp_auth),
+):
+    """分页查看后台「AI判定」中的指标定义（按品牌 + 管理员隔离）。"""
+    ctx.ensure("metricDefs")
+    with _traced(ctx, "metric_def_list", "metricDefs", "list",
+                 {"brand_id": brand_id, "admin_id": admin_id, "page": page}) as box:
+        _brand_check(ctx.db, brand_id)
+        target = int(admin_id or 0) if ctx.is_super else ctx.admin.id
+        target = target or ctx.admin.id
+        if not ctx.db.get(m.AdminUser, target):
+            raise HTTPException(404, f"管理员不存在：{target}")
+        query = ctx.db.query(m.MetricDef).filter(
+            m.MetricDef.brand_id == brand_id,
+            m.MetricDef.owner_admin_id == target,
+        ).order_by(m.MetricDef.sort_order.asc(), m.MetricDef.created_at.asc())
+        items, total, page, page_size = _paginate(query, page, page_size)
+        rows = [_row(x) for x in items]
+        box["count"] = len(rows)
+        data = _paged(rows, total, page, page_size)
+        data["admin_id"] = target
+        return data
+
+
+@mcp_router.get("/metric-defs/{def_id}")
+def get_metric_def(def_id: str, ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("metricDefs")
+    with _traced(ctx, "metric_def_get", "metricDefs", "get", {"id": def_id}) as box:
+        x = ctx.db.get(m.MetricDef, def_id)
+        if not x:
+            raise HTTPException(404, "指标定义不存在")
+        ctx.ensure_write(x)
+        box["count"] = 1
+        return _row(x)
+
+
+@mcp_router.post("/metric-defs")
+def create_metric_def(payload: MetricDefIn, ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("metricDefs")
+    with _traced(ctx, "metric_def_create", "metricDefs", "create",
+                 payload.model_dump()) as box:
+        _brand_check(ctx.db, payload.brand_id)
+        owner = int(payload.admin_id or 0) if ctx.is_super else ctx.admin.id
+        owner = owner or ctx.admin.id
+        if not ctx.db.get(m.AdminUser, owner):
+            raise HTTPException(404, f"管理员不存在：{owner}")
+        name = (payload.name or "").strip()
+        if not name:
+            raise HTTPException(422, "指标名称不能为空")
+        dup = ctx.db.query(m.MetricDef).filter(
+            m.MetricDef.brand_id == payload.brand_id,
+            m.MetricDef.owner_admin_id == owner,
+            m.MetricDef.name == name,
+        ).first()
+        if dup:
+            raise HTTPException(409, f"同名指标已存在：{name}")
+        x = m.MetricDef(
+            id=_new_id(),
+            brand_id=payload.brand_id,
+            owner_admin_id=owner,
+            name=name,
+            definition=payload.definition,
+            target=payload.target,
+            sort_order=payload.sort_order,
+            created_at=now_cn(),
+            updated_at=now_cn(),
+        )
+        ctx.db.add(x)
+        ctx.db.commit()
+        box["count"] = 1
+        return _row(x)
+
+
+@mcp_router.put("/metric-defs/{def_id}")
+def update_metric_def(def_id: str, payload: MetricDefPatch,
+                      ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("metricDefs")
+    with _traced(ctx, "metric_def_update", "metricDefs", "update",
+                 {"id": def_id, **payload.model_dump(exclude_unset=True)}) as box:
+        x = ctx.db.get(m.MetricDef, def_id)
+        if not x:
+            raise HTTPException(404, "指标定义不存在")
+        ctx.ensure_write(x)
+        if x.owner_admin_id is None:
+            x.owner_admin_id = ctx.admin.id
+        data = payload.model_dump(exclude_unset=True)
+        if "name" in data:
+            name = (data["name"] or "").strip()
+            if not name:
+                raise HTTPException(422, "指标名称不能为空")
+            dup = ctx.db.query(m.MetricDef).filter(
+                m.MetricDef.brand_id == x.brand_id,
+                m.MetricDef.owner_admin_id == x.owner_admin_id,
+                m.MetricDef.name == name,
+                m.MetricDef.id != x.id,
+            ).first()
+            if dup:
+                raise HTTPException(409, f"同名指标已存在：{name}")
+            data["name"] = name
+        for key, value in data.items():
+            setattr(x, key, value)
+        x.updated_at = now_cn()
+        ctx.db.commit()
+        box["count"] = 1
+        return _row(x)
+
+
+@mcp_router.delete("/metric-defs/{def_id}")
+def delete_metric_def(def_id: str, ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("metricDefs")
+    with _traced(ctx, "metric_def_delete", "metricDefs", "delete", {"id": def_id}) as box:
+        x = ctx.db.get(m.MetricDef, def_id)
+        if not x:
+            raise HTTPException(404, "指标定义不存在")
+        ctx.ensure_write(x)
+        ctx.db.delete(x)
+        ctx.db.commit()
+        box["count"] = 1
+        return {"ok": True, "id": def_id}
 
 
 # ------------------------------- 内容管理（文章） -------------------------------
@@ -947,7 +1062,6 @@ def list_records(
     prompt_id: str = "",
     start: str = "",
     end: str = "",
-    mentioned: Optional[bool] = None,
     owner: str = "",
     page: int = 1,
     page_size: int = 20,
@@ -964,8 +1078,6 @@ def list_records(
             query = query.filter(m.AnswerRecord.platform_code == platform)
         if prompt_id:
             query = query.filter(m.AnswerRecord.prompt_id == prompt_id)
-        if mentioned is not None:
-            query = query.filter(m.AnswerRecord.mentioned.is_(bool(mentioned)))
         if start:
             try:
                 from datetime import datetime
@@ -988,11 +1100,7 @@ def list_records(
             query.order_by(m.AnswerRecord.collected_at.desc()), page, page_size)
         rows = []
         for rec in items:
-            d = _row(rec)
-            d["mentions"] = [
-                _row(x) for x in ctx.db.query(m.AnswerMention)
-                .filter(m.AnswerMention.answer_id == rec.id).all()
-            ]
+            d = _record_row(rec)
             rows.append(d)
         box["count"] = len(rows)
         return _paged(rows, total, page, page_size)
@@ -1005,11 +1113,7 @@ def get_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
-        d = _row(rec)
-        d["mentions"] = [
-            _row(x) for x in ctx.db.query(m.AnswerMention)
-            .filter(m.AnswerMention.answer_id == answer_id).all()
-        ]
+        d = _record_row(rec)
         d["citations"] = [
             _row(x) for x in ctx.db.query(m.Citation)
             .filter(m.Citation.answer_id == answer_id).all()
@@ -1020,9 +1124,9 @@ def get_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
 
 @mcp_router.post("/records/import")
 def import_record(payload: RecordImportIn, ctx: McpContext = Depends(mcp_auth)):
-    """把一条外部 AI 回答导入回答记录（按品牌提及解析后写库并重算指标）。
+    """把一条外部 AI 回答导入回答记录。
 
-    口径与采集器完全一致（collector.parse_mentions / write_answer），
+    与采集器一致，只写正文/分享链接/信源/标题/平台，不做打标。
     surface 记为 mcp，归属跟随提问（query）创建人：query 是谁的，回答就归谁。
     """
     ctx.ensure("records")
@@ -1038,8 +1142,6 @@ def import_record(payload: RecordImportIn, ctx: McpContext = Depends(mcp_auth)):
         text = (payload.answer_text or "").strip()
         if not text:
             raise HTTPException(422, "answer_text 不能为空")
-        competitors = ctx.db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
-        mentions = collector.parse_mentions(text, brand, competitors)
         citations = []
         for c in (payload.citations or []):
             if not isinstance(c, dict):
@@ -1061,7 +1163,7 @@ def import_record(payload: RecordImportIn, ctx: McpContext = Depends(mcp_auth)):
                 collected_at = datetime.fromisoformat(payload.collected_at.replace("Z", "+00:00")).replace(tzinfo=None)
             except ValueError:
                 raise HTTPException(422, "collected_at 需为 ISO 时间，如 2026-11-03T10:00:00")
-        raw = collector.RawAnswer(answer_text=text, mentions=mentions, citations=citations)
+        raw = collector.RawAnswer(answer_text=text, citations=citations)
         rec = collector.write_answer(
             ctx.db, brand, prompt, raw,
             payload.platform_code or "manual",
@@ -1072,22 +1174,7 @@ def import_record(payload: RecordImportIn, ctx: McpContext = Depends(mcp_auth)):
         # 归属跟随提问（query）创建人：query 是谁的，回答就归谁（write_answer 内已设置）
         ctx.db.commit()
         box["count"] = 1
-        try:
-            # 只重算本品牌：全量重算会随数据量增长拖慢单次导入（原实现 run() 无参 = 全库）
-            recompute_run(brand_id=brand.id)
-        except Exception as exc:  # noqa: BLE001 - 指标重算失败不回滚已入库的回答
-            log.warning("MCP 导入后指标重算失败（brand=%s）：%s", brand.id, exc)
-        # 补填也自动打标：与 AI 采集同一链路（异步后台线程，失败不影响导入）
-        try:
-            from .. import sentiment as sen_svc
-            sen_svc.label_records_async(brand.id, [rec.id])
-        except Exception as exc:  # noqa: BLE001
-            log.warning("MCP 导入后情感打标失败（brand=%s）：%s", brand.id, exc)
-        d = _row(rec)
-        d["mentions"] = [
-            _row(x) for x in ctx.db.query(m.AnswerMention)
-            .filter(m.AnswerMention.answer_id == rec.id).all()
-        ]
+        d = _record_row(rec)
         return d
 
 
@@ -1108,17 +1195,15 @@ class RecordUpdateIn(BaseModel):
     model_version: Optional[str] = None
     surface: Optional[str] = None        # 采集通道：api | browser | demo | mcp | ""（历史数据）
     parser_version: Optional[str] = None  # 解析器版本（如 "1"）
-    # ---- 目标品牌提及的判定依据（2026-11-05：正负面情况与准确性情况分开存）----
-    target_evidence: Optional[str] = None           # 正负面情况 → 目标提及 evidence
-    target_accuracy_evidence: Optional[str] = None  # 准确性情况 → 目标提及 accuracy_evidence
+    positive_rate: Optional[float] = None  # 正面情况百分率 0~100
+    accuracy_rate: Optional[float] = None   # 准确百分率 0~100
 
 
 @mcp_router.put("/records/{answer_id}")
 def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Depends(mcp_auth)):
     """更新一条回答记录（整条数据的所有字段均可操作，不按归属限制）。
 
-    - answer_text：变更时按采集器同口径重新解析品牌提及（排名/提及/情感）并重算指标，
-      情感判定状态重置为未判定；
+    - answer_text：只更新正文，不重新打标；
     - citations：传数组即整体替换（[{domain,url,title}]）；不传保持不变；
     - platform_code / collected_at / prompt_id：可选修改（prompt 只能同品牌内迁移）；
     - share_url / share_thumb / answer_html / profile_id / login_state / region /
@@ -1179,31 +1264,12 @@ def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Dep
             rec.answer_html = str(payload.answer_html)
             box["answer_html"] = True
 
-        text_changed = False
         if payload.answer_text is not None:
             text = (payload.answer_text or "").strip()
             if not text:
                 raise HTTPException(422, "answer_text 不能为空（不要这条记录请直接删除）")
-            if text != (rec.answer_text or ""):
-                rec.answer_text = text
-                text_changed = True
+            rec.answer_text = text
 
-        if text_changed:
-            competitors = ctx.db.query(m.Competitor).filter(
-                m.Competitor.brand_id == brand.id).all()
-            mentions = collector.parse_mentions(rec.answer_text, brand, competitors)
-            ctx.db.query(m.AnswerMention).filter(
-                m.AnswerMention.answer_id == rec.id).delete()
-            target = next((x for x in mentions if x.is_target), None)
-            for mn in mentions:
-                ctx.db.add(m.AnswerMention(
-                    answer_id=rec.id, brand_name=mn.brand_name, is_target=mn.is_target,
-                    rank=float(mn.rank), sentiment=mn.sentiment))
-            rec.rank = float(target.rank) if target else 0.0
-            rec.sentiment = target.sentiment if target else "neutral"
-            rec.sentiment_judged = False  # 正文变了，旧的情感判定作废
-            rec.mentioned = bool(target)  # 目标品牌提及标志（指标按此字段统计）
-            rec.raw = dict(rec.raw or {}) | {"mention_count": len(mentions), "updated_via": "mcp"}
 
         if payload.citations is not None:
             ctx.db.query(m.Citation).filter(m.Citation.answer_id == rec.id).delete()
@@ -1224,42 +1290,22 @@ def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Dep
                 n_cite += 1
             box["citations"] = n_cite
 
-        # 目标品牌提及的判定依据：正负面情况（evidence）与准确性情况（accuracy_evidence）
-        # 分开存，传 "" 清空对应字段；两个字段都不传则不动提及。
-        if payload.target_evidence is not None or payload.target_accuracy_evidence is not None:
-            tgt = (ctx.db.query(m.AnswerMention)
-                   .filter(m.AnswerMention.answer_id == rec.id,
-                           m.AnswerMention.is_target.is_(True))
-                   .first())
-            if tgt is None:
-                raise HTTPException(422, "该记录没有目标品牌提及，无法写判定依据")
-            if payload.target_evidence is not None:
-                tgt.evidence = str(payload.target_evidence).strip()
-                box["target_evidence"] = True
-            if payload.target_accuracy_evidence is not None:
-                tgt.accuracy_evidence = str(payload.target_accuracy_evidence).strip()
-                box["target_accuracy_evidence"] = True
+        for field in ("positive_rate", "accuracy_rate"):
+            value = getattr(payload, field)
+            if value is None:
+                continue
+            try:
+                rate = round(float(value), 2)
+            except (TypeError, ValueError):
+                raise HTTPException(422, f"{field} 必须是 0~100 的数字")
+            if rate < 0 or rate > 100:
+                raise HTTPException(422, f"{field} 必须在 0~100 之间")
+            setattr(rec, field, rate)
+            box[field] = rate
 
         ctx.db.flush()
         box["count"] = 1
-        try:
-            # 只重算本品牌：全量重算会随数据量增长拖慢单次调用（run() 无参 = 全库）
-            recompute_run(brand_id=brand.id)
-        except Exception as exc:  # noqa: BLE001 - 指标重算失败不回滚已保存的修改
-            log.warning("MCP 更新回答后指标重算失败（brand=%s）：%s", brand.id, exc)
-        if text_changed:
-            ctx.db.commit()  # 先落库重置结果：否则异步打标线程先写、本事务后提交会把判定覆盖回未判定
-            # 改文重置情感后立即重新打标（异步后台线程，失败不影响更新）
-            try:
-                from .. import sentiment as sen_svc
-                sen_svc.label_records_async(brand.id, [rec.id])
-            except Exception as exc:  # noqa: BLE001
-                log.warning("MCP 改文后情感打标失败（brand=%s）：%s", brand.id, exc)
-        d = _row(rec)
-        d["mentions"] = [
-            _row(x) for x in ctx.db.query(m.AnswerMention)
-            .filter(m.AnswerMention.answer_id == rec.id).all()
-        ]
+        d = _record_row(rec)
         d["citations"] = [
             _row(x) for x in ctx.db.query(m.Citation)
             .filter(m.Citation.answer_id == rec.id).all()
@@ -1271,16 +1317,13 @@ def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Dep
 def delete_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
     """删除一条回答记录（有 records 模块权限的令牌即可操作，不按归属限制）。
 
-    会一并删除该回答的品牌提及、引用信源与商品卡快照，然后重算该品牌指标。
+    会一并删除该回答的引用信源与商品卡快照。
     """
     ctx.ensure("records")
     with _traced(ctx, "record_delete", "records", "delete", {"id": answer_id}) as box:
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
-        brand_id = rec.brand_id
-        mention_n = ctx.db.query(m.AnswerMention).filter(
-            m.AnswerMention.answer_id == answer_id).delete()
         cite_n = ctx.db.query(m.Citation).filter(
             m.Citation.answer_id == answer_id).delete()
         card_n = ctx.db.query(m.ProductCard).filter(
@@ -1294,54 +1337,8 @@ def delete_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
         except Exception as exc:  # noqa: BLE001
             log.warning("级联删除记录截图失败 id=%s: %s", answer_id, exc)
         box["count"] = 1
-        try:
-            recompute_run(brand_id=brand_id)
-        except Exception as exc:  # noqa: BLE001 - 指标重算失败不回滚已删除的数据
-            log.warning("MCP 删除回答后指标重算失败（brand=%s）：%s", brand_id, exc)
         return {"ok": True, "id": answer_id,
-                "removed": {"mentions": mention_n, "citations": cite_n,
-                            "product_cards": card_n}}
-
-
-class RelabelIn(BaseModel):
-    overwrite_evidence: bool = False   # True = 用模型理由覆盖旧的正负面证据（默认只补空）
-
-
-@mcp_router.post("/records/{answer_id}/relabel")
-def mcp_relabel_record(answer_id: str, body: RelabelIn | None = None,
-                       ctx: McpContext = Depends(mcp_auth)):
-    """手动重跑 AI 情感打标（同步调用打标模型，约 1~3 秒/条）。
-
-    用途：补填/改文后的自动打标失败、或怀疑判定不准时强制重判。
-    采集与补填/改文链路本身已自动打标，非必要不用调。
-    overwrite_evidence=true 时用模型给出的正负面理由覆盖旧 evidence；默认只补空的 evidence，
-    不覆盖人工核对过的内容。accuracy_evidence 永不被覆盖。
-    """
-    ctx.ensure("records")
-    overwrite = bool(body.overwrite_evidence) if body else False
-    with _traced(ctx, "record_relabel", "records", "relabel", {"id": answer_id}) as box:
-        rec = ctx.db.get(m.AnswerRecord, answer_id)
-        if not rec:
-            raise HTTPException(404, "回答记录不存在")
-        if not (rec.answer_text or "").strip():
-            raise HTTPException(400, "该记录还没有回答正文，无法判定情感")
-        from .. import sentiment as sen_svc
-        stats = sen_svc.label_answer_records(rec.brand_id, [rec.id],
-                                            overwrite_evidence=overwrite)
-        if not stats.get("processed"):
-            raise HTTPException(400, "情感打标模型未配置或未启用，请先在「AI 情感打标」里配置")
-        # label_answer_records 用自建会话：先结束本会话事务再过期缓存，否则快照读回旧值
-        ctx.db.commit()
-        ctx.db.expire(rec)
-        box["count"] = 1
-        tgt = (ctx.db.query(m.AnswerMention)
-               .filter(m.AnswerMention.answer_id == rec.id,
-                       m.AnswerMention.is_target.is_(True)).first())
-        return {"ok": True, "answer_id": rec.id, "sentiment": rec.sentiment,
-                "sentiment_judged": bool(rec.sentiment_judged),
-                "overwrite_evidence": overwrite,
-                "evidence": (tgt.evidence or "") if tgt is not None else "",
-                "stats": {k: stats.get(k) for k in ("processed", "changed", "failed")}}
+                "removed": {"citations": cite_n, "product_cards": card_n}}
 
 
 @mcp_router.post("/records/{answer_id}/share-shot")

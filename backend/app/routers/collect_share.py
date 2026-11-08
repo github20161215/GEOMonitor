@@ -58,8 +58,6 @@ _STOP_EVENTS: dict[str, threading.Event] = {}
 _LOGIN_JOBS: dict[str, dict] = {}
 _LOGIN_EVENTS: dict[str, threading.Event] = {}
 
-from ..collect_rules import apply_rule_selectors, rule_admin_id, rules_for, skip_disabled_all
-
 log = logging.getLogger("collect_share")
 
 
@@ -581,9 +579,6 @@ def _desktop_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) ->
     for p in plats:
         ec = cfgs.get(p["code"]) or {}
         selectors = merge_platform_selectors(p["code"], ec.get("selectors"))
-        _rule_owner = rule_admin_id(db, s.created_by)
-        if _rule_owner:
-            selectors = apply_rule_selectors(db, _rule_owner, p["code"], selectors)
         interval = (
             ec.get("desktop_interval")
             or ec.get("interval")
@@ -671,6 +666,7 @@ class DesktopPlatformResult(BaseModel):
     status: str = "failed"          # success | failed | skipped
     answer_text: str = ""
     links: list[str] = []
+    share_url: str = ""
     error: str = ""
     # 采集器是否确认「生成完成」；False = 等到总超时按当前内容返回，需要补采
     complete: bool = True
@@ -728,19 +724,12 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
 
     cfg_by_code = {p["code"]: p for p in _desktop_platforms(db, s, batch.prompt_ids or [])}
     allowed = set(cfg_by_code)
-    competitors = db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
 
     from ..collector import successful_platforms as _ok_plats
     # 只认本批次创建之后的成功回答：历史成功不算，否则新一天的采集会被当成
     # “补采已有成功”而丢弃回传正文（2026-11-05 修复）
     already = _ok_plats(db, brand.id, [payload.prompt_id],
                         since=batch.created_at).get(payload.prompt_id, set()) & allowed
-    _rule_owner2 = rule_admin_id(db, s.created_by)
-    if _rule_owner2 and skip_disabled_all(db, _rule_owner2):
-        _no_skip = set(allowed)  # 通用规则关闭「当天已采则跳过」：对所有平台生效
-    else:
-        _no_skip = {c for c, r in (rules_for(db, _rule_owner2).items() if _rule_owner2 else [])
-                    if c != "*" and r.skip_today is False}
 
     new_ids: list[tuple[str, str]] = []
     successes: set[str] = set(already)
@@ -751,7 +740,7 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
         if code not in allowed:
             continue
         # 补采回传「已有成功 / skipped」：计入成功，不再重复入库
-        if (code in already and code not in _no_skip) or (pr.status == "skipped" and "已有成功回答" in (pr.error or "")):
+        if code in already or (pr.status == "skipped" and "已有成功回答" in (pr.error or "")):
             successes.add(code)
             reported_statuses[code] = {"status": "success", "error": ""}
             continue
@@ -778,22 +767,14 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
                 db.query(m.ProductCard).filter(
                     m.ProductCard.answer_id == old.id).delete()
                 db.delete(old)
-            mentions = collector.parse_mentions(text, brand, competitors)
             cites = _citations_from_links(pr.links, cfg_by_code[code].get("chat_url") or "")
-            raw = collector.RawAnswer(answer_text=text, mentions=mentions, citations=cites)
-            rec = collector.write_answer(
-                db, brand, prompt, raw, code, surface="browser",
-                extra={
-                    "run_id": payload.run_id,
-                    "login_state": "logged_in",
-                    "profile_id": fp[:60],
-                    "parser_version": collector.PARSER_VERSION,
-                },
-                is_complete=is_complete,
+            raw = collector.RawAnswer(
+                answer_text=text, citations=cites,
+                share_url=(pr.share_url or "").strip()[:1000],
             )
-            # 完成判据来源（stream/dom/timeout）记入 raw，便于后台统计与平台改版预警
-            if pr.completion_source:
-                rec.raw = {**(rec.raw or {}), "completion_source": pr.completion_source[:20]}
+            rec = collector.write_answer(
+                db, brand, prompt, raw, code, is_complete=is_complete,
+            )
             new_ids.append((brand.id, rec.id))
             if is_complete:
                 successes.add(code)
@@ -848,18 +829,6 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
 
     db.commit()
 
-    if new_ids:
-        try:
-            from .. import sentiment as sen_svc
-
-            grouped: dict[str, list[str]] = {}
-            for bid, rid in new_ids:
-                grouped.setdefault(bid, []).append(rid)
-            for bid, ids in grouped.items():
-                sen_svc.label_records_async(bid, ids)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("桌面采集情感打标失败: %s", exc)
-
     return {"ok": True, "prompt_status": prompt_status,
             "records": len(new_ids), "platforms": sorted(successes)}
 
@@ -907,13 +876,6 @@ def desktop_finish(token: str, payload: DesktopFinishBody, db: Session = Depends
     ]
     db.commit()
 
-    if any(v == "success" for v in results.values()):
-        try:
-            from ..recompute import run as recompute_all
-
-            recompute_all()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("桌面采集后指标重算失败: %s", exc)
     return {"ok": True, "status": batch.status, "pending": len(pending)}
 
 
@@ -980,7 +942,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.21",
+        "version": "0.1.25",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

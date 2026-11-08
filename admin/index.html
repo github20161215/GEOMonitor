@@ -134,7 +134,6 @@
     .action-btn.ai { background: linear-gradient(135deg, #ea580c, #f59e0b); }
     .action-btn.assign { background: linear-gradient(135deg, #7c3aed, #db2777); }
     .action-btn.platform { background: linear-gradient(135deg, #0f766e, #0891b2); }
-    /* 情感悬停提示 */
     .sent-tip { position: relative; cursor: help; border-bottom: 1px dashed #94a3b8; }
     .sent-tip.positive { color: var(--green); font-weight: 600; }
     .sent-tip.negative { color: #ef4444; font-weight: 600; }
@@ -217,10 +216,9 @@
       </div>
     </div>
     <div class="nav-label">品牌</div>
-    <div class="nav-item active" data-view="overview"><span>概览</span><span class="nav-badge" id="navIssue">0</span></div>
     <div class="nav-item" data-view="brand"><span>品牌与竞品</span></div>
     <div class="nav-item" data-view="prompts"><span>用户提问</span><span class="nav-badge" id="navPrompt">0</span></div>
-    <div class="nav-item" data-view="records"><span>回答记录</span></div>
+    <div class="nav-item active" data-view="records"><span>回答记录</span></div>
     <div class="nav-label">数据与优化</div>
     <div class="nav-item" data-view="collectRuns"><span>采集批次</span></div>
     <div class="nav-item" data-view="knowledge"><span>知识库</span></div>
@@ -228,12 +226,10 @@
     <div class="nav-item" data-view="products"><span>商品 GEO</span></div>
     <div class="nav-label">交付与治理</div>
     <div class="nav-item" data-view="issues"><span>问题中心</span></div>
-    <div class="nav-item" data-view="reports"><span>报告中心</span></div>
     <div class="nav-item" data-view="audit"><span>操作日志</span></div>
     <div class="nav-label">设置</div>
     <div class="nav-item" data-view="aigen"><span>AI 生文</span></div>
     <div class="nav-item" data-view="collect"><span>AI 采集设置</span></div>
-    <div class="nav-item" data-view="sentiment"><span>品牌评价设置</span></div>
     <div class="nav-item" data-view="browser"><span>分配采集设置</span><span class="nav-badge">BETA</span></div>
     <div class="nav-item" data-view="managers" style="display:none"><span>管理员管理</span></div>
     <div class="nav-item" data-view="portalUsers" style="display:none"><span>用户管理</span></div>
@@ -273,11 +269,11 @@
 <script>
 /* ================= 登录与权限 ================= */
 const NAV_PERMS = [
-  ["overview", "概览"], ["brand", "品牌与竞品"], ["prompts", "用户提问"], ["records", "回答记录"],
-  ["metricDefs", "AI判定"], ["collectRuns", "采集批次"],
+  ["brand", "品牌与竞品"], ["prompts", "用户提问"], ["records", "回答记录"],
+  ["collectRuns", "采集批次"],
   ["styleProfiles", "风格画像"], ["knowledge", "知识库"], ["articles", "内容管理"], ["products", "商品 GEO"],
-  ["issues", "问题中心"], ["reports", "报告中心"], ["audit", "操作日志"],
-  ["aigen", "AI 生文"], ["collect", "AI 采集设置"], ["sentiment", "品牌评价设置"], ["browser", "分配采集设置"],
+  ["issues", "问题中心"], ["audit", "操作日志"],
+  ["aigen", "AI 生文"], ["collect", "AI 采集设置"], ["browser", "分配采集设置"],
 ];
 const NAV_ORDER = NAV_PERMS.map(x => x[0]);
 const IS_WINDOWS_CLIENT = /Windows NT/i.test(navigator.userAgent || "");
@@ -357,7 +353,7 @@ function canView(v) {
 }
 
 function firstAllowed() {
-  return NAV_ORDER.find(canView) || "overview";
+  return NAV_ORDER.find(c => c === "records" && canView(c)) || NAV_ORDER.find(canView) || "records";
 }
 
 function applyNavPerms() {
@@ -395,7 +391,7 @@ document.addEventListener("keydown", e => {
 });
 
 let BRAND_ID = localStorage.getItem("ab_admin_brand") || "2104844592137371648";
-const state = { view: "overview", meta: null, overview: null };
+const state = { view: "records", meta: null };
 
 function onBrandLineClick(e) {
   e.stopPropagation();
@@ -630,11 +626,24 @@ function delGroup(id, name) {
 function closePromptModal() {
   document.querySelectorAll("#promptModalMask").forEach(m => m.remove());
 }
-function openPromptModal(opts = {}) { // opts: { groupId } 新增指定分组 | { promptId } 编辑
+async function openPromptModal(opts = {}) { // opts: { groupId } 新增指定分组 | { promptId } 编辑
   document.querySelectorAll("#promptModalMask").forEach(m => m.remove()); // 清掉可能残留的旧弹窗
   const groups = state.groups || [];
   if (!groups.length) { addGroup(); return; }
   const p = opts.promptId ? (state.prompts || []).find(x => x.id === opts.promptId) : null;
+  let categories = [];
+  try {
+    categories = (await adminApi(`/prompt-categories?brand_id=${encodeURIComponent(BRAND_ID)}`)).list || categories;
+  } catch (e) {
+    toast("提问分类加载失败：" + e.message, false);
+  }
+  const selectedCategory = Number(p?.classification_id || 0);
+  const categoryOptions = [
+    `<option value="0" ${selectedCategory === 0 ? "selected" : ""}>未分类</option>`,
+    ...categories.map(c =>
+      `<option value="${c.id}" ${selectedCategory === Number(c.id) ? "selected" : ""}>${esc(c.name)}</option>`
+    ),
+  ].join("");
   const inSt = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none";
   const lbSt = "display:block;font-size:12px;color:#64748b;margin-bottom:4px";
   const fld = (lb, inner) => `<div><label style="${lbSt}">${lb}</label>${inner}</div>`;
@@ -646,14 +655,15 @@ function openPromptModal(opts = {}) { // opts: { groupId } 新增指定分组 | 
   });
   mask.onclick = e => { if (e.target === mask) closePromptModal(); };
   mask.innerHTML = `
-    <div style="width:560px;max-width:92vw;max-height:88vh;overflow:auto;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px">
+    <div style="width:660px;max-width:92vw;max-height:88vh;overflow:auto;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
         <h3 style="margin:0;font-size:17px">${p ? "编辑提问" : "新增提问"}</h3>
         <span onclick="closePromptModal()" style="cursor:pointer;color:#94a3b8;font-size:18px;line-height:1">✕</span>
       </div>
       ${fld('提问内容 <b style="color:#ef4444">*</b>', `<textarea id="pmText" class="cs-in" rows="3" style="${inSt}" placeholder="用户会问 AI 的问题，如：有机纯牛奶哪个牌子好？">${esc(p?.query_str || "")}</textarea>`)}
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-top:12px">
         ${fld("所属分组", `<select id="pmGroup" class="cs-in" style="${inSt}">${groups.map(g => `<option value="${g.id}" ${(p?.group_id || opts.groupId || "") === g.id ? "selected" : ""}>${esc(g.title_name)}</option>`).join("")}</select>`)}
+        ${fld("提问分类", `<div style="display:flex;gap:6px"><select id="pmCategory" class="cs-in" style="${inSt}">${categoryOptions}</select><button type="button" class="btn" onclick="openQueryCategoryManager()" style="white-space:nowrap">管理</button></div>`)}
         ${fld("状态", `<select id="pmStatus" class="cs-in" style="${inSt}"><option value="1" ${(p?.status ?? 1) === 1 ? "selected" : ""}>启用</option><option value="2" ${p?.status === 2 ? "selected" : ""}>停用</option></select>`)}
       </div>
       <div style="font-size:12px;color:#94a3b8;margin-top:12px;background:#f8fafc;border-radius:8px;padding:8px 12px;line-height:1.7">
@@ -678,11 +688,12 @@ function submitPromptModal(promptId) {
     return;
   }
   const status = Number(val("pmStatus")) === 2 ? 2 : 1; // 兜底：非法值一律按启用
+  const classification_id = Number(val("pmCategory") || 0);
   closePromptModal();
   if (promptId) {
-    doAction(() => adminApi(`/prompts/${promptId}`, { method: "PATCH", body: JSON.stringify({ query_str: text, group_id: gid, status, platforms }) }), "提问已更新");
+    doAction(() => adminApi(`/prompts/${promptId}`, { method: "PATCH", body: JSON.stringify({ query_str: text, group_id: gid, status, platforms, classification_id }) }), "提问已更新");
   } else {
-    doAction(() => adminApi("/prompts", { method: "POST", body: JSON.stringify({ brand_id: BRAND_ID, group_id: gid, query_str: text, status, platforms }) }), "提问已创建");
+    doAction(() => adminApi("/prompts", { method: "POST", body: JSON.stringify({ brand_id: BRAND_ID, group_id: gid, query_str: text, status, platforms, classification_id }) }), "提问已创建");
   }
 }
 async function addPromptAny() {
@@ -1220,7 +1231,6 @@ async function delPrompt(id, text) {
   const detail = [];
   if (n) {
     detail.push(`关联 ${n} 条采集记录，其中：`);
-    if ((imp.mentions || 0) > 0) detail.push(`· 品牌提及 ${imp.mentions} 条（去重后）：${summarizeItems(imp.mention_names)}`);
     if ((imp.citations || 0) > 0) detail.push(`· 引用 ${imp.citations} 条（去重后）：${summarizeItems(imp.cite_domains)}`);
     detail.push("删除提问会一并清除以上全部数据，且不可恢复。");
   } else {
@@ -1243,12 +1253,12 @@ function addCompetitor() {
     { key: "alias", label: "别名（逗号分隔，可留空）", placeholder: "如：伊利集团,Yili" },
   ], { title: "新增竞品" }).then(v => {
     if (!v) return;
-    doAction(() => adminApi("/competitors", { method: "POST", body: JSON.stringify({ brand_id: BRAND_ID, name: v.name, alias: v.alias || "" }) }), "竞品已创建，指标已重算");
+    doAction(() => adminApi("/competitors", { method: "POST", body: JSON.stringify({ brand_id: BRAND_ID, name: v.name, alias: v.alias || "" }) }), "竞品已创建");
   });
 }
 function delCompetitor(id, name) {
   uiConfirm(`确认删除竞品「${name}」？将自动重算对比指标。`).then(ok => {
-    if (ok) doAction(() => adminApi(`/competitors/${id}`, { method: "DELETE" }), "竞品已删除，指标已重算");
+    if (ok) doAction(() => adminApi(`/competitors/${id}`, { method: "DELETE" }), "竞品已删除");
   });
 }
 /* 商品卡 */
@@ -1403,7 +1413,7 @@ function delMaterial(id, title, isDir) {
 function closeBrandModal() {
   document.querySelectorAll("#brandModalMask").forEach(m => m.remove());
 }
-function openBrandModal(mode) { // mode: "add" | "edit"
+async function openBrandModal(mode) { // mode: "add" | "edit"
   const b = mode === "edit" ? (state.brand || {}) : {};
   const inSt = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none";
   const lbSt = "display:block;font-size:12px;color:#64748b;margin-bottom:4px";
@@ -1425,7 +1435,6 @@ function openBrandModal(mode) { // mode: "add" | "edit"
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
         ${fld('品牌名称 <b style="color:#ef4444">*</b>', `<input id="bmName" class="cs-in" style="${inSt}" value="${esc(b.brand_name || "")}" placeholder="如：蒙牛">`)}
         ${fld("品牌别名（逗号分隔）", `<input id="bmAlias" class="cs-in" style="${inSt}" value="${esc(b.alias || "")}" placeholder="如：蒙牛乳业,蒙牛集团,Mengniu">`)}
-        ${fld("默认语言", `<select id="bmLang" class="cs-in" style="${inSt}"><option value="zh-CN" ${(b.default_language || "zh-CN") === "zh-CN" ? "selected" : ""}>中文（zh-CN）</option><option value="en-US" ${b.default_language === "en-US" ? "selected" : ""}>英文（en-US）</option></select>`)}
         ${fld("图标 URL", `<input id="bmIcon" class="cs-in" style="${inSt}" value="${esc(b.icon_url || "")}" placeholder="https://…/logo.png">`)}
         ${mode === "edit" ? fld("品牌状态", `<select id="bmStatus" class="cs-in" style="${inSt}"><option value="1" ${Number(b.status) === 1 ? "selected" : ""}>监测中</option><option value="0" ${Number(b.status) === 0 ? "selected" : ""}>暂停监测</option></select>`) : ""}
       </div>
@@ -1451,7 +1460,6 @@ function submitBrandModal(mode) {
     description: val("bmDesc"),
     note: val("bmNote"),
     icon_url: val("bmIcon"),
-    default_language: val("bmLang") || "zh-CN",
   };
   if (mode === "edit" && document.getElementById("bmStatus")) body.status = Number(document.getElementById("bmStatus").value);
   closeBrandModal();
@@ -1467,6 +1475,122 @@ function submitBrandModal(mode) {
     doAction(() => adminApi(`/brands/${BRAND_ID}`, { method: "PATCH", body: JSON.stringify(body) }), "品牌已更新");
   }
 }
+
+function updatePromptCategorySelect(categories, selectedId) {
+  const select = document.getElementById("pmCategory");
+  if (!select) return;
+  const current = selectedId === undefined ? Number(select.value || 0) : Number(selectedId || 0);
+  select.innerHTML = [
+    `<option value="0">未分类</option>`,
+    ...(categories || []).map(c => `<option value="${c.id}">${esc(c.name)}</option>`),
+  ].join("");
+  select.value = String(current);
+  if (select.value !== String(current)) select.value = "0";
+}
+
+async function openQueryCategoryManager() {
+  const old = document.querySelector("[data-query-category-manager]");
+  if (old) old.remove();
+  const mask = document.createElement("div");
+  mask.setAttribute("data-query-category-manager", "1");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "95", display: "flex", alignItems: "center", justifyContent: "center",
+  });
+  mask.innerHTML = `
+    <div style="width:min(620px,94vw);max-height:82vh;overflow:auto;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.25);padding:20px 22px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+        <div><b style="font-size:16px">提问分类管理</b><div style="font-size:12px;color:#64748b;margin-top:4px">分类按当前项目独立维护，仅供用户提问使用；普通管理员可新增和改名，只有超级管理员可以删除。</div></div>
+        <button class="btn" id="bcClose" style="padding:4px 12px">关闭</button>
+      </div>
+      <div style="display:flex;gap:8px;margin:14px 0 12px">
+        <input id="bcNewName" class="cs-in" maxlength="100" placeholder="输入新分类名称" style="flex:1;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px">
+        <button class="btn primary" id="bcAdd">＋ 新增分类</button>
+      </div>
+      <div id="bcRows"></div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.onclick = e => { if (e.target === mask) mask.remove(); };
+  mask.querySelector("#bcClose").onclick = () => mask.remove();
+  const rows = mask.querySelector("#bcRows");
+
+  const load = async (promptSelectedId) => {
+    const data = await adminApi(`/query-categories?brand_id=${encodeURIComponent(BRAND_ID)}`);
+    const categories = data.list || [];
+    updatePromptCategorySelect(categories, promptSelectedId);
+    rows.innerHTML = categories.length ? categories.map(c => `
+      <div style="display:flex;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid #eef2f7" data-category-row="${c.id}">
+        <input data-category-name="${c.id}" class="cs-in" maxlength="100" value="${esc(c.name)}" style="flex:1;padding:7px 9px;border:1px solid #e2e8f0;border-radius:8px">
+        <span style="font-size:11.5px;color:#94a3b8;white-space:nowrap">${Number(c.used_count || 0)} 条提问</span>
+        <button class="btn" data-category-save="${c.id}" style="padding:5px 10px">保存</button>
+        ${ME && ME.is_super ? `<button class="btn danger" data-category-delete="${c.id}" data-category-label="${esc(c.name)}" style="padding:5px 10px">删除</button>` : ""}
+      </div>`).join("") : '<div class="empty">还没有分类，请先新增。</div>';
+    rows.querySelectorAll("[data-category-save]").forEach(btn => {
+      btn.onclick = async () => {
+        const id = Number(btn.dataset.categorySave);
+        const input = rows.querySelector(`[data-category-name="${id}"]`);
+        const name = (input?.value || "").trim();
+        if (!name) return toast("分类名称不能为空", false);
+        btn.disabled = true;
+        try {
+          await adminApi(`/query-categories/${id}`, {
+            method: "PUT",
+            body: JSON.stringify({ brand_id: BRAND_ID, name }),
+          });
+          await load();
+          toast("分类已更新");
+        } catch (e) {
+          toast("分类更新失败：" + e.message, false);
+        } finally { btn.disabled = false; }
+      };
+    });
+    rows.querySelectorAll("[data-category-delete]").forEach(btn => {
+      btn.onclick = async () => {
+        const id = Number(btn.dataset.categoryDelete);
+        const name = btn.dataset.categoryLabel || "该分类";
+        const ok = await uiConfirm(
+          `删除分类「${name}」？\n\n使用该分类的品牌会变成“未分类”，品牌和已有数据不会被删除。`,
+          { title: "删除提问分类", okText: "确定删除", danger: true },
+        );
+        if (!ok) return;
+        btn.disabled = true;
+        const promptWasDeleted = Number(document.getElementById("pmCategory")?.value || 0) === id;
+        try {
+          await adminApi(`/query-categories/${id}?brand_id=${encodeURIComponent(BRAND_ID)}`, { method: "DELETE" });
+          await load(promptWasDeleted ? 0 : undefined);
+          toast("分类已删除，关联提问已转为未分类");
+        } catch (e) {
+          toast("分类删除失败：" + e.message, false);
+        } finally { btn.disabled = false; }
+      };
+    });
+  };
+
+  mask.querySelector("#bcAdd").onclick = async () => {
+    const input = mask.querySelector("#bcNewName");
+    const name = (input.value || "").trim();
+    if (!name) return input.focus();
+    const btn = mask.querySelector("#bcAdd");
+    btn.disabled = true;
+    try {
+      const created = await adminApi("/query-categories", {
+        method: "POST",
+        body: JSON.stringify({ brand_id: BRAND_ID, name }),
+      });
+      input.value = "";
+      await load(created.id);
+      toast("分类已新增");
+    } catch (e) {
+      toast("分类新增失败：" + e.message, false);
+    } finally { btn.disabled = false; }
+  };
+
+  try { await load(); }
+  catch (e) {
+    rows.innerHTML = `<div class="empty">分类加载失败：${esc(e.message)}</div>`;
+  }
+}
+
 function addBrandAdmin() {
   openBrandModal("add");
 }
@@ -1676,9 +1800,6 @@ function bindMultiLineHover() {
   svg.addEventListener("mouseleave", () => { cross.style.display = "none"; tip.style.display = "none"; });
 }
 
-async function setOvDays(d) { state.ovDays = d; await renderOverview(); }
-async function toggleOvComp() { state.ovComp = state.ovComp === false ? true : false; await renderOverview(); }
-
 function statusTag(status) {
   const map = {
     pending: ["待确认", "amber"], processing: ["处理中", "blue"], verifying: ["待验证", "blue"],
@@ -1720,134 +1841,34 @@ async function loadMeta() {
 
 /* 概览「引用文章排行」：默认只看系统内登记的文章（自家、可追踪可点进详情），
    右上角可切到「全部信源」看 AI 回答实际引用了谁（含站外域名） */
-let ovArticles = [];
-let ovArtScope = "own";
-function artRankCardInner() {
-  const list = (ovArticles || []).filter(x => ovArtScope === "all" || x.article_id);
-  const rows = list.map((x, i) => {
-    const st = x.article_state
-      ? (ART_STATE_MAP[x.article_state] || [x.article_state, "gray"])
-      : ["站外内容", "gray"];
-    return [
-      i + 1,
-      `<a href="javascript:void(0)" style="color:#2563eb;cursor:pointer" title="${x.article_id ? "打开该文章详情" : (x.url ? "打开原文（站外链接）" : "进入内容管理查看")}" data-artid="${esc(x.article_id || "")}" data-url="${esc(x.url || "")}" onclick="citedArticleClick(this)">${esc(x.title)}</a>`,
-      x.count != null ? x.count : (x.ref_count || 0),
-      `<span class="tag ${st[1]}">${st[0]}</span>`,
-    ];
-  });
-  const chip = (k, label) => `<span onclick="setOverviewArtScope('${k}')" style="cursor:pointer;font-size:12px;padding:3px 9px;border-radius:6px;${ovArtScope === k ? "background:#eff6ff;color:#2563eb;font-weight:600" : "color:#94a3b8"}">${label}</span>`;
-  const empty = ovArtScope === "own"
-    ? "近 30 天暂无自家文章被引用，可切「全部信源」看 AI 引用了谁"
-    : "暂无数据";
-  return `<div class="card-title"><h3>引用文章排行</h3><div style="display:flex;align-items:center;gap:2px">${chip("own", "自家")}${chip("all", "全部信源")}</div></div>
-    <div class="tbl-ellip">${table(["#", "文章", "引用", "状态"], rows, empty, ["36px", "", "52px", "84px"])}</div>`;
-}
-function setOverviewArtScope(scope) {
-  if (scope === ovArtScope) return;
-  ovArtScope = scope;
-  const el = document.getElementById("cardArtRank");
-  if (el) el.innerHTML = artRankCardInner();
-}
-
-async function renderOverview() {
-  state.ovDays = state.ovDays || 14;
-  const d = await api(`/api/dashboard/overview?brand_id=${BRAND_ID}&days=${state.ovDays}`);
-  state.overview = d;
-  const k = d.kpi;
-  const showComp = state.ovComp !== false;
-  const rankedAll = [...d.competitors].sort((a, b) => Number(b.score) - Number(a.score));
-  const ranked = showComp ? rankedAll : rankedAll.filter(c => c.is_own || c.competitor_id === "0");
-  const myIdx = ranked.findIndex(c => c.is_own || c.competitor_id === "0");
-  const myRank = myIdx + 1;
-  const ownC = ranked.find(c => c.is_own || c.competitor_id === "0") || {};
-  const ownTrend = (d.competitor_trends || []).find(t => t.is_own) || {};
-  const _vals = ownTrend.values || [];
-  const ovDelta = _vals.length > 1 ? Number(_vals[_vals.length - 1]) - Number(_vals[0]) : 0;
-  const compRows = ranked.map((c, i) => [
-    `<b>${i + 1}</b>`, esc(c.competitor_name), fmtPct(c.exposure), fmtNum(c.avg_rank), fmtNum(c.score),
-    (c.is_own || c.competitor_id === "0") ? '<span class="tag blue">我的品牌</span>' : '<span class="tag">竞品</span>',
-  ]);
-  const domainRows = d.domains.map(x => [
-    x.current_rank, `<span class="code">${esc(x.domain)}</span>`, x.count,
-    x.rank_change_status === "up" ? `<span class="up">↑ ${Math.abs(x.rank_change)}</span>` : x.rank_change_status === "down" ? `<span class="down">↓ ${Math.abs(x.rank_change)}</span>` : `<span class="tag">${esc(x.rank_change_status)}</span>`,
-  ]);
-  ovArticles = d.articles || [];
-  const groupRows = d.groups.map(g => [
-    esc(g.title_name), g.prompt_count, fmtPct(g.exposure), fmtNum(g.avg_rank),
-  ]);
-  const bars = ranked.map(c => `
-    <div class="bar-row"><span>${esc(c.competitor_name)}</span>
-      <div class="bar"><i style="width:${Math.min(100, Number(c.exposure || 0))}%"></i></div>
-      <span>${fmtPct(c.exposure)}</span></div>`).join("");
-
-  document.getElementById("app").innerHTML = `
-    ${viewHead("GEO 数据概览", "品牌在 AI 回答中的曝光、排名、引用与内容表现")}
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 4px">
-      <button class="btn ${state.ovDays === 14 ? "primary" : ""}" onclick="setOvDays(14)">近两周</button>
-      <button class="btn ${state.ovDays === 30 ? "primary" : ""}" onclick="setOvDays(30)">近一月</button>
-      <button class="btn ${showComp ? "primary" : ""}" onclick="toggleOvComp()">全部竞品</button>
-    </div>
-    <div class="grid kpis">
-      <div class="card"><div class="kpi-label">品牌提及率</div><div class="kpi-value">${fmtPct(k.exposure)}</div><div class="kpi-foot">样本 ${k.sample_count} · 提及 ${k.mention_count}</div></div>
-      <div class="card"><div class="kpi-label">平均排名</div><div class="kpi-value">${fmtNum(k.avg_rank)}</div><div class="kpi-foot">数值越小越靠前</div></div>
-      <div class="card"><div class="kpi-label">曝光效果分数</div><div class="kpi-value">${fmtNum(k.score)}</div><div class="kpi-foot">0–100 综合分</div></div>
-      <div class="card"><div class="kpi-label">未关闭问题</div><div class="kpi-value">${(d.issue_counts.pending || 0) + (d.issue_counts.processing || 0) + (d.issue_counts.verifying || 0)}</div><div class="kpi-foot">问题中心待处理</div></div>
-    </div>
-    <div class="grid two-col" style="margin-top:16px">
-      <div class="card">
-        <div class="card-title"><h3>品牌趋势</h3><span>多品牌同框 · 近 ${state.ovDays} 天</span></div>
-        ${multiLineTrend(showComp ? d.competitor_trends : d.competitor_trends.filter(t => t.is_own), d.trend.map(t => t.date))}
-        <div class="card-title" style="margin-top:14px"><h3>竞品对比</h3><span>提及率 / 平均排名 / 分数</span></div>
-        ${table(["#", "品牌", "提及率", "平均排名", "分数", "类型"], compRows)}
-        <div style="margin-top:14px">${bars}</div>
-      </div>
-      <div class="card">
-        <div style="padding:14px 16px;border-radius:12px;background:#eef4ff;border:1px solid #cfe0ff;margin-bottom:14px">
-          <div style="font-size:13px;color:#56607a">我的品牌 <b style="font-size:20px;color:#1f2a44">第 ${myRank} 名</b></div>
-          <div style="margin-top:6px;font-size:13px;color:#56607a">曝光值 <b style="color:#1f2a44">${fmtPct(ownC.exposure)}</b> · 环比 ${ovDelta >= 0 ? '<span style="color:#16a34a">↗ ' + ovDelta.toFixed(2) + 'pp</span>' : '<span style="color:#dc2626">↘ ' + Math.abs(ovDelta).toFixed(2) + 'pp</span>'}</div>
-        </div>
-        <div class="card-title"><h3>品牌排名</h3><span>按曝光效果分数</span></div>
-        ${ranked.map((c, i) => `<div style="display:flex;align-items:center;gap:10px;margin:9px 0;font-size:13px${i === myIdx ? ";font-weight:600" : ""}"><span style="width:18px;color:#9aa3b2">${i + 1}</span><span style="flex:1">${esc(c.competitor_name)}</span>${(c.is_own || c.competitor_id === "0") ? '<span class="tag blue">我的品牌</span>' : '<span class="tag">竞品</span>'}<b style="width:54px;text-align:right">${fmtNum(c.score)}</b></div>`).join("")}
-      </div>
-    </div>
-    <div class="grid two-col" style="margin-top:16px">
-      <div class="card">
-        <div class="card-title"><h3>商品卡曝光</h3><span>本品牌 vs 竞品</span></div>
-        <div class="stat-row"><span>商品卡数量</span><b>${d.product_cards.count}</b></div>
-        <div class="stat-row"><span>本品牌商品卡</span><b class="up">${d.product_cards.own_count}</b></div>
-        <div class="stat-row"><span>竞品商品卡</span><b>${d.product_cards.competitor_count}</b></div>
-        <div class="stat-row"><span>已关联回答</span><b>${d.product_cards.linked_count}</b></div>
-      </div>
-      <div class="card">
-        <div class="card-title"><h3>提问分组</h3><span>${d.groups.length} 组</span></div>
-        ${table(["分组", "提问数", "提及率", "平均排名"], groupRows)}
-      </div>
-    </div>
-    <div class="grid two-col" style="margin-top:16px">
-      <div class="card">
-        <div class="card-title"><h3>引用域名排行</h3><span>近 30 天</span></div>
-        ${table(["#", "域名", "引用次数", "变化"], domainRows)}
-      </div>
-      <div class="card" id="cardArtRank">${artRankCardInner()}</div>
-    </div>`;
-  document.getElementById("navIssue").textContent = (d.issue_counts.pending || 0) + (d.issue_counts.processing || 0) + (d.issue_counts.verifying || 0);
-  document.getElementById("navPrompt").textContent = d.groups.reduce((s, g) => s + Number(g.prompt_count || 0), 0);
-  bindMultiLineHover();
-}
-
 async function renderBrand() {
-  const d = await api(`/api/brands/${BRAND_ID}`);
+  const [d, brandsData] = await Promise.all([
+    api(`/api/brands/${BRAND_ID}`),
+    api(`/api/brands`),
+  ]);
+  state.brand = d;
+  const allBrands = brandsData.list || [];
+  const allBrandRows = allBrands.map(b => [
+    `<b>${esc(b.brand_name)}</b>${b.id === BRAND_ID ? ' <span class="tag green">当前</span>' : ""}`,
+    esc(b.alias || "-"),
+    Number(b.status) === 1 ? '<span class="tag green">监控中</span>' : '<span class="tag">停用</span>',
+    String((b.website || []).length),
+    b.id === BRAND_ID ? '<span style="font-size:12px;color:#94a3b8">当前品牌</span>' : rowBtn("切换", `switchBrandAdmin('${esc(b.id)}')`),
+  ]);
   const compRows = d.competitors.map(c => [esc(c.name), esc(c.alias || "-"), esc(c.website || "-"),
     (ME && ME.is_super ? rowBtn("删除", `delCompetitor('${c.id}','${esc(c.name)}')`, "") : '<span style="color:#cbd5e1;font-size:12px">—</span>')]);
   document.getElementById("app").innerHTML = `
     ${viewHead("品牌与竞品", "品牌空间与竞品管理")}
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title"><h3>全部品牌</h3><span>${allBrands.length} 个</span></div>
+      ${table(["品牌", "别名", "状态", "官网数", "操作"], allBrandRows)}
+    </div>
     <div class="grid two-col">
       <div class="card">
         <div class="card-title">
           <h3>${esc(d.brand_name)}</h3>
           <div style="display:flex;align-items:center;gap:8px">
             ${rowBtn("＋ 新增品牌", "addBrandAdmin()", "primary")}${ME && ME.is_super ? rowBtn("删除当前品牌", "delBrandAdmin()") : ""}${rowBtn("编辑品牌", "editBrand()")}
-            <span>${esc(d.default_language)}</span>
           </div>
         </div>
         <div class="stat-row"><span>品牌别名</span><b>${esc(d.alias)}</b></div>
@@ -1940,7 +1961,7 @@ async function renderPrompts(opts = {}) {
     [...document.querySelectorAll(".pSel")].map(x => [x.value, x.checked])
   );
   const priorScrollY = window.scrollY;
-  const [groups, prompts, colPlat, assign, runState] = await Promise.all([
+  const [groups, prompts, colPlat, assign, runState, promptCats] = await Promise.all([
     api(`/api/prompt-groups?brand_id=${BRAND_ID}`),
     api(`/api/prompts?brand_id=${BRAND_ID}&page=1&page_size=100`),
     adminApi(`/collect-platforms?brand_id=${BRAND_ID}`).catch(() => ({ platforms: [] })),
@@ -1948,6 +1969,8 @@ async function renderPrompts(opts = {}) {
     adminApi(`/collect-assign?brand_id=${encodeURIComponent(BRAND_ID)}`).catch(() => ({ list: [] })),
     adminApi(`/collector/prompt/run/status?brand_id=${encodeURIComponent(BRAND_ID)}`)
       .catch(() => ({ status: "idle", pending_prompt_ids: [] })),
+    adminApi(`/prompt-categories?brand_id=${encodeURIComponent(BRAND_ID)}`)
+      .catch(() => ({ list: [] })),
   ]);
   const lockedAssign = new Set();
   (assign.list || []).forEach(s => {
@@ -1966,6 +1989,7 @@ async function renderPrompts(opts = {}) {
     locked: [...lockedAssign].sort(),
     ai_pending: [...aiPending].sort(),
     ai_status: runState.status,
+    categories: promptCats.list || [],
   });
   if (opts.quiet && state.promptDataSignature === dataSignature) {
     schedulePromptAutoRefresh();
@@ -1974,8 +1998,9 @@ async function renderPrompts(opts = {}) {
   state.promptDataSignature = dataSignature;
   state.groups = groups.list;
   state.prompts = prompts.prompts;
+  state.promptCategories = promptCats.list || [];
   const groupRows = groups.list.map(g => [
-    esc(g.title_name), g.prompt_count, fmtPct(g.exposure), fmtNum(g.avg_rank),
+    esc(g.title_name), g.prompt_count,
     rowBtn("新增提问", `addPrompt('${g.id}')`) + rowBtn("编辑", `editGroup('${g.id}')`) + (ME.is_super ? rowBtn("删除", `delGroup('${g.id}','${esc(g.title_name).replace(/'/g, "&#39;")}')`) : ""),
   ]);
   const platName = Object.fromEntries((state.meta?.platforms || []).map(pl => [pl.code, pl.name || pl.code]));
@@ -2008,9 +2033,7 @@ async function renderPrompts(opts = {}) {
     return [
     `<input type="checkbox" class="pSel" value="${esc(p.id)}" ${p.status === 1 && needAssign ? "checked" : ""} ${p.status !== 1 ? 'data-dis="1"' : ""} title="${p.status === 1 ? tip : "提问已停用——不参与采集勾选；如需采集请先点右侧「启用」"}" style="cursor:pointer;accent-color:#2f6df6">`,
     `<b style="cursor:pointer;color:#2563eb" title="查看该提问关联的文章" onclick="goQueryArticles('${esc(p.id)}')">${esc(p.query_str)}</b>` +
-    (p.category ? `<span class="tag" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;margin-left:6px;font-size:11px" title="提问类别（AI 自动识别）">${
-      ({ app: "APP类", consumer_brand: "消费品品牌类", company: "品牌类", product: "消费品类" }[p.category] || esc(p.category))
-    }</span>` : ""),
+    (p.classification_name ? `<span class="tag" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;margin-left:6px;font-size:11px" title="项目级提问分类">${esc(p.classification_name)}</span>` : ""),
     `<span class="tag" style="cursor:pointer;background:#eef4ff;color:#2f6df6;border:1px solid #c7dbff" title="点击复制提问标题" onclick="copyPromptTitle('${esc(p.id)}')">复制</span>`,
     esc(p.group_name || "-"),
     (() => {
@@ -2029,10 +2052,7 @@ async function renderPrompts(opts = {}) {
           : `<span class="tag" style="cursor:default" title="当前没有活动批次；将该提问勾选后即可开始新采集">${name}</span>`;
       }).join("");
     })(),
-    fmtPct(p.exposure),
-    fmtNum(p.avg_rank),
     p.status === 1 ? '<span class="tag green">启用</span>' : '<span class="tag">停用</span>',
-      rowBtn("达标情况", `openPromptCompliance('${p.id}')`) +
       rowBtn("编辑", `editPrompt('${p.id}')`) +
       rowBtn(p.status === 1 ? "停用" : "启用", `togglePrompt('${p.id}',${p.status})`) +
       (ME.is_super ? rowBtn("删除", `delPrompt('${p.id}','${esc(p.query_str).replace(/'/g, "&#39;")}')`) : "") +
@@ -2042,22 +2062,21 @@ async function renderPrompts(opts = {}) {
   });
   document.getElementById("navPrompt").textContent = prompts.total;
   document.getElementById("app").innerHTML = `
-    ${viewHead("用户提问", "管理品牌监控提问，追踪 AI 回答中的曝光与排名")}
+    ${viewHead("用户提问", "管理品牌监控提问")}
     <div class="grid two-col">
       <div class="card">
         <div class="card-title"><h3>提问分组</h3><span>${groups.total} 组</span>${rowBtn("＋ 新增分组", "addGroup()", "primary")}</div>
-        ${table(["分组", "提问数", "提及率", "平均排名", "操作"], groupRows)}
+        ${table(["分组", "提问数", "操作"], groupRows)}
       </div>
       <div class="card">
         <div class="card-title"><h3>提问概览</h3><span>${prompts.total} 条</span></div>
         <div class="stat-row"><span>启用提问</span><b>${prompts.prompts.filter(p => p.status === 1).length}</b></div>
         <div class="stat-row"><span>覆盖平台</span><b>${colPlat.platforms.length ? colPlat.platforms.map(c => esc(platName[c] || c)).join(" / ") : '全部启用平台'}</b></div>
-        <div class="stat-row"><span>平均提及率</span><b>${fmtPct(prompts.prompts.reduce((a, p) => a + p.exposure, 0) / Math.max(prompts.prompts.length, 1))}</b></div>
       </div>
     </div>
     <div class="card" style="margin-top:16px">
-      <div class="card-title"><h3>提问明细</h3><span>按创建时间排序 · 每 8 秒自动刷新</span>${rowBtn("＋ 新增提问", "addPromptAny()", "")}</div>
-      <div id="promptTableWrap">${table(["勾选", "提问", "复制标题", "分组", "模型配置", "提及率", "平均排名", "状态", "操作"], promptRows)}</div>
+      <div class="card-title"><h3>提问明细</h3><span>按创建时间排序 · 每 8 秒自动刷新</span>${rowBtn("分类管理", "openQueryCategoryManager()", "")}${rowBtn("＋ 新增提问", "addPromptAny()", "")}</div>
+      <div id="promptTableWrap">${table(["勾选", "提问", "复制标题", "分组", "模型配置", "状态", "操作"], promptRows)}</div>
     </div>`;
   const wrap = document.getElementById("promptTableWrap");
   if (wrap) {
@@ -2104,7 +2123,7 @@ function _recRangeOf(key) {
 async function renderRecords() {
   const PS = 30;
   const page = Math.max(1, state.recPage || 1);
-  const f = state.recFilters || (state.recFilters = { prompt_id: "", platform: "", range: "today", ..._recRangeOf("today"), sentiment: "" });
+  const f = state.recFilters || (state.recFilters = { prompt_id: "", platform: "", range: "today", ..._recRangeOf("today") });
   if (!state.meta?.platforms?.length) {
     try { state.meta = await api("/api/meta"); } catch (e) {}
   }
@@ -2113,8 +2132,7 @@ async function renderRecords() {
       (f.prompt_id ? `&prompt_id=${f.prompt_id}` : "") +
       (f.platform ? `&platform=${f.platform}` : "") +
       (f.start ? `&start=${f.start}` : "") +
-      (f.end ? `&end=${f.end}` : "") +
-      (f.sentiment ? `&sentiment=${f.sentiment}` : "")),
+      (f.end ? `&end=${f.end}` : "")),
     api(`/api/prompts?brand_id=${BRAND_ID}&page=1&page_size=100`).catch(() => ({ prompts: [] })),
   ]);
   state.recordPrompts = prompts.prompts || [];
@@ -2123,29 +2141,9 @@ async function renderRecords() {
   state.recPageSize = PS;
   const total = Math.max(1, Math.ceil((d.total || 0) / PS));
   state.recTotalPage = total;
-  /* 表头括号：按当前筛选条件聚合（后端 summary；情绪筛选不参与聚合，避免筛单一情绪时比率失真）。
-     口径按「AI判定」：提及率=提及样本占比；
-     正面率=各已判定记录正面得分平均（档位制：正面100%/中性混合50%/负面0%；
-     字数加权：AI 逐句标注后按 (正向字×1+中性字×0.5+负向字×0)÷品牌相关总字数 算实际百分比）；
-     准确率=已判定回答中非负面占比；平均排名=排名的总和÷总样本数（含未提及样本）。 */
-  const sm = d.summary || {};
-  const _fmtAgg = (v, suf = "") => (v === null || v === undefined) ? "—" : v + suf;
-  const _aggTip = `按当前筛选条件聚合（情绪筛选不参与）；口径见「AI判定」`;
-  const _senTip = "正面率 = 各已判定记录「正面得分」平均。档位制（APP类/消费品品牌类）：结论推荐或排第一=100%，仅列举=50%，不推荐/指出缺点=0%；字数加权（品牌类/消费品类）：(正向字×1＋中性字×0.5＋负向字×0)÷品牌相关总字数。口径见「AI判定」";
-  const accCell = (r) => (r.mentioned && r.sentiment)
-    ? (r.sentiment === "negative"
-      ? '<span style="color:#dc2626;font-weight:700" title="已判定：含负面表述，按近似口径记为不准确">no</span>'
-      : '<span style="color:#16a34a;font-weight:700" title="已判定：无明显负面表述">yes</span>')
-    : '<span style="color:#94a3b8" title="未提及或情感未判定">—</span>';
-  /* 情感列：字数加权类别的记录展示实际得分百分比（档位制得分恒为 100/50/0，不重复展示） */
-  const senCell = (r) => {
-    let html = sentTip(r.sentiment, r.sentiment_judged);
-    if (r.mentioned && r.sentiment_judged && r.sentiment_score != null &&
-        ![0, 50, 100].includes(Math.round(r.sentiment_score))) {
-      html += ` <span style="font-size:11px;color:#7c3aed;font-weight:700" title="字数加权得分：(正向字×1＋中性字×0.5＋负向字×0)÷品牌相关总字数，详见 AI 详情">${Number(r.sentiment_score).toFixed(1)}%</span>`;
-    }
-    return html;
-  };
+  const rateCell = (v) => (v == null || v === "")
+    ? '<span style="color:#94a3b8">—</span>'
+    : `<span style="color:#2563eb;font-weight:600">${Number(v).toFixed(2)}%</span>`;
   const rows = d.list.map(r => [
     `<span style="font-size:11px;color:#64748b;cursor:pointer;font-family:ui-monospace,monospace" title="点击复制问答 ID" onclick="copyRecordId('${r.id}')">${esc(r.id)}</span>`,
     (r.share_url
@@ -2157,16 +2155,14 @@ async function renderRecords() {
     recPlatTag(r.platform_code) + (stubAnswerInfo(r)
       ? `<span class="tag" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;margin-left:6px" title="${stubAnswerInfo(r).truncated ? "采集器未确认生成完成，正文可能被截断；下次连接分享会自动补采" : "回答正文过短，疑似只抓到搜索引导文案（采集时 AI 还在思考阶段），建议删除后重新补采"}">⚠ ${stubAnswerInfo(r).truncated ? "截断" : "不全"}</span>`
       : ""),
-    r.rank ? `TOP ${r.rank}` : "-", r.mentioned ? '<span class="tag green">已提及</span>' : '<span class="tag">未提及</span>',
-    senCell(r), accCell(r),
+    rateCell(r.positive_rate), rateCell(r.accuracy_rate),
     `<a href="javascript:void(0)" title="点击查看引用信源列表" onclick="openCitationsModal('${r.id}')" style="color:${(r.citations || []).length ? "#2563eb" : "#94a3b8"};text-decoration:${(r.citations || []).length ? "underline" : "none"};cursor:pointer">${(r.citations || []).length}</a>`, esc(r.collected_at?.slice(0, 10)),
     rowBtn("预览", `previewRecord('${r.id}')`), rowBtn("AI 详情", `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
   ]);
   document.getElementById("app").innerHTML = `
     ${viewHead("大模型回答记录", "逐条追溯 AI 如何描述品牌，以及引用了哪些信源",
-      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openMetricDefsModal()">🤖 AI判定</button>` +
-      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openRuleEditor()">⚙ 自定义AI采集规则</button>` +
-      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openCollectRules()">📋 AI采集规则</button>` +
+      `${(ME && (ME.is_super || (ME.perms || []).includes("metricDefs"))) ? `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openMetricDefsModal()">🤖 AI判定</button>` : ""}` +
+      `<button style="background:#fff;color:#334155;border:1px solid #e2e8f0;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-right:10px" onclick="openCollectRuleCenter()">📋 采集规则</button>` +
       `<button style="background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;border:none;padding:7px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 3px 10px rgba(79,110,247,.35);display:inline-flex;align-items:center;gap:6px" onclick="openShareAdd()">🔗 分享链接添加</button>`)}
     <div class="card">
       <div class="card-title"><h3>回答样本</h3><span>共 ${d.total} 条</span></div>
@@ -2197,21 +2193,9 @@ async function renderRecords() {
         <span style="font-size:12px;color:#64748b">至</span>
         <input type="date" title="结束日期（含当天）" value="${f.end || ""}" onchange="onRecFilter('end', this.value)"
           style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
-        <select onchange="onRecFilter('sentiment', this.value)" title="按情感判定结果筛选" style="border:1px solid #e2e8f0;border-radius:9px;padding:7px 10px;font-size:13px;background:#fff;color:#1e293b">
-          <option value="">全部情绪</option>
-          <option value="positive" ${f.sentiment === "positive" ? "selected" : ""}>正面</option>
-          <option value="neutral" ${f.sentiment === "neutral" ? "selected" : ""}>中性</option>
-          <option value="negative" ${f.sentiment === "negative" ? "selected" : ""}>负面</option>
-          <option value="mixed" ${f.sentiment === "mixed" ? "selected" : ""}>混合</option>
-        </select>
-        ${(f.prompt_id || f.platform || f.sentiment || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
+        ${(f.prompt_id || f.platform || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
       </div>
-      ${table(["ID", "提问", "平台",
-        `<span title="${_aggTip}">排名(${_fmtAgg(sm.avg_rank)})</span>`,
-        `<span title="${_aggTip}">提及(${_fmtAgg(sm.mention_rate, "%")})</span>`,
-        `<span title="${_senTip}">情感(正面率 ${_fmtAgg(sm.positive_rate, "%")})</span>`,
-        `<span title="${_aggTip}">准确(准确率 ${_fmtAgg(sm.accuracy_rate, "%")})</span>`,
-        "引用", "采集时间", "操作"], rows, "暂无数据", null, true)}
+      ${table(["ID", "提问", "平台", "正面情况", "准确", "引用", "采集时间", "操作"], rows, "暂无数据", null, true)}
       <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
         <span style="font-size:12px;color:#64748b;margin-right:auto">第 ${page} / ${total} 页 · 共 ${d.total} 条 · 每页 ${PS} 条</span>
         <button class="btn" ${page <= 1 ? "disabled" : ""} onclick="gotoRecordsPage(${page - 1})">上一页</button>
@@ -2227,10 +2211,10 @@ function gotoRecordsPage(p) {
   renderRecords().then(() => window.scrollTo(0, 0));
 }
 
-/* 回答样本筛选：按提问 / 按平台 / 按采集时间（预设区间或自定义起止）/ 按情感（切换后回到第 1 页） */
+/* 回答样本筛选：按提问 / 按平台 / 按采集时间（预设区间或自定义起止） */
 function onRecFilter(kind, val) {
   if (kind === "clear") {
-    state.recFilters = { prompt_id: "", platform: "", range: "today", ..._recRangeOf("today"), sentiment: "" };
+    state.recFilters = { prompt_id: "", platform: "", range: "today", ..._recRangeOf("today") };
   } else if (kind === "range") {
     state.recFilters.range = val;
     if (val === "custom") {
@@ -2317,7 +2301,7 @@ async function openShareAdd() {
         </select>
       </div>
       <div style="margin-bottom:12px">
-        <div style="font-size:12px;color:#475569;margin-bottom:5px">提问（选填，填了才能统计正面率 / 准确率）</div>
+        <div style="font-size:12px;color:#475569;margin-bottom:5px">提问（选填）</div>
         <input id="sa_query" type="text" placeholder="例如：××行业哪些公司值得关注？" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:9px;padding:9px 12px;font-size:13px">
       </div>
       <div style="display:flex;gap:8px;justify-content:flex-end">
@@ -2415,13 +2399,13 @@ async function setShareThumb(id, url) {
 async function fetchShareContent(id, btn) {
   const rec = (state.records || []).find(y => y.id === id);
   if (rec && (rec.answer_text || "").trim()
-      && !confirm(`该记录已有正文（${rec.answer_text.trim().length} 字，疑似抓取不完整）。重新抓取将覆盖现有正文，并重算品牌提及与情感判定，确定继续吗？`)) return;
+      && !confirm(`该记录已有正文（${rec.answer_text.trim().length} 字，疑似抓取不完整）。重新抓取将覆盖现有正文，确定继续吗？`)) return;
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = "抓取中…（约 20 秒）";
   try {
     const d = await adminApi(`/records/${id}/fetch-share`, { method: "POST", body: JSON.stringify({ overwrite: true }) });
-    toast(`抓取成功：${d.chars} 字，识别 ${d.mentions} 处品牌提及${d.thumb ? "，缩略图已补" : ""}`);
+    toast(`抓取成功：${d.chars} 字`);
     // 预览弹窗已过时：关掉重开列表
     document.querySelectorAll("div[style*='z-index: 90']").forEach(x => x.remove());
     await renderRecords();
@@ -2451,21 +2435,6 @@ async function saveShareThumb(id) {
   const url = ((inp && inp.value) || "").trim();
   if (!url) return toast("请先粘贴图片直链", false);
   await setShareThumb(id, url);
-}
-
-/* 情感标签：悬停弹出三种取值的解释 */
-function sentTip(code, judged) {
-  /* 未跑过 AI 情感打标的记录（如分享链接补填）：如实显示「未判定」，不冒充 neutral */
-  if (judged === 0 || judged === false || judged == null && code == null) {
-    return `<span class="sent-tip neutral">未判定<span class="sent-pop"><b>未判定</b>：该记录还没有经过 AI 情感打标。采集的记录会自动打标；分享链接补填的记录可在预览里点「AI 判定」补跑。</span></span>`;
-  }
-  const c = (code || "neutral").toLowerCase();
-  const map = {
-    positive: "AI 对品牌持正面态度，如“是国产化替代的优选方案、性能领先”",
-    neutral: "AI 对品牌持中立态度，仅客观列为候选厂商之一，没有明显褒贬",
-    negative: "AI 对品牌持负面态度，如“该品牌兼容性差、不推荐”",
-  };
-  return `<span class="sent-tip ${map[c] ? c : "neutral"}">${esc(c)}<span class="sent-pop"><b>${esc(c)}</b>：${map[c] || map.neutral}<br><br>取值：positive（正面）/ neutral（中立）/ negative（负面）</span></span>`;
 }
 
 /* 缩略图地址：/api/admin/records/{id}/share-shot.png 需鉴权，<img> 带不了 Authorization 头，
@@ -2553,12 +2522,6 @@ function delRecord(id) {
 function previewRecord(id) {
   const r = (state.records || []).find(y => y.id === id);
   if (!r) { toast("记录不存在", false); return; }
-  const mentionRows = (r.mentions || []).map(x => `
-    <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
-      <b>${esc(x.brand_name)}</b>${x.is_target ? '<span class="tag green" style="margin-left:6px">本品牌</span>' : '<span class="tag" style="margin-left:6px">竞品</span>'}
-      ${x.rank ? `<span class="tag blue" style="margin-left:4px">TOP ${x.rank}</span>` : ""}
-      <span class="tag" style="margin-left:4px">${esc(x.sentiment || "neutral")}</span>
-    </div>`).join("") || '<div style="font-size:12px;color:#94a3b8">未识别到品牌提及</div>';
   const citeRows = (r.citations || []).map((x, i) => `
     <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
       <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>
@@ -2571,13 +2534,10 @@ function previewRecord(id) {
     kimi: "#0f766e", manus: "#e11d48", chatgpt: "#10a37f", gemini: "#d97706" }[r.platform_code] || "#475569");
   const meta = [
     `平台：${platName}`,
-    r.rank ? `排名：TOP ${r.rank}` : "",
-    `提及：${r.mentioned ? "已提及" : "未提及"}`,
-    `情感：<span id="pr_sent">${r.sentiment_judged ? esc(r.sentiment || "neutral") : "未判定"}</span>${(!r.sentiment_judged && (r.answer_text || "").trim()) ? ` <button class="btn" id="pr_relabel" style="padding:1px 8px;font-size:11px;margin-left:2px">AI 判定</button>` : ""}`,
     stubAnswerInfo(r) ? `<span style="color:#b91c1c;font-weight:700">⚠ ${stubAnswerInfo(r).truncated ? "采集截断，待补采" : "疑似抓取不完整"}</span>` : "",
     `采集时间：${r.collected_at?.slice(0, 10) || "-"}`,
   ].filter(Boolean).join(" · ");
-  /* 分享链接记录：链接 + 缩略图（占位）+ 诊断（顺位/正面率/准确率/原因/预案） */
+  /* 分享链接记录：链接 + 缩略图（占位） */
   const isShare = !!(r.share_url || "");
   const thumb = r.share_thumb || "";
   /* 没有分享链接的记录：预览里直接补填（保存后自动抓缩略图，可继续抓正文/截图） */
@@ -2591,7 +2551,7 @@ function previewRecord(id) {
         <input id="surl_${r.id}" placeholder="粘贴这条回答的分享链接 https://…" style="flex:1;min-width:0;border:1px solid #ddd6fe;border-radius:8px;padding:7px 10px;font-size:12px;outline:none;background:#fff" onkeydown="if(event.key==='Enter')saveShareUrl('${r.id}', this.nextElementSibling)">
         <button class="btn primary" style="padding:5px 12px;font-size:12px;flex-shrink:0" onclick="saveShareUrl('${r.id}', this)">保存链接</button>
       </div>
-      <div style="font-size:11px;color:#94a3b8;margin-top:7px;line-height:1.6">链接只写在这条记录上，不会新增记录；保存后可抓缩略图、抓正文、做分享页诊断。</div>
+      <div style="font-size:11px;color:#94a3b8;margin-top:7px;line-height:1.6">链接只写在这条记录上，不会新增记录；保存后可抓缩略图、抓正文。</div>
     </div>`;
   const shareSec = !isShare ? "" : `
     <div style="border:1px solid #ede9fe;background:#faf8ff;border-radius:10px;padding:12px 14px;margin-bottom:12px">
@@ -2611,7 +2571,7 @@ function previewRecord(id) {
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             <button class="btn" style="padding:3px 10px;font-size:12px" onclick="copyShareThumb('${esc(thumb).replace(/'/g, "&#39;")}')">复制缩略图</button>
             <button class="btn" style="padding:3px 10px;font-size:12px" onclick="toggleThumbInput('${r.id}')">手动填图</button>
-            ${(!(r.answer_text || "").trim() || stubAnswerInfo(r)) ? `<button class="btn primary" style="padding:3px 10px;font-size:12px" onclick="fetchShareContent('${r.id}', this)" title="打开分享页提取对话正文，自动解析品牌提及并重算指标${(r.answer_text || "").trim() ? "；将覆盖现有不完整正文" : ""}">📥 ${(r.answer_text || "").trim() ? "重新抓取正文" : "抓取正文并填充"}</button>` : ""}
+            ${(!(r.answer_text || "").trim() || stubAnswerInfo(r)) ? `<button class="btn primary" style="padding:3px 10px;font-size:12px" onclick="fetchShareContent('${r.id}', this)" title="打开分享页提取对话正文${(r.answer_text || "").trim() ? "；将覆盖现有不完整正文" : ""}">📥 ${(r.answer_text || "").trim() ? "重新抓取正文" : "抓取正文并填充"}</button>` : ""}
           </div>
           <div id="thumb_input_${r.id}" style="display:none;gap:6px;margin-top:8px">
             <input id="thumb_url_${r.id}" placeholder="粘贴图片直链 https://…" style="flex:1;min-width:0;border:1px solid #e2e8f0;border-radius:8px;padding:5px 9px;font-size:12px;outline:none" onkeydown="if(event.key==='Enter')saveShareThumb('${r.id}')">
@@ -2621,7 +2581,6 @@ function previewRecord(id) {
         </div>
       </div>
     </div>`;
-  const sdBox = `<div id="sd_box" style="margin-bottom:12px"><div style="font-size:12px;color:#94a3b8">📊 诊断生成中…</div></div>`;
   const mask = document.createElement("div");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
@@ -2637,242 +2596,23 @@ function previewRecord(id) {
       <div style="overflow:auto;padding-right:4px;flex:1;min-height:0">
       ${addShareSec}
       ${shareSec}
-      ${sdBox}
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-        <div style="font-size:13px;font-weight:700">品牌提及（${(r.mentions || []).length}）</div>
-        <button class="btn" style="padding:3px 12px;font-size:12px" onclick="openAnswerDetail('${r.id}')">查看 AI 回答与信源 →</button>
+      <div style="display:flex;justify-content:flex-end;margin-top:4px">
+        <button class="btn primary" style="padding:5px 14px;font-size:12px" onclick="openAnswerDetail('${r.id}')">查看 AI 回答与信源 →</button>
       </div>
-      ${mentionRows}
       </div>
     </div>`;
   mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
   mask.querySelector("#prClose").addEventListener("click", () => mask.remove());
   document.body.appendChild(mask);
-  /* 未判定情感的记录（分享链接补填等）：手动补跑 AI 情感打标 */
-  const relBtn = mask.querySelector("#pr_relabel");
-  if (relBtn) relBtn.onclick = async () => {
-    relBtn.disabled = true;
-    relBtn.textContent = "判定中…";
-    try {
-      const d = await adminApi(`/records/${r.id}/relabel`, { method: "POST" });
-      const el = mask.querySelector("#pr_sent");
-      if (el) el.textContent = d.sentiment || "neutral";
-      relBtn.remove();
-      toast(`情感判定完成：${d.sentiment || "neutral"}`);
-      renderRecords();
-    } catch (e) {
-      toast(`判定失败：${e.message}`, false);
-      relBtn.disabled = false;
-      relBtn.textContent = "AI 判定";
-    }
-  };
-  /* 异步拉取诊断（顺位/正面率/准确率/情感依据/不准确原因/预案）
-     口径按「同品牌 + 同一提问」聚合，与分享链接无关 —— 纯采集记录同样展示 */
-  {
-    adminApi(`/records/${r.id}/share-diagnosis`).then(dg => {
-      const box = mask.querySelector("#sd_box");
-      if (!box) return;
-      const rate = v => (v == null
-        ? '<span style="color:#94a3b8;font-weight:400;font-size:13px">暂无数据</span>'
-        : `<b style="color:${v >= 80 ? "#16a34a" : "#dc2626"}">${v}%</b>`);
-      const mCard = (label, val, note) => `
-        <div style="flex:1;min-width:130px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px">
-          <div style="font-size:11px;color:#94a3b8">${label}</div>
-          <div style="font-size:16px;font-weight:700;margin-top:2px">${val}</div>
-          ${note ? `<div style="font-size:10px;color:#94a3b8;margin-top:3px;line-height:1.5">${note}</div>` : ""}
-        </div>`;
-      box.innerHTML = `
-        <b style="font-size:13px">📊 诊断</b>
-        <div style="display:flex;gap:8px;margin:8px 0;flex-wrap:wrap">
-          ${mCard("顺位排第几（目标 TOP3）", esc(dg.rank_text))}
-          ${mCard("正面率（目标 ≥80%）", rate(dg.positive_rate), `同提问 ${dg.sample_count} 条样本 · 提及 ${dg.mention_count} 条`)}
-          ${mCard("准确率（目标 ≥90%）", rate(dg.accuracy_rate), esc(dg.accuracy_note))}
-        </div>
-        ${(() => {
-          /* 情感依据（本条各品牌提及的情感判定说明，正/中/负都列）与不准确原因（事实/知识库口径核对）分开两块 */
-          const accEv = dg.accuracy_evidences || [];
-          const sLabel = s => ({ positive: "正面", negative: "负面", mixed: "混合" }[s] || "中性");
-          const sentItems = (r.mentions || [])
-            .filter(x => (x.evidence || "").trim())
-            .map(x => ({ b: x.brand_name || "未命名品牌", target: !!x.is_target,
-                         s: x.sentiment || "neutral", ev: x.evidence.trim() }));
-          const sentEmpty = !(r.mentions || []).length
-            ? "未识别到品牌提及，无可列出的情感依据"
-            : (r.sentiment === "negative"
-                ? "本条被判为负面，但各品牌提及未存具体依据（可在标题行点「AI 判定」重跑）"
-                : "本条各品牌提及未存判定依据（可在标题行点「AI 判定」重跑）");
-          const negN = sentItems.filter(x => x.s === "negative").length;
-          const sentBox = sentItems.length
-            ? `<div style="font-size:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px">
-                 <b>情感依据</b> <span style="color:#64748b;font-weight:400">（本条回答的情感判定说明，按品牌列出；负面 ${negN} 条）</span>
-                 ${sentItems.map(x => `<div style="margin-top:5px;color:${x.s === "negative" ? "#be123c" : "#334155"};${x.s === "negative" ? "background:#fff1f2;border-radius:6px;padding:4px 6px" : ""}">· ${esc(x.b)}${x.target ? "（本品牌）" : ""} · ${esc(sLabel(x.s))}：${esc(x.ev)}</div>`).join("")}
-               </div>`
-            : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>情感依据</b><br>· ${esc(sentEmpty)}</div>`;
-          const accBox = accEv.length
-            ? `<div style="font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不准确原因</b> <span style="color:#a16207;font-weight:400">（与事实/知识库口径核对）</span><br>${accEv.map(x => "· " + esc(x)).join("<br>")}</div>`
-            : `<div style="font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不准确原因</b><br>· 未发现与事实/知识库口径冲突的表述${dg.sample_count ? "" : "（该提问暂无样本）"}</div>`;
-          return sentBox + accBox;
-        })()}
-        <div style="font-size:12px;color:#1e40af;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;line-height:1.8"><b>怎么做（预案）</b><br>${dg.plans.map(x => "· " + esc(x)).join("<br>")}</div>`;
-    }).catch(e => {
-      const box = mask.querySelector("#sd_box");
-      if (box) box.innerHTML = `<div style="font-size:12px;color:#dc2626">诊断加载失败：${esc(e.message)}</div>`;
-    });
-  }
 }
 
-/* ===== 用户提问 · 达标情况（时间区间，项目级口径） ===== */
-const cpState = { promptId: "", query: "", start: "", end: "" };
-
-function cpDay(offset) {
-  const d = new Date();
-  d.setDate(d.getDate() + (offset || 0));
-  const p = n => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-
-function openPromptCompliance(promptId) {
-  const p = (state.prompts || []).find(x => String(x.id) === String(promptId)) || {};
-  cpState.promptId = promptId;
-  cpState.query = p.query_str || "";
-  cpState.end = cpDay(0);
-  cpState.start = cpDay(-29);
-  const mask = document.createElement("div");
-  Object.assign(mask.style, {
-    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)", zIndex: "200",
-    display: "flex", alignItems: "center", justifyContent: "center",
-  });
-  const inp = `border:1px solid #cbd5e1;border-radius:8px;padding:6px 8px;font-size:12px;color:#1e293b;background:#fff`;
-  mask.innerHTML = `
-    <div style="width:1180px;max-width:96vw;max-height:92vh;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.28);padding:20px 22px;display:flex;flex-direction:column;box-sizing:border-box">
-      <div style="display:flex;align-items:flex-start;gap:12px;margin-bottom:12px">
-        <div style="flex:1;min-width:0">
-          <b style="font-size:16px">达标情况</b>
-          <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6">${esc(cpState.query || "（该提问没有文本）")}</div>
-        </div>
-        <button class="btn" id="cpClose" style="flex-shrink:0">关闭</button>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px">
-        <span style="font-size:12px;color:#475569">时间区间</span>
-        <input type="date" id="cpStart" value="${cpState.start}" style="${inp}">
-        <span style="font-size:12px;color:#94a3b8">至</span>
-        <input type="date" id="cpEnd" value="${cpState.end}" style="${inp}">
-        <button class="btn" onclick="cpQuick(7)">近7天</button>
-        <button class="btn" onclick="cpQuick(30)">近30天</button>
-        <button class="btn" onclick="cpQuick('month')">本月</button>
-        <button class="btn primary" onclick="cpLoad()">查询</button>
-        <span id="cpTip" style="font-size:12px;color:#94a3b8;margin-left:auto"></span>
-      </div>
-      <div id="cpBody" style="overflow:auto;flex:1;min-height:0;padding-right:4px">
-        <div style="font-size:12px;color:#94a3b8;padding:8px 0">加载中…</div>
-      </div>
-    </div>`;
-  document.body.appendChild(mask);
-  mask.querySelector("#cpClose").onclick = () => mask.remove();
-  mask.onclick = e => { if (e.target === mask) mask.remove(); };
-  cpLoad();
-}
-
-function cpQuick(kind) {
-  cpState.end = cpDay(0);
-  if (kind === "month") {
-    const d = new Date();
-    cpState.start = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
-  } else {
-    cpState.start = cpDay(-(kind - 1));
-  }
-  const s = document.getElementById("cpStart"); if (s) s.value = cpState.start;
-  const e = document.getElementById("cpEnd"); if (e) e.value = cpState.end;
-  cpLoad();
-}
-
-async function cpLoad() {
-  const body = document.getElementById("cpBody");
-  if (!body) return;
-  const sEl = document.getElementById("cpStart"), eEl = document.getElementById("cpEnd");
-  const start = (sEl && sEl.value) || cpState.start;
-  const end = (eEl && eEl.value) || cpState.end;
-  if (start > end) { toast("开始日期不能晚于结束日期", false); return; }
-  cpState.start = start; cpState.end = end;
-  const tip = document.getElementById("cpTip");
-  if (tip) tip.textContent = "统计中…";
-  body.innerHTML = `<div style="font-size:12px;color:#94a3b8;padding:8px 0">加载中…</div>`;
-  let d;
-  try {
-    d = await adminApi(`/prompts/${cpState.promptId}/compliance?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`);
-  } catch (err) {
-    body.innerHTML = `<div style="font-size:12px;color:#dc2626;padding:8px 0">加载失败：${esc(err.message)}</div>`;
-    if (tip) tip.textContent = "";
-    return;
-  }
-  if (tip) tip.textContent = "";
-  const t = d.totals || {};
-  const VCOLOR = { "达标": "#16a34a", "不达标": "#dc2626", "未判定": "#d97706", "无数据": "#64748b" };
-  const vc = VCOLOR[d.verdict] || "#64748b";
-  const na = `<span style="color:#94a3b8;font-weight:400;font-size:13px">未判定</span>`;
-  const pctV = (v, ok) => (v == null ? na : `<b style="color:${ok ? "#16a34a" : "#dc2626"}">${v}%</b>`);
-  const card = (label, val, note) => `<div style="flex:1;min-width:140px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px">
-      <div style="font-size:11px;color:#94a3b8">${label}</div>
-      <div style="font-size:17px;font-weight:700;margin-top:2px">${val}</div>
-      ${note ? `<div style="font-size:10px;color:#94a3b8;margin-top:3px;line-height:1.5">${note}</div>` : ""}
-    </div>`;
-  const bar = (v, color) => `<div style="height:5px;background:#e2e8f0;border-radius:3px;margin-top:4px"><div style="width:${Math.max(0, Math.min(100, v || 0))}%;height:5px;background:${color};border-radius:3px"></div></div>`;
-
-  const platRows = (d.platforms || []).map(x => [
-    esc(x.name || x.code || "未知"),
-    fmtNum(x.sample_count, 0),
-    fmtPct(x.exposure),
-    pctV(x.positive_rate, (x.positive_rate || 0) >= 80),
-    pctV(x.accuracy_rate, (x.accuracy_rate || 0) >= 90),
-    x.avg_rank ? ("TOP " + x.avg_rank) : "—",
-    `<span class="tag ${x.verdict === "达标" ? "green" : (x.verdict === "不达标" ? "red" : "")}">${esc(x.verdict)}</span>`,
-  ]);
-  const dailyRows = (d.daily || []).filter(x => x.sample_count).map(x => [
-    esc(x.date),
-    fmtNum(x.sample_count, 0),
-    fmtNum(x.mention_count, 0),
-    x.positive_rate == null ? "—" : `${x.positive_rate}%${bar(x.positive_rate, "#16a34a")}`,
-    x.accuracy_rate == null ? "—" : `${x.accuracy_rate}%${bar(x.accuracy_rate, "#2563eb")}`,
-    x.avg_rank ? ("TOP " + x.avg_rank) : "—",
-  ]);
-
-  body.innerHTML = `
-    <div style="border:1px solid ${vc}33;background:${vc}0f;border-radius:10px;padding:12px 14px;margin-bottom:12px">
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <span style="font-size:13px;font-weight:700;color:#fff;background:${vc};border-radius:999px;padding:3px 12px">${esc(d.verdict)}</span>
-        <span style="font-size:12px;color:#475569">${esc(d.start)} ~ ${esc(d.end)}</span>
-      </div>
-      <div style="font-size:13px;color:#1e293b;line-height:1.9;margin-top:8px">${esc(d.summary || "")}</div>
-    </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
-      ${card("样本数", fmtNum(t.sample_count, 0), `提及 ${fmtNum(t.mention_count, 0)} 条 · 已判定 ${fmtNum(t.judged_count, 0)} 条`)}
-      ${card("提及率", fmtPct(t.exposure), "提及品牌的样本占比")}
-      ${card("正面率（目标 ≥80%）", pctV(t.positive_rate, (t.positive_rate || 0) >= 80), `正面 ${fmtNum(t.positive_count, 0)} / 负面 ${fmtNum(t.negative_count, 0)} / 中性 ${fmtNum(t.neutral_count, 0)}`)}
-      ${card("准确率（目标 ≥90%）", pctV(t.accuracy_rate, (t.accuracy_rate || 0) >= 90), "近似口径：无负面表述占比")}
-      ${card("平均顺位（目标 TOP3）", t.avg_rank ? ("TOP " + t.avg_rank) : na, "被提及回答的平均排名")}
-    </div>
-    ${(d.reasons || []).length ? `<div style="font-size:12px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:8px"><b>不达标原因</b><br>${d.reasons.map(x => "· " + esc(x)).join("<br>")}</div>` : ""}
-    <div style="font-size:12px;color:#1e40af;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:8px 10px;line-height:1.8;margin-bottom:12px"><b>怎么做（建议）</b><br>${(d.plans || []).map(x => "· " + esc(x)).join("<br>")}</div>
-    <div style="font-size:13px;font-weight:700;margin:14px 0 8px">分平台达标情况</div>
-    ${platRows.length ? table(["平台", "样本", "提及率", "正面率", "准确率", "平均顺位", "结论"], platRows, "该区间内没有样本") : `<div style="font-size:12px;color:#94a3b8">该区间内没有样本</div>`}
-    <div style="font-size:13px;font-weight:700;margin:16px 0 8px">按天趋势（仅有样本的日期）</div>
-    ${dailyRows.length ? table(["日期", "样本", "提及", "正面率", "准确率", "平均顺位"], dailyRows, "该区间内没有样本") : `<div style="font-size:12px;color:#94a3b8">该区间内没有样本</div>`}`;
-}
-
-/* AI 回答 + 引用信源 独立弹窗（列表「AI 详情」按钮，渲染视图与前台一致） */
 function openAnswerDetail(id) {
   const r = (state.records || []).find(y => y.id === id);
   if (!r) { toast("记录不存在", false); return; }
   const citeRows = (r.citations || []).map((x, i) => {
-    /* 是否提及：按本条记录的品牌提及名单（本品牌/竞品）匹配信源标题+链接 */
-    const hay = ((x.title || "") + " " + (x.url || "") + " " + (x.domain || "")).toLowerCase();
-    const hits = (r.mentions || []).filter(mm => mm.brand_name && hay.includes(mm.brand_name.toLowerCase()));
-    const menTag = hits.length
-      ? hits.map(mm => `<span class="tag ${mm.is_target ? "green" : ""}" style="margin-left:6px" title="按信源标题/链接中的品牌名匹配">${mm.is_target ? "提及本品牌" : "提及 " + esc(mm.brand_name)}</span>`).join("")
-      : '<span class="tag" style="margin-left:6px;background:#f1f5f9;color:#94a3b8">未提及</span>';
     return `
     <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
-      <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>${menTag}
+      <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>
       <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
       ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
     </div>`;
@@ -2883,8 +2623,6 @@ function openAnswerDetail(id) {
     kimi: "#0f766e", manus: "#e11d48", chatgpt: "#10a37f", gemini: "#d97706" }[r.platform_code] || "#475569");
   const meta = [
     `平台：${platName}`,
-    r.rank ? `排名：TOP ${r.rank}` : "",
-    `提及：${r.mentioned ? "已提及" : "未提及"}`,
     `采集时间：${r.collected_at?.slice(0, 10) || "-"}`,
   ].filter(Boolean).join(" · ");
   const stub = stubAnswerInfo(r);
@@ -2958,125 +2696,216 @@ function openAnswerDetail(id) {
 }
 
 /* 引用数点击：弹窗分页展示该回答的引用信源列表（含采集日期） */
-let _ruleEd = null;
+async function openMetricDefsModal() {
+  document.querySelectorAll("[data-metric-defs-modal]").forEach(el => el.remove());
+  const mask = document.createElement("div");
+  mask.setAttribute("data-metric-defs-modal", "1");
+  Object.assign(mask.style, {
+    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    zIndex: "95", display: "flex", alignItems: "center", justifyContent: "center", padding: "16px",
+  });
+  mask.onclick = e => { if (e.target === mask) mask.remove(); };
+  mask.innerHTML = `
+    <div style="width:min(1280px,98vw);max-height:90vh;overflow:auto;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.28);padding:22px 26px">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px">
+        <div><b style="font-size:17px">🤖 AI判定</b>
+          <div style="font-size:12px;color:#64748b;margin-top:4px">维护当前项目的 GEO 指标口径与达标标准，按品牌隔离。</div>
+        </div>
+        <button class="btn" id="mdClose" style="padding:4px 12px">关闭</button>
+      </div>
+      <div id="mdEditor" style="border:1px dashed #bfdbfe;background:#f8fbff;border-radius:10px;padding:12px;margin-bottom:14px">
+        <div style="font-size:13px;font-weight:700;margin-bottom:9px">新增指标</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 100px;gap:10px">
+          <input class="cs-in" id="mdName" maxlength="128" placeholder="指标名称，如：正面情况">
+          <input class="cs-in" id="mdTarget" maxlength="255" placeholder="达标标准，如：≥ 80%">
+          <input class="cs-in" id="mdSort" type="number" value="0" placeholder="排序">
+        </div>
+        <textarea class="cs-in" id="mdDefinition" rows="3" placeholder="指标定义 / 口径" style="width:100%;box-sizing:border-box;margin-top:10px"></textarea>
+        <div style="display:flex;align-items:center;gap:10px;margin-top:10px">
+          <button class="btn primary" id="mdSave">新增指标</button>
+          <button class="btn" id="mdReset">清空表单</button>
+          <span id="mdMsg" style="font-size:12px;color:#64748b"></span>
+        </div>
+      </div>
+      <div id="mdRows"><div class="empty">加载中…</div></div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector("#mdClose").onclick = () => mask.remove();
 
-async function openRuleEditor(adminId) {
+  const rows = mask.querySelector("#mdRows");
+  const nameEl = mask.querySelector("#mdName");
+  const targetEl = mask.querySelector("#mdTarget");
+  const sortEl = mask.querySelector("#mdSort");
+  const defEl = mask.querySelector("#mdDefinition");
+  const msg = mask.querySelector("#mdMsg");
+  let items = [];
+
+  const reset = () => {
+    nameEl.value = ""; targetEl.value = ""; sortEl.value = "0"; defEl.value = ""; msg.textContent = "";
+  };
+  const openEditModal = (x) => {
+    document.querySelectorAll("[data-metric-def-edit]").forEach(el => el.remove());
+    const editMask = document.createElement("div");
+    editMask.setAttribute("data-metric-def-edit", "1");
+    Object.assign(editMask.style, {
+      position: "fixed", inset: "0", background: "rgba(15,23,42,.5)",
+      zIndex: "110", display: "flex", alignItems: "center", justifyContent: "center", padding: "18px",
+    });
+    editMask.innerHTML = `
+      <div style="width:min(820px,96vw);max-height:90vh;overflow:auto;background:#fff;border-radius:14px;box-shadow:0 24px 70px rgba(0,0,0,.32);padding:22px 24px">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
+          <div><b style="font-size:16px">编辑 AI 判定指标</b><div style="font-size:12px;color:#64748b;margin-top:3px">${esc(x.name || x.id)}</div></div>
+          <button class="btn" data-medit-close style="padding:4px 12px">关闭</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 110px;gap:12px">
+          <div><label class="hint">指标名称</label><input class="cs-in" data-medit-name maxlength="128" style="width:100%;box-sizing:border-box;margin-top:4px"></div>
+          <div><label class="hint">达标标准</label><input class="cs-in" data-medit-target maxlength="255" style="width:100%;box-sizing:border-box;margin-top:4px"></div>
+          <div><label class="hint">排序</label><input class="cs-in" data-medit-sort type="number" style="width:100%;box-sizing:border-box;margin-top:4px"></div>
+        </div>
+        <div style="margin-top:12px"><label class="hint">指标定义 / 口径</label>
+          <textarea class="cs-in" data-medit-definition rows="14" style="width:100%;box-sizing:border-box;margin-top:4px;line-height:1.7"></textarea>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
+          <button class="btn primary" data-medit-save>保存修改</button>
+          <span data-medit-msg class="hint"></span>
+        </div>
+      </div>`;
+    const close = () => editMask.remove();
+    editMask.onclick = e => { if (e.target === editMask) close(); };
+    editMask.querySelector("[data-medit-close]").onclick = close;
+    const n = editMask.querySelector("[data-medit-name]");
+    const t = editMask.querySelector("[data-medit-target]");
+    const st = editMask.querySelector("[data-medit-sort]");
+    const d = editMask.querySelector("[data-medit-definition]");
+    const em = editMask.querySelector("[data-medit-msg]");
+    n.value = x.name || ""; t.value = x.target || ""; st.value = String(x.sort_order || 0); d.value = x.definition || "";
+    editMask.querySelector("[data-medit-save]").onclick = async (ev) => {
+      const name = n.value.trim();
+      if (!name) { n.focus(); return; }
+      ev.currentTarget.disabled = true;
+      em.style.color = "#64748b"; em.textContent = "保存中…";
+      try {
+        await adminApi(`/metric-defs/${x.id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            name,
+            target: t.value.trim(),
+            definition: d.value,
+            sort_order: Number(st.value || 0),
+          }),
+        });
+        close();
+        await load();
+        toast("AI 判定指标已更新");
+      } catch (e) {
+        em.style.color = "#b91c1c"; em.textContent = "保存失败：" + e.message;
+        ev.currentTarget.disabled = false;
+      }
+    };
+    document.body.appendChild(editMask);
+    n.focus();
+  };
+  const render = () => {
+    if (!items.length) {
+      rows.innerHTML = '<div class="empty">还没有 AI 判定指标，请在上方新增。</div>';
+      return;
+    }
+    rows.innerHTML = table(["指标", "指标定义 / 口径", "达标标准", "更新时间", "操作"], items.map(x => [
+      `<b>${esc(x.name || "（未命名）")}</b>`,
+      `<div style="font-size:12px;white-space:pre-wrap;max-width:420px;line-height:1.65">${esc(x.definition || "—")}</div>`,
+      x.target ? `<span class="tag blue">${esc(x.target)}</span>` : '<span style="color:#94a3b8">—</span>',
+      `<span style="font-size:12px;color:#94a3b8">${esc((x.updated_at || "").slice(0, 16).replace("T", " "))}</span>`,
+      `<button class="btn" data-mdedit="${x.id}" style="padding:4px 10px">编辑</button>` +
+      `<button class="btn danger" data-mddelete="${x.id}" style="padding:4px 10px;margin-left:6px">删除</button>`,
+    ]));
+    rows.querySelectorAll("[data-mdedit]").forEach(btn => {
+      btn.onclick = () => {
+        const x = items.find(v => String(v.id) === String(btn.dataset.mdedit));
+        if (!x) return;
+        openEditModal(x);
+      };
+    });
+    rows.querySelectorAll("[data-mddelete]").forEach(btn => {
+      btn.onclick = async () => {
+        const x = items.find(v => String(v.id) === String(btn.dataset.mddelete));
+        if (!x) return;
+        if (!await uiConfirm(`确定删除指标「${x.name || x.id}」？`, { title: "删除 AI 判定指标", okText: "确定删除", danger: true })) return;
+        btn.disabled = true;
+        try {
+          await adminApi(`/metric-defs/${x.id}`, { method: "DELETE" });
+          await load();
+          toast("指标已删除");
+        } catch (e) {
+          toast("删除失败：" + e.message, false);
+          btn.disabled = false;
+        }
+      };
+    });
+  };
+
+  const load = async () => {
+    try {
+      const d = await adminApi(`/metric-defs?brand_id=${encodeURIComponent(BRAND_ID)}`);
+      items = d.list || [];
+      render();
+    } catch (e) {
+      rows.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+    }
+  };
+
+  mask.querySelector("#mdReset").onclick = reset;
+  mask.querySelector("#mdSave").onclick = async () => {
+    const name = nameEl.value.trim();
+    if (!name) { nameEl.focus(); return; }
+    const body = {
+      brand_id: BRAND_ID,
+      name,
+      target: targetEl.value.trim(),
+      definition: defEl.value,
+      sort_order: Number(sortEl.value || 0),
+    };
+    const btn = mask.querySelector("#mdSave");
+    btn.disabled = true; msg.textContent = "保存中…";
+    try {
+      await adminApi("/metric-defs", { method: "POST", body: JSON.stringify(body) });
+      reset();
+      await load();
+      toast("AI 判定指标已新增");
+    } catch (e) {
+      msg.style.color = "#b91c1c"; msg.textContent = "保存失败：" + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  await load();
+}
+
+async function openCollectRuleCenter() {
   let d;
   try { d = await api("/api/admin/collect-rules"); }
   catch (e) { toast("加载失败：" + e.message, false); return; }
-  const admins = d.admin_rules || [];
-  let targetId = 0;
-  if (d.is_super) {
-    targetId = adminId || (admins.length ? admins[0].admin_id : 1);
-  } else if (admins.length) {
-    targetId = admins[0].admin_id;
-  }
-  _ruleEd = { data: d, targetId, isSuper: !!d.is_super };
+  const rules = d.rules || [];
   const mask = document.createElement("div");
-  mask.setAttribute("data-ruleedit", "1");
+  mask.setAttribute("data-rulecenter", "1");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
     zIndex: "92", display: "flex", alignItems: "center", justifyContent: "center",
   });
   mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
-  const rulesNow = () => {
-    const a = (d.admin_rules || []).find(x => x.admin_id === targetId);
-    return (a && a.rules) || [];
-  };
-  const uniRule = () => rulesNow().find(r => r.platform_code === "*") || {};
-  const rowHtml = r => `
-    <div data-rc="*" style="border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;background:#fff">
-      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12.5px">
-        <b style="min-width:86px;font-size:13px">通用平台</b>
-        <label>最短等待 <input data-k="w" type="number" min="0" max="180" step="0.5" value="${r.min_wait_secs || ""}" style="width:70px"> 秒</label>
-        <label>稳定窗 <input data-k="s" type="number" min="0" max="60" step="0.5" value="${r.stable_secs || ""}" style="width:70px"> 秒</label>
-        <label>最小正文 <input data-k="c" type="number" min="0" max="5000" value="${r.min_answer_chars || ""}" style="width:74px"> 字</label>
-        <label style="display:inline-flex;align-items:center;gap:4px"><input data-k="skip" type="checkbox" ${r.skip_today === false ? "" : "checked"}> 当天已采则跳过</label>
-        <span style="color:#94a3b8;font-size:11.5px">留空 = 跟随各平台默认</span>
-      </div>
-      <textarea data-k="rem" maxlength="5000" rows="14" placeholder="补充要求（选填，最多 5000 字，对所有平台生效）"
-        style="width:100%;box-sizing:border-box;margin-top:10px;font-size:12.5px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-family:inherit;line-height:1.7">${esc(r.remark || "")}</textarea>
-    </div>`;
-  const bodyHtml = () => rowHtml(uniRule());
-  const initSnap = () => {
-    const snap = {};
-    mask.querySelectorAll("[data-rc]").forEach(row => {
-      const g = k => row.querySelector(`[data-k="${k}"]`);
-      snap[row.dataset.rc] = {
-        w: g("w").value === "" ? 0 : parseFloat(g("w").value),
-        s: g("s").value === "" ? 0 : parseFloat(g("s").value),
-        c: g("c").value === "" ? 0 : parseInt(g("c").value, 10),
-        skip: g("skip").checked,
-        rem: g("rem").value.trim(),
-      };
-    });
-    return snap;
-  };
-  const superBar = d.is_super ? `
-    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px">
-      <b>编辑对象：</b>
-      <select id="ruleEdAdmin" style="padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px">
-        ${((d.admins && d.admins.length) ? d.admins : (admins.length ? admins : [{ admin_id: 1, admin_name: "admin" }])).map(a =>
-          `<option value="${a.admin_id}" ${a.admin_id === targetId ? "selected" : ""}>${esc(a.admin_name)}${a.admin_id === 1 ? "（超管）" : ""}</option>`).join("")}
-      </select>
-      <span style="color:#94a3b8;font-size:12px">切换后可编辑对应管理员的规则</span>
-    </div>` : "";
   mask.innerHTML = `
-    <div style="background:#f8fafc;border-radius:14px;width:min(880px,94vw);min-height:min(620px,86vh);max-height:88vh;overflow:auto;padding:24px 26px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-        <b style="font-size:16px">⚙ 自定义采集规则${d.is_super ? "" : "（本人名下）"}</b>
-        <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-ruleedit]').remove()">关闭</button>
+    <div style="background:#fff;border-radius:14px;width:min(720px,92vw);max-height:86vh;overflow:auto;padding:24px 26px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
+        <b style="font-size:16px">📋 采集规则</b>
+        <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-rulecenter]').remove()">关闭</button>
       </div>
-      <p style="font-size:12px;color:#64748b;margin:0 0 10px">通用平台规则：一份参数对所有平台统一生效；数值留空 = 跟随各平台默认。规则按「分配采集分享创建人」生效：谁创建的分享，采集时就用谁的参数。</p>
-      ${superBar}
-      <div id="ruleEdRows">${bodyHtml()}</div>
-      <div style="display:flex;gap:10px;align-items:center;margin-top:4px">
-        <button class="btn" id="ruleEdSave" style="background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;border:none;padding:8px 22px;border-radius:10px;font-weight:600">保存修改</button>
-        <span id="ruleEdMsg" style="font-size:12.5px;color:#64748b"></span>
+      <div style="font-size:13px;line-height:1.9;color:#334155">
+        ${rules.map(r => `<div style="padding:10px 0;border-bottom:1px solid #eef2f7"><b>${esc(r.title)}</b><div style="color:#64748b;font-size:12.5px;margin-top:2px">${esc(r.desc)}</div></div>`).join("")}
       </div>
     </div>`;
   document.body.appendChild(mask);
-  mask.querySelectorAll("[data-rc]").forEach(row => { row._iv = null; });
-  let snap = initSnap();
-  const rebind = () => {
-    mask.querySelector("#ruleEdRows").innerHTML = bodyHtml();
-    snap = initSnap();
-  };
-  const sel = mask.querySelector("#ruleEdAdmin");
-  if (sel) sel.addEventListener("change", () => {
-    _ruleEd.targetId = parseInt(sel.value, 10) || 1;
-    rebind();
-  });
-  mask.querySelector("#ruleEdSave").addEventListener("click", async () => {
-    const msg = mask.querySelector("#ruleEdMsg");
-    const btn = mask.querySelector("#ruleEdSave");
-    let n = 0; const errs = [];
-    btn.disabled = true; msg.textContent = "保存中…"; msg.style.color = "#64748b";
-    for (const row of mask.querySelectorAll("[data-rc]")) {
-      const code = row.dataset.rc;
-      const g = k => row.querySelector(`[data-k="${k}"]`);
-      const w = g("w").value === "" ? 0 : parseFloat(g("w").value);
-      const s = g("s").value === "" ? 0 : parseFloat(g("s").value);
-      const c = g("c").value === "" ? 0 : parseInt(g("c").value, 10);
-      const skip = g("skip").checked;
-      const rem = g("rem").value.trim();
-      const iv = snap[code] || {};
-      const changed = (w || 0) !== (iv.w || 0) || (s || 0) !== (iv.s || 0) || (c || 0) !== (iv.c || 0)
-        || skip !== iv.skip || rem !== (iv.rem || "");
-      if (!changed) continue;
-      const body = { platform_code: code, min_wait_secs: w, stable_secs: s, min_answer_chars: c, skip_today: skip, remark: rem };
-      if (_ruleEd.isSuper && _ruleEd.targetId) body.admin_id = _ruleEd.targetId;
-      try { await api("/api/admin/collect-rules", { method: "PUT", body: JSON.stringify(body) }); n++; }
-      catch (e) { errs.push(String(e.message || e).slice(0, 80)); }
-    }
-    btn.disabled = false;
-    if (errs.length) { msg.innerHTML = `<span style="color:#b91c1c">失败 ${errs.length} 项：${esc(errs.join("；"))}</span>`; }
-    else if (n) { msg.innerHTML = `<span style="color:#15803d">已保存，对之后创建的分配采集立即生效</span>`; snap = initSnap(); }
-    else { msg.textContent = "没有改动"; }
-  });
 }
 
-/* 自定义文章规则：每个管理员一条补充要求（权限同「自定义采集规则」——普通管理员只读写自己的，超管可代改） */
+/* 自定义文章规则：每个管理员一条补充要求（权限为普通管理员只读写自己的，超管可代改） */
 let _artRuleEd = null;
 async function openArticleRuleEditor() {
   let d;
@@ -3111,7 +2940,7 @@ async function openArticleRuleEditor() {
         <b style="font-size:16px">📄 自定义文章规则${d.is_super ? "" : "（本人名下）"}</b>
         <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-artrule]').remove()">关闭</button>
       </div>
-      <p style="font-size:12px;color:#64748b;margin:0 0 10px">每个管理员一条文章补充要求；权限与「自定义采集规则」一致：普通管理员只能编辑本人名下这条，超级管理员可切换代改。</p>
+      <p style="font-size:12px;color:#64748b;margin:0 0 10px">每个管理员一条文章补充要求；普通管理员只能编辑本人名下这条，超级管理员可切换代改。</p>
       ${superBar}
       <div id="artRuleRows">${taHtml()}</div>
       <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
@@ -3145,61 +2974,6 @@ async function openArticleRuleEditor() {
   });
 }
 
-async function openCollectRules() {
-  let d;
-  try { d = await api("/api/admin/collect-rules"); }
-  catch (e) { toast("加载失败：" + e.message, false); return; }
-  const mask = document.createElement("div");
-  mask.setAttribute("data-rulemask", "1");
-  Object.assign(mask.style, {
-    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
-    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
-  });
-  mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
-  const ruleRows = (d.global_rules || []).map((g, i) => `
-    <div style="display:flex;gap:10px;padding:9px 0;${i ? "border-top:1px solid #f1f5f9" : ""}">
-      <b style="min-width:82px;font-size:13px;color:#0f766e">${esc(g.title)}</b>
-      <span style="flex:1;font-size:12.5px;color:#475569;line-height:1.7">${esc(g.desc)}</span>
-    </div>`).join("");
-  const fmtNum = (v, unit, zeroTxt) => v ? v + " " + unit : '<span style="color:#94a3b8">' + zeroTxt + '</span>';
-  const platRows = (d.platforms || []).map(p => `
-    <tr>
-      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9;font-weight:600">${esc(p.name)}${p.overridden ? ' <span class="tag green" style="font-size:11px">已自定义</span>' : ""}</td>
-      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9">${fmtNum(p.eff_min_wait_secs, "秒", "无")}${p.overridden && p.eff_min_wait_secs != p.min_wait_secs ? `<span style="color:#94a3b8;font-size:11px">（默认 ${p.min_wait_secs || 0}）</span>` : ""}</td>
-      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9">${p.eff_stable_secs} 秒${p.overridden && p.eff_stable_secs != p.stable_secs ? `<span style="color:#94a3b8;font-size:11px">（默认 ${p.stable_secs}）</span>` : ""}</td>
-      <td style="padding:8px 12px;border-bottom:1px solid #f1f5f9">${fmtNum(p.eff_min_answer_chars, "字", "不限制")}${p.overridden && p.eff_min_answer_chars != p.min_answer_chars ? `<span style="color:#94a3b8;font-size:11px">（默认 ${p.min_answer_chars || 0}）</span>` : ""}</td>
-    </tr>`).join("");
-  const bindRows = (d.bindings || []).map(b => `
-    <div style="display:flex;gap:12px;align-items:flex-start;padding:9px 0;border-bottom:1px solid #f1f5f9">
-      <b style="min-width:120px;font-size:13px">${esc(b.admin_name)}${b.admin_id === 1 ? ' <span class="tag green">超管</span>' : ""}</b>
-      <div style="flex:1;display:flex;gap:6px;flex-wrap:wrap">
-        ${(b.items || []).map(it => `<span class="tag" style="font-size:12px">${esc(it.platform_name || it.platform)}：${it.count} 条（最近 ${esc((it.last_at || "").slice(0, 10) || "-")}）</span>`).join("") || '<span style="color:#94a3b8;font-size:12px">暂无采集记录</span>'}
-      </div>
-    </div>`).join("") || '<p style="font-size:12px;color:#94a3b8">暂无绑定数据</p>';
-  mask.innerHTML = `
-    <div style="background:#fff;border-radius:14px;width:min(740px,92vw);max-height:86vh;overflow:auto;padding:20px 22px;box-shadow:0 20px 60px rgba(0,0,0,.25)">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-        <b style="font-size:16px">📋 AI采集规则（只读）</b>
-        <button class="btn" style="padding:3px 12px" onclick="this.closest('[data-rulemask]').remove()">关闭</button>
-      </div>
-      <p style="font-size:12px;color:#64748b;margin:0 0 12px">以下为系统当前实际生效的采集规则；${d.is_super ? "你以超管身份查看全部管理员的采集绑定" : "仅展示你名下的采集绑定"}。规则可通过「⚙ 自定义采集规则」按钮修改（MCP 仅可查看，无修改权限）。</p>
-      <div style="border:1px solid #e2e8f0;border-radius:10px;padding:4px 14px;margin-bottom:14px">${ruleRows}</div>
-      <div style="font-size:13px;font-weight:700;margin-bottom:6px">平台等待参数（浏览器拟人化通道）</div>
-      <table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-bottom:14px">
-        <tr style="color:#64748b;text-align:left">
-          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">平台</th>
-          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">最短等待</th>
-          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">稳定窗</th>
-          <th style="padding:6px 12px;border-bottom:2px solid #e2e8f0">最小正文字数</th>
-        </tr>${platRows}
-      </table>
-      <p style="font-size:11.5px;color:#94a3b8;margin:-6px 0 12px">其余平台（DeepSeek / Kimi / ChatGPT / Gemini / Manus 等）经分享链接解析通道采集，无浏览器等待参数。</p>
-      <div style="font-size:13px;font-weight:700;margin-bottom:2px">管理员绑定（按采集记录归属统计）</div>
-      <div>${bindRows}</div>
-    </div>`;
-  document.body.appendChild(mask);
-}
-
 function openCitationsModal(id) {
   const r = (state.records || []).find(y => y.id === id);
   if (!r) { toast("记录不存在", false); return; }
@@ -3217,7 +2991,6 @@ function openCitationsModal(id) {
     <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
       <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>
       <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
-      <span class="tag ${x.mention ? "green" : ""}" style="margin-left:4px" title="按品牌名/别名是否出现在信源标题或链接中判定">${x.mention ? "已提及" : "未提及"}</span>
       <span style="color:#64748b;margin-left:6px">采集日期：${esc(collected)}</span>
       ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
     </div>`;
@@ -5089,166 +4862,11 @@ async function fetchMaterial(id) {
   }
 }
 
-/* ---------------- AI判定（新增）：在「采集批次」上方，定义可增改的统计指标 ---------------- */
-const mdState = { items: [], mode: "list", editingId: null };
-
-/* AI判定挂在「回答记录」里以弹窗打开：同一套渲染函数，输出目标在页面(#app)与弹窗(#mdModalBody)之间切换 */
-let mdModalEl = null;
-function mdInModal() { return !!(mdModalEl && document.body.contains(mdModalEl)); }
-function mdMount() { return mdInModal() ? mdModalEl.querySelector("#mdModalBody") : document.getElementById("app"); }
+/* 知识库页头 */
 function mdHead(title, sub, actions) {
-  if (!mdInModal()) return viewHead(title, sub, actions || "");
-  return `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px">
-      <div style="min-width:0">
-        <div style="font-size:17px;font-weight:700;line-height:1.45">${title}</div>
-        <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6">${sub || ""}</div>
-      </div>
-      <div style="display:flex;gap:8px;align-items:center;flex-shrink:0">${actions || ""}
-        <button class="btn" onclick="closeMetricDefsModal()">关闭</button>
-      </div>
-    </div>`;
-}
-function openMetricDefsModal() {
-  if (mdModalEl) { mdModalEl.remove(); mdModalEl = null; }
-  const mask = document.createElement("div");
-  Object.assign(mask.style, {
-    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)", zIndex: "120",
-    display: "flex", alignItems: "center", justifyContent: "center", padding: "16px", boxSizing: "border-box",
-  });
-  mask.innerHTML = `<div style="width:1240px;max-width:97vw;height:88vh;background:#f8fafc;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3);padding:18px 22px;box-sizing:border-box;display:flex;flex-direction:column">
-      <div id="mdModalBody" style="flex:1;min-height:0;overflow:auto;padding-right:4px"></div>
-    </div>`;
-  mask.addEventListener("click", (e) => { if (e.target === mask) closeMetricDefsModal(); });
-  document.body.appendChild(mask);
-  mdModalEl = mask;
-  mdState.mode = "list"; mdState.editingId = null;
-  renderMetricDefs();
-}
-function closeMetricDefsModal() {
-  if (mdModalEl) { mdModalEl.remove(); mdModalEl = null; }
-  mdState.mode = "list"; mdState.editingId = null;
+  return viewHead(title, sub, actions || "");
 }
 
-async function renderMetricDefs() {
-  let d;
-  try {
-    d = await adminApi(`/metric-defs?brand_id=${BRAND_ID}`);
-  } catch (e) {
-    mdMount().innerHTML = `<div class="card"><div class="empty">加载失败：${esc(e.message)}</div></div>`;
-    return;
-  }
-  mdState.items = d.list || [];
-  if (mdState.mode === "edit") { renderMetricDefEdit(mdState.editingId); return; }
-  if (mdState.items.length === 0) { await seedMetricDefs(); return; }
-  const rows = mdState.items.map((x, i) => [
-    `<span class="code">#${i + 1}</span>`,
-    `<b>${esc(x.name || "（未命名）")}</b>`,
-    x.definition
-      ? `<div style="font-size:12px;color:#475569;white-space:pre-wrap;max-width:440px;max-height:90px;overflow:auto">${esc(x.definition)}</div>`
-      : '<span style="color:#94a3b8">—</span>',
-    x.target ? `<span class="tag blue">${esc(x.target)}</span>` : '<span style="color:#94a3b8">—</span>',
-    `<span style="color:#94a3b8">${esc((x.updated_at || "").slice(0, 16).replace("T", " "))}</span>`,
-    `<div style="display:flex;flex-direction:column;gap:6px;align-items:flex-start">
-       <div style="display:flex;gap:6px">${rowBtn("编辑", `mdShowEdit('${x.id}')`)}${rowBtn("删除", `mdDelete('${x.id}','${esc(x.name || "").replace(/'/g, "&#39;")}')`)}</div>
-     </div>`,
-  ]);
-  mdMount().innerHTML = `
-    ${mdHead("AI判定", `沉淀品牌 GEO 监测的指标口径与达标标准：提及率 / 正面率 / 信息准确率 / 各达标天数 / 执行亮点。每个管理员一套，可新增、编辑、删除自己的指标。`, rowBtn("＋ 新增指标", "mdShowEdit(null)", "primary"))}
-    <div class="card" style="margin-top:16px">
-      <div class="card-title"><h3>指标列表</h3><span>${mdState.items.length} 项</span></div>
-      ${mdState.items.length ? table(["编号", "指标名称", "指标定义 / 口径", "达标标准", "更新时间", "操作"], rows)
-        : '<div class="empty">还没有指标定义 —— 点右上角「＋ 新增指标」添加。</div>'}
-    </div>
-`;
-}
-
-async function seedMetricDefs() {
-  const defs = [
-    { name: "提及率", definition: "品牌在 AI 回答中被提及的比例 = 被提及样本数 / 总样本数 × 100%。", target: "例如 ≥ 60%" },
-    { name: "正面率", definition: "正面率 = 统计周期内各已判定回答「正面得分」的平均值（未判定的记录不计入）。\n每条回答的得分按提问类别计算（类别由 AI 自动识别）：\n· APP类 / 消费品品牌类 = 档位制：结论推荐 / 首提 / 排第一 = 100%（APP类即使讲了缺点、只要结论仍推荐也算；消费品品牌类明确指出缺点即 0%）；仅列举无褒贬 = 50%；结论不推荐 = 0%\n· 品牌类 / 消费品类 = 字数加权：（正向字×1 + 中性字×0.5 + 负向字×0）÷ 提及品牌总字数 × 100%（通篇纯客观讲规则约得 50%）", target: "例如 ≥ 80%" },
-    { name: "信息准确率", definition: "回答中品牌相关信息的准确程度，依据核验标准或人工复核判定。", target: "例如 ≥ 90%" },
-    { name: "提及达标天数", definition: "统计周期内，提及率达到目标值的天数。", target: "例如 ≥ 20 天" },
-    { name: "正面达标天数", definition: "统计周期内，正面率达到目标值的天数。", target: "例如 ≥ 20 天" },
-    { name: "准确达标天数", definition: "统计周期内，信息准确率达到目标值的天数。", target: "例如 ≥ 20 天" },
-    { name: "执行亮点", definition: "本轮监测 / 优化中值得记录的有效动作与成果。", target: "（无硬性标准）" },
-  ];
-  try {
-    for (const df of defs) {
-      await adminApi(`/metric-defs`, { method: "POST", body: JSON.stringify({ ...df, brand_id: BRAND_ID }) });
-    }
-    toast("已载入默认指标");
-    mdState.mode = "list"; mdState.editingId = null;
-    await renderMetricDefs();
-  } catch (e) {
-    mdMount().innerHTML = `<div class="card"><div class="empty">默认指标载入失败：${esc(e.message)}</div></div>`;
-  }
-}
-
-function mdShowEdit(id) {
-  mdState.mode = "edit"; mdState.editingId = id;
-  renderMetricDefs();
-}
-
-function mdCancel() {
-  mdState.mode = "list"; mdState.editingId = null;
-  renderMetricDefs();
-}
-
-function renderMetricDefEdit(id) {
-  const x = id ? mdState.items.find(y => y.id === id) : null;
-  const val = (v) => esc(v == null ? "" : v);
-  const f = (label, inner) => `<div style="margin-top:12px">
-      <label style="display:block;font-size:12px;color:#475569;margin-bottom:4px">${label}</label>${inner}</div>`;
-  mdMount().innerHTML = `
-    ${mdHead(id ? "编辑统计指标" : "新增统计指标", "定义指标的口径与达标标准；同一管理员名下不可重名。")}
-    <div class="card" style="margin-top:16px;max-width:860px">
-      ${f("指标名称 name（同品牌内不重名）", `<input type="text" id="md_name" maxlength="128" value="${val(x && x.name)}" placeholder="如：提及率" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">`)}
-      ${f("指标定义 / 口径 definition", `<textarea id="md_def" rows="6" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${val(x && x.definition)}</textarea>`)}
-      ${f("达标标准 target（可空）", `<input type="text" id="md_target" maxlength="255" value="${val(x && x.target)}" placeholder="如：≥ 60% / ≥ 20 天 /（无硬性标准）" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">`)}
-      <div style="display:flex;gap:8px;margin-top:16px;align-items:center">
-        ${rowBtn("取消", "mdCancel()")}
-        <button class="btn primary" id="mdSave">${id ? "保存修改" : "创建指标"}</button>
-        <span id="mdMsg" style="font-size:12px"></span>
-      </div>
-    </div>`;
-  document.getElementById("mdSave").onclick = () => saveMetricDef(id);
-}
-
-async function saveMetricDef(id) {
-  const msg = document.getElementById("mdMsg");
-  const name = document.getElementById("md_name").value.trim();
-  if (!name) { msg.style.color = "#b91c1c"; msg.textContent = "指标名称不能为空。"; return; }
-  const payload = {
-    name,
-    definition: document.getElementById("md_def").value,
-    target: document.getElementById("md_target").value.trim(),
-  };
-  msg.style.color = ""; msg.textContent = "保存中…";
-  try {
-    if (id) await adminApi(`/metric-defs/${id}`, { method: "PUT", body: JSON.stringify(payload) });
-    else await adminApi(`/metric-defs`, { method: "POST", body: JSON.stringify({ ...payload, brand_id: BRAND_ID }) });
-    toast(id ? "指标已保存" : "指标已创建");
-    mdState.mode = "list"; mdState.editingId = null;
-    await renderMetricDefs();
-  } catch (e) {
-    msg.style.color = "#b91c1c"; msg.textContent = "保存失败：" + e.message;
-  }
-}
-
-async function mdDelete(id, name) {
-  const ok = await uiConfirm(`确定删除指标「${name || id}」？\n删除后不可恢复。`, { title: "删除统计指标", okText: "确认删除" });
-  if (!ok) return;
-  try {
-    await adminApi(`/metric-defs/${id}`, { method: "DELETE" });
-    toast("已删除");
-    mdState.items = mdState.items.filter(y => y.id !== id);
-    await renderMetricDefs();
-  } catch (e) {
-    toast(`删除失败：${e.message}`, false);
-  }
-}
-
-/* ---------------- 知识库（原素材库）：品牌资料 / 网址 / 抓取正文 ---------------- */
 async function renderKnowledge() {
   if (state.kbFolder === undefined) state.kbFolder = "0";
   const d = await api(`/api/materials?brand_id=${BRAND_ID}&page_size=500`);
@@ -5526,130 +5144,14 @@ async function updateIssue(id, status) {
 
 let _reportsCache = [];
 
-async function renderReports() {
-  const d = await api(`/api/reports?brand_id=${BRAND_ID}`);
-  _reportsCache = d.list || [];
-  const rows = d.list.map(x => [
-    `<b style="color:#2563eb;cursor:pointer" onclick="openReport('${x.id}')">${esc(x.title)}</b>`,
-    esc(x.template_name), esc(x.period || "-"), statusTag(x.status),
-    `<span class="code">${esc(x.created_at?.slice(0, 10))}</span>`,
-    `${rowBtn("查看", `openReport('${x.id}')`)} ${rowBtn("删除", `delReport('${x.id}','${esc(x.title).replace(/'/g, "&#39;")}')`)}`,
-  ]);
-  document.getElementById("app").innerHTML = `
-    ${viewHead("报告中心", "一键生成品牌 GEO 月度复盘：指标快照 + 分平台表现 + 问题清单", `<button class="btn primary" onclick="createReport()">生成月度复盘</button>`)}
-    <div class="card">
-      <div class="card-title"><h3>报告列表</h3><span>${d.list.length} 份</span></div>
-      ${table(["报告", "模板", "周期", "状态", "生成时间", "操作"], rows)}
-    </div>`;
-}
-
-function createReport() {
-  document.querySelectorAll("#reportModalMask").forEach(m => m.remove());
-  const mask = document.createElement("div");
-  mask.id = "reportModalMask";
-  mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:95;display:flex;align-items:center;justify-content:center";
-  const now = new Date();
-  const months = [];
-  for (let i = 1; i <= 3; i++) {
-    const dt = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const ym = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
-    months.push([ym, ym + (i === 1 ? "（上月）" : i === 2 ? "（上上月）" : "")]);
-  }
-  mask.innerHTML = `
-    <div style="width:420px;max-width:92vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px">
-      <h3 style="margin:0 0 6px;font-size:16px">生成月度复盘</h3>
-      <div style="font-size:12px;color:#94a3b8;margin-bottom:14px">选择要复盘的月份，将按该月数据生成快照报告</div>
-      ${months.map(([ym, label], i) => `
-        <label style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid #eef1f6;border-radius:10px;margin-bottom:8px;cursor:pointer;font-size:13px" onmouseover="this.style.background='#f8faff'" onmouseout="this.style.background=''">
-          <input type="radio" name="repMonth" value="${ym}" ${i === 0 ? "checked" : ""}>
-          <b>${label}</b>
-        </label>`).join("")}
-      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
-        <button class="btn" onclick="document.querySelectorAll('#reportModalMask').forEach(m => m.remove())">取消</button>
-        <button class="btn primary" onclick="submitReport()">生成报告</button>
-      </div>
-    </div>`;
-  document.body.appendChild(mask);
-  mask.onclick = e => { if (e.target === mask) mask.remove(); };
-}
-
-async function submitReport() {
-  const period = document.querySelector('input[name="repMonth"]:checked')?.value;
-  if (!period) { toast("请选择月份", false); return; }
-  document.querySelectorAll("#reportModalMask").forEach(m => m.remove());
-  const name = state.brand?.brand_name || "品牌";
-  await doAction(() => api("/api/reports", {
-    method: "POST",
-    body: JSON.stringify({
-      brand_id: BRAND_ID,
-      template_name: "月度复盘",
-      title: `${name} ${period} GEO 月度复盘`,
-      period,
-    }),
-  }), `${period} 月度复盘已生成，点报告标题查看`);
-}
-
-function openReport(id) {
-  const x = _reportsCache.find(r => r.id === id);
-  if (!x) { toast("报告数据未加载，请刷新页面", false); return; }
-  const s = x.snapshot || {};
-  document.querySelectorAll("#reportModalMask").forEach(m => m.remove());
-  const mask = document.createElement("div");
-  mask.id = "reportModalMask";
-  mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:95;display:flex;align-items:center;justify-content:center";
-  const kpi = (label, val, sub = "") => `
-    <div style="flex:1;border:1px solid #eef1f6;border-radius:10px;padding:12px 14px">
-      <div style="font-size:12px;color:#94a3b8">${label}</div>
-      <div style="font-size:20px;font-weight:650;color:#1f2a44;margin-top:4px">${val}</div>
-      ${sub ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px">${sub}</div>` : ""}
-    </div>`;
-  const platRows = (s.platforms || []).map(p => [
-    esc(p.platform), p.sample_count, fmtPct(p.exposure), fmtNum(p.avg_rank), fmtNum(p.score),
-  ]);
-  const sevMap = { critical: "严重", serious: "较重", warning: "一般" };
-  const sevTag = v => `<span class="tag ${v === "critical" ? "red" : v === "serious" ? "amber" : ""}">${esc(sevMap[v] || v)}</span>`;
-  const stMap = { pending: "待确认", processing: "处理中", verifying: "待验证" };
-  const issueRows = (s.issues || []).map(i => [
-    esc(i.title), sevTag(i.severity), esc(stMap[i.status] || i.status), esc(i.owner_name || "-"),
-  ]);
-  const genAt = (s.generated_at || x.created_at || "").replace("T", " ").slice(0, 16);
-  mask.innerHTML = `
-    <div style="width:720px;max-width:94vw;max-height:86vh;overflow-y:auto;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.3)">
-      <div style="padding:20px 24px 14px;border-bottom:1px solid #eef1f6;position:sticky;top:0;background:#fff;z-index:1">
-        <h3 style="margin:0;font-size:17px">${esc(x.title)}</h3>
-        <div style="font-size:12px;color:#94a3b8;margin-top:6px">模板：${esc(x.template_name)} · 周期：${esc(x.period || "-")} · 生成于 ${esc(genAt)}</div>
-      </div>
-      <div style="padding:18px 24px">
-        <div style="font-size:13px;font-weight:650;color:#334155;margin-bottom:10px">整体指标（生成时点快照）</div>
-        <div style="display:flex;gap:10px">
-          ${kpi("曝光效果分数", fmtNum(s.score), "0–100 分")}
-          ${kpi("品牌提及率", fmtPct(s.exposure))}
-          ${kpi("平均排名", s.avg_rank > 0 ? fmtNum(s.avg_rank) : "—", s.avg_rank > 0 ? "1 为最佳" : "样本内未被提及")}
-          ${kpi("有效回答样本", s.sample_count ?? 0)}
-          ${kpi("提及次数", s.mention_count ?? 0)}
-        </div>
-        <div style="font-size:13px;font-weight:650;color:#334155;margin:18px 0 8px">分平台表现</div>
-        ${platRows.length ? table(["平台", "有效回答", "提及率", "平均排名", "分数"], platRows) : '<div class="empty">该品牌暂无分平台数据</div>'}
-        <div style="font-size:13px;font-weight:650;color:#334155;margin:18px 0 8px">该月每日提及率走势</div>
-        ${(s.daily || []).length ? sparkline(s.daily, "exposure") : '<div class="empty">该月暂无每日趋势数据</div>'}
-        <div style="font-size:13px;font-weight:650;color:#334155;margin:18px 0 8px">${s.issues_scope === "month" ? "当月问题" : "未关闭问题（生成时点）"}（${(s.issues || []).length} 条）</div>
-        ${issueRows.length ? table(["问题", "等级", "状态", "负责人"], issueRows) : '<div class="empty">生成时无未关闭问题</div>'}
-      </div>
-      <div style="padding:14px 24px 20px;display:flex;justify-content:flex-end;gap:10px;border-top:1px solid #eef1f6">
-        <button class="btn" onclick="document.querySelectorAll('#reportModalMask').forEach(m => m.remove())">关闭</button>
-      </div>
-    </div>`;
-  document.body.appendChild(mask);
-  mask.onclick = e => { if (e.target === mask) mask.remove(); };
-}
-
 /* 操作日志的对象类型中文名 */
 const AUDIT_TYPE_CN = {
   prompt_group: "提问分组", prompt: "用户提问", competitor: "竞品", article: "文章",
   material: "素材", style_profile: "风格画像", product_card: "商品卡", store: "店铺",
-  brand: "品牌", brand_platform_config: "采集平台配置", ai_gen_config: "AI 生文配置",
-  sentiment_config: "品牌评价配置", admin_user: "管理员", report: "报告", issue: "问题",
-  audit_log: "操作日志",
+  brand: "品牌", brand_category: "品牌分类", brand_platform_config: "采集平台配置",
+  collector_platform: "采集平台", metric_def: "AI判定指标", sentiment_config: "品牌评价配置",
+  ai_gen_config: "AI 生文配置", verification_standard: "核验标准", admin_user: "管理员",
+  mcp_token: "MCP 令牌", report: "报告", issue: "问题", audit_log: "操作日志",
 };
 
 async function renderAudit() {
@@ -5860,257 +5362,6 @@ async function resetAiGen(code) {
   }
 }
 
-/* ---------------- 品牌评价设置（情感打标） ---------------- */
-async function renderSentiment() {
-  const inputSt = "width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px";
-  const [d, g] = await Promise.all([
-    adminApi(`/sentiment-config?brand_id=${BRAND_ID}`),
-    adminApi(`/ai-gen-configs?brand_id=${BRAND_ID}`).catch(() => ({ list: [] })),
-  ]);
-  const chans = (g.list || []).map(it => ({
-    code: it.provider_code, name: it.name || it.provider_code, region: it.region || "",
-    endpoint: it.endpoint || "", model: it.model || "", models: it.models || [],
-    saved: !!it.saved, enabled: !!it.enabled, keySet: !!it.api_key_set,
-  }));
-  state._senChans = chans;
-  const keyMap = d.key_set_map || {};
-  state._senKeyMap = keyMap;
-  // 默认选中：优先后端保存的 provider_code，其次按 endpoint 匹配，否则落到「自定义」
-  const hit = (d.provider_code && chans.find(c => c.code === d.provider_code))
-    || chans.find(c => c.endpoint && d.endpoint && c.endpoint === d.endpoint);
-  state._senCode = hit ? hit.code : "";
-  const options = chans.map(c =>
-    `<option value="${esc(c.code)}" ${state._senCode === c.code ? "selected" : ""}>${esc(c.name)}${c.region ? `（${esc(c.region)}）` : ""}${keyMap[c.code] ? " · 已配 Key" : ""}</option>`
-  ).join("");
-  const curChan = chans.find(c => c.code === state._senCode);
-  const selTags = curChan ? `<span class="tag blue">${esc(curChan.region || "渠道")}</span>` : `<span class="tag">自定义</span>`;
-  const chanNote = curChan ? `渠道已选：${esc(curChan.name)}，接口地址与模型名已自动填充，可直接修改。`
-    : `当前为自定义配置（不对应任何渠道）；从下拉选择渠道会自动填充接口地址与模型名。`;
-  const keyNote = `每个渠道的 API Key <b>分别保存</b>：切换渠道只自动填地址和模型名，Key 各存各的、互不影响；下拉里的「已配 Key」就是该渠道在打标下的真实状态。`;
-  document.getElementById("app").innerHTML = `
-    ${viewHead("品牌评价设置", "配置一个大模型，在回答采集入库后自动判定「AI 如何评价您的品牌」：正面 / 负面 / 褒贬不一 / 中性",
-      `<span class="pill">${d.enabled ? "已启用" : "未启用"}</span>`)}
-    <div class="notice">从<b>渠道下拉</b>选择 AI 模型会自动填充接口地址与模型名（也可直接改）。启用后，每次采集到新的 AI 回答会自动调用此处模型，对品牌上下文做情感打标，结果用于前台<b>洞察分析 → 品牌口碑（口碑分布 / 舆论变化）</b>。要求模型支持 OpenAI 兼容的 <b>/chat/completions</b> 接口、能输出 JSON（推荐用便宜快速的模型，如 deepseek-chat / qwen-turbo）。打标失败不影响采集，该条保持原值。当前品牌：${esc(state.brand?.brand_name || BRAND_ID)}。</div>
-    <div class="card">
-      <div class="card-title"><h3>打标模型渠道</h3><span>共 ${chans.length} 个渠道 · 下拉切换</span></div>
-      <div style="display:grid;gap:12px;max-width:640px">
-        <div><div style="font-size:12px;margin-bottom:4px">渠道 <span id="sen-tags">${selTags}</span></div>
-          <select id="sen-chan" style="${inputSt}" onchange="senSwitch(this.value)">
-            ${options}
-            <option value="" ${state._senCode ? "" : "selected"}>自定义（手动填写）</option>
-          </select></div>
-        <label style="display:flex;align-items:center;gap:8px">
-          <input type="checkbox" id="sen-en" ${d.enabled ? "checked" : ""}>
-          <b>启用自动打标</b>
-          <span style="font-size:12px;color:#94a3b8">（关闭后采集只入库不打标，口碑分布保持原值）</span>
-        </label>
-        <div><div style="font-size:12px;margin-bottom:4px">接口地址（OpenAI 兼容，含 /chat/completions）</div>
-          <input class="cs-in" id="sen-ep" value="${esc(d.endpoint || "")}" placeholder="https://api.deepseek.com/v1/chat/completions" style="width:100%"></div>
-        <div><div style="font-size:12px;margin-bottom:4px">模型名</div>
-          <input class="cs-in" id="sen-md" value="${esc(d.model || "")}" placeholder="deepseek-chat" list="sen-mdlist" style="width:100%">
-          <datalist id="sen-mdlist"></datalist></div>
-        <div><div style="font-size:12px;margin-bottom:4px">API Key（按渠道分别保存）
-          <span id="sen-key-status" style="margin-left:8px;font-size:11px"></span></div>
-          <input class="cs-in" id="sen-key" type="password" placeholder="粘贴该渠道的 API Key" style="width:100%"></div>
-        <div style="font-size:12px;color:#64748b"><span id="sen-chan-note">${esc(chanNote)}</span><br>${keyNote}</div>
-        <div style="display:flex;gap:8px">
-          ${rowBtn("保存", "saveSentiment()", "primary")}
-          ${rowBtn("测试连通", "testSentiment()")}
-        </div>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-title"><h3>重新打标历史回答</h3><span>对已入库但未判定的回答补跑情感打标（分批执行，可随时关闭页面）。手动补跑不要求开启「启用自动打标」，但需已保存接口地址、模型名和 API Key</span></div>
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <select id="sen-scope" style="${inputSt}">
-          <option value="neutral">只处理从未判定过的（跳过已判为中性/正/负面的）</option>
-          <option value="all">全部重新判定（含已判过的）</option>
-        </select>
-        <select id="sen-days" style="${inputSt}">
-          <option value="">不限时间</option>
-          <option value="30">最近 30 天</option>
-          <option value="14">最近 14 天</option>
-          <option value="7">最近 7 天</option>
-        </select>
-        ${rowBtn("开始重打标", "relabelSentiment()", "primary")}
-        <span id="sen-progress" style="font-size:12px;color:#64748b"></span>
-      </div>
-    </div>`;
-  state._senCfg = d;
-  senKeyRefresh();
-  if (curChan) senSwitch(curChan.code, true);
-}
-
-function senKeyRefresh() {
-  const el = document.getElementById("sen-key-status");
-  if (!el) return;
-  const set = !!(state._senKeyMap || {})[state._senCode];
-  el.style.color = set ? "#16a34a" : "#94a3b8";
-  el.innerHTML = set
-    ? "已配置（留空保存不会清除）· <a href='javascript:void(0)' onclick='clearSenKey()' style='color:#dc2626'>清除</a>"
-    : "未填写";
-}
-
-function senSwitch(code, silent = false) {
-  state._senCode = code || "";
-  const keyInput = document.getElementById("sen-key");
-  if (keyInput) keyInput.value = "";  // 切渠道清空输入，避免把 A 渠道的 Key 存到 B 渠道名下
-  senKeyRefresh();
-  const c = (state._senChans || []).find(x => x.code === code);
-  const tags = document.getElementById("sen-tags");
-  if (tags) tags.innerHTML = c ? `<span class="tag blue">${esc(c.region || "渠道")}</span>` : `<span class="tag">自定义</span>`;
-  const note = document.getElementById("sen-chan-note");
-  if (note) note.textContent = c ? `渠道已选：${c.name}，接口地址与模型名已自动填充，可直接修改。`
-    : `当前为自定义配置（不对应任何渠道）；从下拉选择渠道会自动填充接口地址与模型名。`;
-  if (!c) return;
-  const ep = document.getElementById("sen-ep");
-  const md = document.getElementById("sen-md");
-  if (c.endpoint) ep.value = c.endpoint;
-  if (c.model) md.value = c.model;
-  const dl = document.getElementById("sen-mdlist");
-  if (dl) dl.innerHTML = (c.models || []).map(x => `<option value="${esc(x)}"></option>`).join("");
-  if (!silent) toast(`已切换到 ${c.name}；该渠道${(state._senKeyMap || {})[code] ? "已有 Key" : "还没配 Key，保存前请粘贴"}`);
-}
-
-function senPayload(clearKey) {
-  return {
-    enabled: document.getElementById("sen-en").checked,
-    endpoint: document.getElementById("sen-ep").value.trim(),
-    model: document.getElementById("sen-md").value.trim(),
-    api_key: document.getElementById("sen-key").value.trim(),
-    provider_code: state._senCode || "",
-    clear_key: !!clearKey,
-  };
-}
-
-async function saveSentiment(clearKey = false) {
-  try {
-    await adminApi(`/sentiment-config?brand_id=${BRAND_ID}`, { method: "PUT", body: JSON.stringify(senPayload(clearKey)) });
-    toast(clearKey ? "已清除 API Key" : "品牌评价设置已保存");
-    renderSentiment();
-  } catch (e) {
-    toast(`保存失败：${e.message}`, false);
-  }
-}
-
-async function clearSenKey() {
-  const ok = await uiConfirm("确定清除当前渠道已保存的打标 API Key？清除后该渠道自动打标不可用，重新粘贴即可恢复。", {
-    title: "清除 API Key", okText: "清除", danger: true,
-  });
-  if (!ok) return;
-  saveSentiment(true);
-}
-
-async function testSentiment() {
-  toast("正在用打标模型真实判定一条示例文本…");
-  try {
-    const r = await adminApi(`/sentiment-config/test?brand_id=${BRAND_ID}`, { method: "POST" });
-    toast(`连通正常 · ${r.latency_ms}ms · 模型 ${r.model} · 判定结果：${r.judge}`);
-  } catch (e) {
-    toast(`测试失败：${e.message}`, false);
-  }
-}
-
-let _senRunning = false;
-let _senStop = false;
-
-/* 居中日志弹窗：返回 {log(追加一行), done(收尾), el} */
-function senLogModal() {
-  const mask = document.createElement("div");
-  Object.assign(mask.style, {
-    position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
-    zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
-  });
-  mask.innerHTML = `
-    <div style="width:620px;max-width:92vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:20px 22px;display:flex;flex-direction:column;max-height:80vh">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
-        <h3 style="margin:0;font-size:16px">重打标进度</h3>
-        <span id="slm-summary" style="font-size:13px;color:#334155">准备中…</span>
-      </div>
-      <div id="slm-log" style="flex:1;min-height:260px;overflow-y:auto;background:#0f172a;border-radius:10px;padding:12px 14px;font-family:Consolas,Menlo,monospace;font-size:12px;line-height:1.9;color:#e2e8f0"></div>
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:16px">
-        <span id="slm-tick" style="font-size:12px;color:#94a3b8">处理中…</span>
-        <span style="display:flex;gap:10px">
-          <button class="btn danger" id="slm-stop">停止</button>
-          <button class="btn" id="slm-close" disabled>关闭</button>
-        </span>
-      </div>
-    </div>`;
-  document.body.appendChild(mask);
-  const logEl = mask.querySelector("#slm-log");
-  const summary = mask.querySelector("#slm-summary");
-  const tick = mask.querySelector("#slm-tick");
-  const stopBtn = mask.querySelector("#slm-stop");
-  const closeBtn = mask.querySelector("#slm-close");
-  // 心跳：让用户随时看到程序活着、跑了多久
-  const t0 = Date.now();
-  const tickTimer = setInterval(() => {
-    tick.textContent = `处理中… 已用时 ${Math.round((Date.now() - t0) / 1000)} 秒（每批约 10 秒出一条日志）`;
-  }, 1000);
-  const log = (msg, ok = true) => {
-    const t = new Date().toTimeString().slice(0, 8);
-    const color = ok ? "#86efac" : "#fca5a5";
-    logEl.insertAdjacentHTML("beforeend", `<div><span style="color:#64748b">[${t}]</span> <span style="color:${color}">${esc(msg)}</span></div>`);
-    logEl.scrollTop = logEl.scrollHeight;
-  };
-  stopBtn.onclick = () => { _senStop = true; stopBtn.disabled = true; log("已请求停止，当前批完成后退出…", false); };
-  closeBtn.onclick = () => { clearInterval(tickTimer); mask.remove(); };
-  return { log, summary, closeBtn, stopBtn, tickTimer };
-}
-
-async function relabelSentiment() {
-  if (_senRunning) return;
-  const scope = document.getElementById("sen-scope").value;
-  const daysRaw = document.getElementById("sen-days").value;
-  const days = daysRaw ? parseInt(daysRaw, 10) : null;
-  const scopeText = scope === "all" ? "全部重判" : "只处理未判定";
-  const daysText = days ? ` · 最近 ${days} 天` : " · 不限时间";
-  _senRunning = true; _senStop = false;
-  const ui = senLogModal();
-  ui.log(`开始重打标：${scopeText}${daysText}，每批 10 条`);
-  let done = 0, changed = 0, failed = 0, total = 0, batch = 0;
-  const seenIds = new Set(); // 本轮已处理：判完仍是中性的记录靠它排除，避免重复捞
-  try {
-    for (let i = 0; i < 2000; i++) { // 上限保险
-      if (_senStop) { ui.log("已停止。剩余部分可稍后再次点击「开始重打标」继续（未判定的会接着跑）", false); break; }
-      const b0 = Date.now();
-      const r = await adminApi(`/sentiment-config/relabel?brand_id=${BRAND_ID}`, {
-        method: "POST", body: JSON.stringify({ scope, days, limit: 10, exclude: [...seenIds] }),
-      });
-      batch++;
-      total = r.total || total;
-      done += r.processed || 0;
-      changed += r.changed || 0;
-      failed += r.failed || 0;
-      (r.ids || []).forEach((id) => seenIds.add(id));
-      const secs = ((Date.now() - b0) / 1000).toFixed(1);
-      const line = `第 ${batch} 批：处理 ${r.processed || 0} · 变更 ${r.changed || 0} · 失败 ${r.failed || 0} · 耗时 ${secs}s（本轮累计 ${done} · 剩余 ${total}）`;
-      ui.log(line, !!r.processed);
-      ui.summary.textContent = `本轮累计 ${done} · 剩余 ${total} · 变更 ${changed} · 失败 ${failed}`;
-      if (!r.remaining || !r.processed) {
-        ui.log(r.remaining ? "本批没有推进（可能全部失败），自动停止" : "没有剩余待打标记录");
-        break;
-      }
-    }
-    ui.log(`结束：共处理 ${done} 条，变更 ${changed} 条${failed ? `，失败 ${failed} 条（失败保持原值）` : ""}`);
-    ui.summary.textContent = `完成 · 处理 ${done} · 变更 ${changed} · 失败 ${failed}`;
-  } catch (e) {
-    ui.log(`中断：${e.message}`, false);
-    ui.summary.textContent = "已中断";
-  } finally {
-    _senRunning = false;
-    if (ui.tickTimer) clearInterval(ui.tickTimer);
-    const tickEl = document.getElementById("slm-tick");
-    if (tickEl) tickEl.textContent = "已结束";
-    ui.stopBtn.disabled = true;
-    ui.stopBtn.style.display = "none";
-    ui.closeBtn.disabled = false;
-    ui.closeBtn.classList.add("primary");
-    ui.closeBtn.focus();
-  }
-}
-
-/* ---------------- 采集设置 ---------------- */
 async function renderCollect() {
   const [meta, d] = await Promise.all([api("/api/meta"), api(`/api/brands/${BRAND_ID}`)]);
   const cfg = new Map(d.platform_configs.map(x => [x.platform_code, x]));
@@ -6142,7 +5393,7 @@ async function renderCollect() {
   document.getElementById("app").innerHTML = `
     ${viewHead("采集设置", "配置各 AI 平台的抓取接口、鉴权与参数（按当前品牌生效）",
       `<span class="pill">当前品牌：${esc(state.brand?.brand_name || BRAND_ID)}</span>`)}
-    <div class="notice">填好接口地址与 API Key 后，点行尾「试采」即会真实调用该平台接口、写入回答记录并重算指标。</div>
+    <div class="notice">填好接口地址与 API Key 后，点行尾「试采」即会真实调用该平台接口并写入回答记录。</div>
     <div class="card">
       <div class="card-title"><h3>Linux 定时采集样例</h3><span>crontab -e 添加，定时执行命令行采集</span></div>
       <pre class="code" style="background:#0f172a;color:#e2e8f0;border-radius:8px;padding:10px 14px;overflow-x:auto;font-size:12px;line-height:1.8"># 每天 8:00 采集 DeepSeek，日志追加到 collect.log
@@ -6214,7 +5465,7 @@ async function saveCollect(code) {
 /* ---------------- 旧「浏览器模拟」页（已由 renderCollectorSettings 取代，保留备查） ---------------- */
 const DEFAULT_SELECTORS = {
   new_chat: "", input: "textarea", send: "button[type=submit]",
-  answer: "main", cite: "a[href]", stop: "",
+  answer: "main", cite: "a[href]", stop: "", share_trigger: "", share_copy: "",
 };
 
 /* 各平台对话页默认地址：保存时留空自动落默认值 */
@@ -6558,7 +5809,8 @@ function pollTryCollect(rendered = 0) {
 /* ---------------- 分配采集设置（Windows 客户端） ---------------- */
 const COLLECTOR_PLATFORM_DEFAULTS = {
   new_chat: "", input: "[contenteditable=true]", send: "button[type=submit]",
-  answer: "", cite: "a[href]", stop: "", login_indicator: "", cite_expand: false,
+  answer: "", cite: "a[href]", stop: "", share_trigger: "", share_copy: "",
+  login_indicator: "", cite_expand: false,
 };
 const COLLECTOR_STATUS_META = {
   missing: ["缺少配置", "red"],
@@ -7104,11 +6356,11 @@ function startCollectorLoginPoll(code) {
 }
 
 const views = {
-  overview: renderOverview, brand: renderBrand, prompts: renderPrompts, records: renderRecords,
+  brand: renderBrand, prompts: renderPrompts, records: renderRecords,
   articles: renderArticles, styleProfiles: renderStyleProfiles, knowledge: renderKnowledge, products: renderProducts,
-  issues: renderIssues, reports: renderReports, audit: renderAudit, collectRuns: renderCollectRuns,
-  collect: renderCollect, aigen: renderAiGen, sentiment: renderSentiment, browser: renderCollectorSettings,
-  managers: renderManagers, metricDefs: renderMetricDefs, portalUsers: renderPortalUsers,
+  issues: renderIssues, audit: renderAudit, collectRuns: renderCollectRuns,
+  collect: renderCollect, aigen: renderAiGen, browser: renderCollectorSettings,
+  managers: renderManagers, portalUsers: renderPortalUsers,
 };
 
 /* ---------------- 采集批次明细（9.57）：每轮采集的计划/成功/失败，让「有效回答」能对上账 ---------------- */
@@ -7600,6 +6852,7 @@ async function renderSkillModal() {
   </tr>`).join("") || `<tr><td colspan="7"><div class="empty">暂无调用记录</div></td></tr>`;
 
   const totalPages = Math.max(1, Math.ceil((logs.total || 0) / (logs.page_size || 8)));
+  const mcpEndpoint = `${location.origin}/mcp`;
   const tokenFilter = m.tokenId
     ? `<span class="tag blue">仅看令牌 ${esc((myTokens.find(t => t.id === m.tokenId) || {}).masked || m.tokenId)}</span>
        <a href="javascript:;" onclick="skillTokenLogs('')" style="font-size:12px">清除</a>` : "";
@@ -7614,6 +6867,12 @@ async function renderSkillModal() {
         ${rowBtn("＋ 生成令牌", "skillShowGen()", "primary")}
         ${rowBtn("关闭", "closeSkillModal()")}
       </div>
+    </div>
+
+    <div class="notice" style="margin-top:14px;background:#eef6ff;border-color:#bfdbfe;color:#1e3a8a">
+      <b>线上 MCP：</b><code>${esc(mcpEndpoint)}</code>　
+      <b>传输：</b><code>streamable-http</code>　
+      <b>鉴权：</b><code>Authorization: Bearer &lt;下方令牌&gt;</code>
     </div>
 
     <div style="margin-top:14px">
@@ -7644,7 +6903,8 @@ async function renderSkillModal() {
     </div>
 
     <div style="font-size:12px;color:#94a3b8;margin-top:12px;line-height:1.7">
-      接入方式：WorkBuddy 的 MCP 配置里填 <code>ANSWERBIT_BASE_URL</code> 与 <code>ANSWERBIT_MCP_TOKEN</code>。
+      接入方式：DeepSeek Harness / WorkBuddy 等客户端选择 <code>streamable-http</code>，
+      URL 填 <code>${esc(mcpEndpoint)}</code>，请求头填 <code>Authorization: Bearer &lt;令牌&gt;</code>；不再需要本机 Python 转发程序。
       令牌权限 = ${esc(m.adminName)} 已有的栏目权限${m.isSuper ? "（超管为全部）" : ""}；停用、过期或该管理员被停用后令牌立即失效。
     </div>`;
   box.dataset.ready = "1";
@@ -7776,7 +7036,7 @@ function renderSkillGenForm() {
       <option value="0">永久有效</option>
     </select>
     <div style="font-size:12px;color:#94a3b8;margin-top:10px;line-height:1.6">
-      令牌权限 = 该管理员已有的栏目权限。Skill 仅能操作风格画像、知识库、内容管理、回答记录四个模块。
+      令牌权限 = 该管理员已有的栏目权限。Skill 按权限开放风格画像、知识库、内容管理、回答记录、核验标准和商品卡等模块。
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
       <button class="btn" onclick="skillCancelGen()">取消</button>
@@ -7895,7 +7155,7 @@ function setHash(view, sub) {
 }
 
 async function switchView(name, opts = {}) {
-  if (!views[name]) name = "overview";
+  if (!views[name]) name = "records";
   if (name !== "prompts" && promptAutoRefreshTimer) {
     clearTimeout(promptAutoRefreshTimer);
     promptAutoRefreshTimer = null;
@@ -7945,7 +7205,7 @@ document.addEventListener("visibilitychange", () => {
 /* 浏览器前进/后退、手改地址栏 hash 时同步视图 */
 window.addEventListener("hashchange", async () => {
   const { view, sub } = parseHash();
-  const target = view || "overview";
+  const target = view || "records";
   if (target !== state.view) {
     await switchView(target); // 无效 hash 会在这里被改写成 #/overview
     return;

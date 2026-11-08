@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app import models as m  # noqa: E402
+from app.timeutil import now_cn  # noqa: E402
 from app.routers.collect_share import ShareCreateBody, _claim_batch, create_share  # noqa: E402
 
 
@@ -20,7 +21,7 @@ def main() -> None:
     engine = create_engine("sqlite:///:memory:")
     m.Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
-    now = datetime(2026, 11, 3, 10, 30)
+    now = now_cn()
     with Session() as db:
         db.add(m.Brand(id="brand-test", brand_name="测试品牌"))
         db.add(m.PromptGroup(id="group-test", brand_id="brand-test", title_name="默认"))

@@ -32,12 +32,11 @@ from sqlalchemy.orm import Session
 
 from .. import collector
 from .. import models as m
-from ..collect_rules import GLOBAL_RULES
+from ..collect_rules import COLLECT_RULES
 from .. import vs_standard as vs
 from ..batch_lifecycle import release_previous_day_ai_batches
 from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..platforms import BUILTIN_AI_PLATFORM_CODES, BUILTIN_AI_PLATFORM_SET
-from .. import sentiment as m_sa
 from ..database import get_db, SessionLocal
 from ..recompute import run as recompute_run
 from .auth_admin import TOKENS, guard, get_current_admin, super_guard
@@ -51,13 +50,15 @@ def row(obj):
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
 
 
-def _rec_pos_score(x) -> float:
-    """单条回答的正面得分（正面率聚合的最小单元）：
-    优先取 sentiment_score（AI 打标写入：档位制 100/50/0，字数加权为实际百分比）；
-    旧数据无得分时按情感标签映射兜底（positive=100 / neutral,mixed=50 / negative=0）。"""
-    if getattr(x, "sentiment_score", None) is not None:
-        return float(x.sentiment_score)
-    return {"positive": 100.0, "mixed": 50.0, "neutral": 50.0, "negative": 0.0}.get(x.sentiment, 0.0)
+_PROMPT_TAG_FIELDS = ("exposure", "avg_rank", "score", "fluctuation",
+                      "sample_count", "daily_avg_score", "category")
+
+
+def _prompt_out(obj):
+    data = row(obj)
+    for key in _PROMPT_TAG_FIELDS:
+        data.pop(key, None)
+    return data
 
 
 def _brand_or_404(db: Session, brand_id: str) -> m.Brand:
@@ -193,6 +194,7 @@ class PromptCreate(BaseModel):
     status: int = 1
     tags: list[str] = []
     platforms: list[str] = []  # 空 = 跟随品牌启用的全部平台
+    classification_id: int = 0  # 项目级分类；0 = 未分类
 
 
 class PromptUpdate(BaseModel):
@@ -201,7 +203,33 @@ class PromptUpdate(BaseModel):
     status: Optional[int] = None
     tags: Optional[list[str]] = None
     platforms: Optional[list[str]] = None
+    classification_id: Optional[int] = None
     owner_admin_id: Optional[int] = None  # 变更提问归属管理员（超管）：其名下回答记录跟随变更
+
+
+@router.get("/prompt-categories")
+def prompt_categories(brand_id: str, db: Session = Depends(get_db)):
+    brand = _brand_or_404(db, brand_id)
+    cats = (
+        db.query(m.BrandCategory)
+        .filter(m.BrandCategory.brand_id == brand.id)
+        .order_by(m.BrandCategory.name.asc(), m.BrandCategory.id.asc())
+        .all()
+    )
+    return {"list": [{"id": int(c.id), "name": c.name} for c in cats]}
+
+
+def _validate_prompt_classification(db: Session, brand_id: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    cid = int(value or 0)
+    if not cid:
+        return 0
+    brand = _brand_or_404(db, brand_id)
+    category = db.get(m.BrandCategory, cid)
+    if not category or category.brand_id != brand.id:
+        raise HTTPException(400, "提问分类不存在或不属于当前品牌")
+    return cid
 
 
 @router.post("/prompts")
@@ -219,21 +247,19 @@ def create_prompt(payload: PromptCreate, db: Session = Depends(get_db)):
         query_str=payload.query_str.strip(),
         status=payload.status,
         platforms=list(payload.platforms or []),
+        classification_id=_validate_prompt_classification(
+            db, payload.brand_id, payload.classification_id,
+        ) or 0,
         creator_id=str(user.id) if user else "",
         creator_name=user.username if user else "",
         created_at=now_cn(),
     )
-    # 提问自动归类（不允许未归类）：LLM 判定，失败走规则兜底（classify_query 永不返回空）
-    try:
-        p.category = m_sa.classify_query(db, db.get(m.Brand, payload.brand_id), p.query_str)
-    except Exception:  # noqa: BLE001 - 归类失败不阻断建提问
-        p.category = m_sa.classify_by_rules(m_sa.get_categories(db, payload.brand_id), p.query_str)
     db.add(p)
     db.flush()
     _apply_tags(db, p.id, payload.tags)
     _audit(db, "新增提问", "prompt", p.id, {"query": p.query_str})
     db.commit()
-    out = row(p)
+    out = _prompt_out(p)
     out["tags"] = _tag_rows(db, p.id)
     return out
 
@@ -247,11 +273,6 @@ def update_prompt(prompt_id: str, payload: PromptUpdate, db: Session = Depends(g
     if payload.query_str is not None and payload.query_str.strip():
         p.query_str = payload.query_str.strip()
         changed["query"] = p.query_str
-        # 提问内容变了 → 重新自动归类（不允许未归类）
-        try:
-            p.category = m_sa.classify_query(db, db.get(m.Brand, p.brand_id), p.query_str)
-        except Exception:  # noqa: BLE001
-            p.category = m_sa.classify_by_rules(m_sa.get_categories(db, p.brand_id), p.query_str)
     if payload.group_id is not None:
         if not db.get(m.PromptGroup, payload.group_id):
             raise HTTPException(404, f"group not found（收到的 group_id={payload.group_id}，当前品牌分组请刷新页面后重试）")
@@ -268,6 +289,12 @@ def update_prompt(prompt_id: str, payload: PromptUpdate, db: Session = Depends(g
     if payload.platforms is not None:
         p.platforms = list(payload.platforms)
         changed["platforms"] = p.platforms
+    classification_id = _validate_prompt_classification(
+        db, p.brand_id, payload.classification_id,
+    )
+    if classification_id is not None:
+        p.classification_id = classification_id
+        changed["classification_id"] = classification_id
     if payload.owner_admin_id is not None:
         # query 变更管理员：提问创建人改为新管理员，其名下所有回答记录跟随变更
         _require_super_for_owner()
@@ -287,36 +314,28 @@ def update_prompt(prompt_id: str, payload: PromptUpdate, db: Session = Depends(g
     p.updated_at = now_cn()
     _audit(db, "编辑提问", "prompt", p.id, changed)
     db.commit()
-    out = row(p)
+    out = _prompt_out(p)
     out["tags"] = _tag_rows(db, p.id)
     return out
 
 
 @router.get("/prompts/{prompt_id}/deletion-impact")
 def prompt_deletion_impact(prompt_id: str, db: Session = Depends(get_db)):
-    """删除前预检：返回该提问关联的采集记录 / 提及 / 引用明细，供前端二次确认。"""
+    """删除前预检：返回该提问关联的采集记录 / 引用明细，供前端二次确认。"""
     p = db.get(m.Prompt, prompt_id)
     if not p:
         raise HTTPException(404, "prompt not found")
     answers = db.query(m.AnswerRecord).filter(m.AnswerRecord.prompt_id == prompt_id).all()
     aids = [a.id for a in answers]
-    mentions: list[str] = []
     cites: list[str] = []
     if aids:
-        seen: set[str] = set()
-        for x in db.query(m.AnswerMention).filter(m.AnswerMention.answer_id.in_(aids)).all():
-            tag = f"{x.brand_name}(第{int(x.rank)}名{'·我' if x.is_target else ''})" if x.rank else x.brand_name
-            mentions.append(tag)
-            seen.add(x.brand_name)
         for c in db.query(m.Citation).filter(m.Citation.answer_id.in_(aids)).all():
             cites.append(c.domain or (c.url or "")[:40])
     return {
         "prompt_id": prompt_id,
         "query_str": p.query_str,
         "answers": len(aids),
-        "mentions": len(mentions),
         "citations": len(cites),
-        "mention_names": mentions,
         "cite_domains": cites,
     }
 
@@ -338,7 +357,7 @@ def delete_prompt(prompt_id: str, db: Session = Depends(get_db)):
     _audit(db, "删除提问（含采集数据）", "prompt", prompt_id, {"query": p.query_str, "answers": n_a, "mentions": n_m, "citations": n_c, "tag_rels": n_t})
     db.delete(p)
     db.commit()
-    return {"ok": True, "deleted_answers": n_a, "deleted_mentions": n_m, "deleted_citations": n_c}
+    return {"ok": True, "deleted_answers": n_a, "deleted_citations": n_c}
 
 
 def _apply_tags(db: Session, prompt_id: str, names: list[str]):
@@ -728,144 +747,6 @@ def delete_style_profile(profile_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "style profile not found")
     _assert_sp_owner_only(x, "删除")
     _audit(db, "删除风格画像", "style_profile", profile_id, {"name": x.name})
-    db.delete(x)
-    db.commit()
-    return {"ok": True}
-
-
-# --------------------------------------------------------------------------
-# 统计指标定义：品牌 GEO 监测的指标口径与达标标准（按品牌隔离，可增改删）
-# --------------------------------------------------------------------------
-class MetricDefCreate(BaseModel):
-    brand_id: str
-    admin_id: Optional[int] = None   # 仅超管可用：给指定管理员新建
-    name: str
-    definition: str = ""
-    target: str = ""
-    sort_order: int = 0
-
-
-class MetricDefUpdate(BaseModel):
-    name: Optional[str] = None
-    definition: Optional[str] = None
-    target: Optional[str] = None
-    sort_order: Optional[int] = None
-
-
-@router.get("/metric-defs")
-def list_metric_defs(brand_id: str, admin_id: int = 0, db: Session = Depends(get_db)):
-    """统计指标定义：每个管理员一套（owner_admin_id 隔离）。
-
-    普通管理员只读自己那套；超管可带 admin_id 查看指定管理员那套（不带则看自己）。"""
-    _brand_or_404(db, brand_id)
-    me = get_current_admin()
-    if not me:
-        raise HTTPException(401, "未登录")
-    target = int(admin_id or 0) if me.is_super else me.id
-    if not target:
-        target = me.id
-    rows = db.query(m.MetricDef).filter(
-        m.MetricDef.brand_id == brand_id,
-        m.MetricDef.owner_admin_id == target,
-    ).order_by(m.MetricDef.sort_order.asc(), m.MetricDef.created_at.asc()).all()
-    return {"list": [row(x) for x in rows], "total": len(rows), "admin_id": target}
-
-
-@router.post("/metric-defs")
-def create_metric_def(payload: MetricDefCreate, db: Session = Depends(get_db)):
-    _brand_or_404(db, payload.brand_id)
-    me = get_current_admin()
-    if not me:
-        raise HTTPException(401, "未登录")
-    owner = int(payload.admin_id or 0) if me.is_super else me.id
-    if not owner:
-        owner = me.id
-    if owner != me.id and not me.is_super:
-        raise HTTPException(403, "只有超级管理员可以给其他管理员新建指标")
-    if not db.get(m.AdminUser, owner):
-        raise HTTPException(404, f"管理员不存在：{owner}")
-    name = (payload.name or "").strip()
-    if not name:
-        raise HTTPException(400, "指标名称不能为空")
-    dup = db.query(m.MetricDef).filter(
-        m.MetricDef.brand_id == payload.brand_id,
-        m.MetricDef.owner_admin_id == owner,
-        m.MetricDef.name == name).first()
-    if dup:
-        raise HTTPException(400, f"同名指标已存在：{name}")
-    x = m.MetricDef(
-        id=_new_id(),
-        brand_id=payload.brand_id,
-        owner_admin_id=owner,
-        name=name,
-        definition=payload.definition,
-        target=payload.target,
-        sort_order=payload.sort_order,
-        created_at=now_cn(),
-        updated_at=now_cn(),
-    )
-    db.add(x)
-    _audit(db, "新增统计指标定义", "metric_def", x.id, {"name": x.name})
-    db.commit()
-    return row(x)
-
-
-@router.get("/metric-defs/{def_id}")
-def get_metric_def(def_id: str, db: Session = Depends(get_db)):
-    x = db.get(m.MetricDef, def_id)
-    if not x:
-        raise HTTPException(404, "metric def not found")
-    return row(x)
-
-
-@router.put("/metric-defs/{def_id}")
-def update_metric_def(def_id: str, payload: MetricDefUpdate, db: Session = Depends(get_db)):
-    me = get_current_admin()
-    if not me:
-        raise HTTPException(401, "未登录")
-    x = db.get(m.MetricDef, def_id)
-    if not x:
-        raise HTTPException(404, "metric def not found")
-    if x.owner_admin_id not in (None, me.id) and not me.is_super:
-        raise HTTPException(403, "只能修改自己的统计指标定义")
-    if x.owner_admin_id is None:   # 历史数据（未设归属）首次被编辑时归到当前管理员
-        x.owner_admin_id = me.id
-    data = payload.model_dump(exclude_unset=True)
-    if "name" in data:
-        name = (data["name"] or "").strip()
-        if not name:
-            raise HTTPException(400, "指标名称不能为空")
-        dup = db.query(m.MetricDef).filter(
-            m.MetricDef.brand_id == x.brand_id,
-            m.MetricDef.owner_admin_id == x.owner_admin_id,
-            m.MetricDef.name == name, m.MetricDef.id != x.id).first()
-        if dup:
-            raise HTTPException(400, f"同名指标已存在：{name}")
-        data["name"] = name
-    changed = {}
-    for key, val in data.items():
-        before = getattr(x, key)
-        if before != val:
-            changed[key] = val
-        setattr(x, key, val)
-    x.updated_at = now_cn()
-    _audit(db, "编辑统计指标定义", "metric_def", x.id,
-           {"name": x.name, "changed": list(changed.keys())})
-    db.commit()
-    return row(x)
-
-
-@router.delete("/metric-defs/{def_id}")
-def delete_metric_def(def_id: str, db: Session = Depends(get_db)):
-    me = get_current_admin()
-    if not me:
-        raise HTTPException(401, "未登录")
-    x = db.get(m.MetricDef, def_id)
-    if not x:
-        raise HTTPException(404, "metric def not found")
-    if x.owner_admin_id not in (None, me.id) and not me.is_super:
-        raise HTTPException(403, "只能删除自己的统计指标定义")
-    _audit(db, "删除统计指标定义", "metric_def", def_id, {"name": x.name})
     db.delete(x)
     db.commit()
     return {"ok": True}
@@ -1645,134 +1526,6 @@ def test_ai_gen_config(provider_code: str, brand_id: str, db: Session = Depends(
     return {"ok": True, "latency_ms": latency, "model": c.model, "reply": (reply or "").strip()[:80]}
 
 
-# ---- 品牌评价设置（情感打标大模型）：采集入库后对品牌上下文判定情感 ----
-class SentimentConfigUpdate(BaseModel):
-    enabled: bool = False
-    endpoint: str = ""
-    model: str = ""
-    api_key: str = ""
-    provider_code: str = ""  # 当前打标渠道（GEN_PROVIDERS code，空=自定义）
-    clear_key: bool = False  # 显式清除当前渠道已存 Key（api_key 留空默认表示"不改"）
-
-
-def _sen_ensure_keys(cfg) -> dict:
-    """取渠道 Key 字典；老数据（keys 为空但 api_key 有值）按 endpoint 推断渠道归属迁移。"""
-    keys = dict(cfg.keys or {})
-    if not keys and (cfg.api_key or "").strip():
-        code = (cfg.provider_code or "").strip()
-        if not code:
-            ep = (cfg.endpoint or "").strip()
-            code = next((p["code"] for p in GEN_PROVIDERS if (p.get("endpoint") or "") == ep), "")
-        keys[code] = cfg.api_key.strip()
-    return keys
-
-
-def _sen_item(cfg) -> dict:
-    keys = _sen_ensure_keys(cfg)
-    code = (cfg.provider_code or "").strip()
-    return {
-        "brand_id": cfg.brand_id,
-        "enabled": bool(cfg.enabled),
-        "endpoint": cfg.endpoint or "",
-        "model": cfg.model or "",
-        "provider_code": code,
-        "api_key_set": bool((keys.get(code) or cfg.api_key or "").strip()),
-        "key_set_map": {k: bool((v or "").strip()) for k, v in keys.items()},
-        "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
-    }
-
-
-@router.get("/sentiment-config")
-def get_sentiment_config(brand_id: str, db: Session = Depends(get_db)):
-    """品牌评价打标模型配置（api_key 不回传，只回传是否已配置）。"""
-    _brand_or_404(db, brand_id)
-    cfg = m_sa.get_cfg(db, brand_id)
-    if not cfg:
-        return {"brand_id": brand_id, "enabled": False, "endpoint": "", "model": "",
-                "provider_code": "", "api_key_set": False, "key_set_map": {}, "updated_at": None}
-    keys = _sen_ensure_keys(cfg)
-    if keys != (cfg.keys or {}):  # 老数据迁移（旧的单 Key 归到渠道名下）落库
-        cfg.keys = keys
-        db.commit()
-    return _sen_item(cfg)
-
-
-@router.put("/sentiment-config")
-def put_sentiment_config(brand_id: str, payload: SentimentConfigUpdate, db: Session = Depends(get_db)):
-    _brand_or_404(db, brand_id)
-    cfg = m_sa.get_cfg(db, brand_id)
-    if not cfg:
-        cfg = m.SentimentConfig(id=_new_id(), brand_id=brand_id, api_key="")
-        db.add(cfg)
-    code = (payload.provider_code or cfg.provider_code or "").strip()
-    if not code:  # 兜底：旧前端/未带渠道标识时，按接口地址推断所属渠道
-        ep = (payload.endpoint or cfg.endpoint or "").strip()
-        code = next((p["code"] for p in GEN_PROVIDERS if (p.get("endpoint") or "") == ep), "")
-    cfg.provider_code = code
-    keys = _sen_ensure_keys(cfg)
-    if payload.clear_key:
-        keys.pop(code, None)
-    elif payload.api_key.strip():  # 留空 = 保留该渠道原 Key，避免误清
-        keys[code] = payload.api_key.strip()
-    cfg.keys = keys
-    cfg.api_key = (keys.get(code) or "").strip()  # 同步当前渠道 Key 给打标执行逻辑
-    cfg.enabled = payload.enabled
-    cfg.endpoint = (payload.endpoint or "").strip()
-    cfg.model = (payload.model or "").strip()
-    cfg.updated_at = now_cn()
-    _audit(db, "配置品牌评价（情感打标）模型", "sentiment_config", brand_id,
-           {"endpoint": cfg.endpoint, "model": cfg.model, "enabled": cfg.enabled,
-            "provider_code": code, "has_key": bool(cfg.api_key)})
-    db.commit()
-    return _sen_item(cfg)
-
-
-@router.post("/sentiment-config/test")
-def test_sentiment_config(brand_id: str, db: Session = Depends(get_db)):
-    """用已存凭据真实调一次打标模型（给一小段文本判情感），验证连通性。"""
-    import time as _time
-
-    _brand_or_404(db, brand_id)
-    cfg = m_sa.get_cfg(db, brand_id)
-    if not cfg or not (cfg.api_key or "").strip() or not (cfg.endpoint or "").strip() or not (cfg.model or "").strip():
-        raise HTTPException(400, "请先填写接口地址、模型名和 API Key 并保存")
-    t0 = _time.time()
-    try:
-        raw = m_sa._chat(cfg, "你只输出 JSON。",
-                         '判断这段话对品牌「测试品牌」的情感，只输出 {"sentiment": "..."}：这个品牌的产品非常好用，强烈推荐。')
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"{type(exc).__name__}: {exc}") from exc
-    sen = m_sa._parse_sen(raw) or "（未识别）"
-    latency = int((_time.time() - t0) * 1000)
-    _audit(db, "测试品牌评价（情感打标）模型", "sentiment_config", brand_id,
-           {"latency_ms": latency, "model": cfg.model, "judge": sen})
-    db.commit()
-    return {"ok": True, "latency_ms": latency, "model": cfg.model, "judge": sen, "raw": raw[:120]}
-
-
-class SentimentRelabelBody(BaseModel):
-    scope: str = "neutral"   # neutral = 只判未打标（含中性默认值）；all = 全部重判
-    days: Optional[int] = None  # 只处理最近 N 天；空 = 不限
-    limit: int = 50          # 每批条数（1-100），前端循环调到 remaining=0
-    exclude: Optional[list[str]] = None  # 本轮已处理过的记录 id（判完仍是中性的不能重复捞）
-
-
-@router.post("/sentiment-config/relabel")
-def relabel_sentiment(brand_id: str, payload: SentimentRelabelBody, db: Session = Depends(get_db)):
-    """分批重打标历史回答：返回本批结果与剩余数量，前端循环直到 remaining=0。"""
-    _brand_or_404(db, brand_id)
-    r = m_sa.relabel_batch(db, brand_id, scope=payload.scope,
-                           days=payload.days, limit=payload.limit,
-                           exclude=payload.exclude or [])
-    if r.get("error"):
-        raise HTTPException(400, r["error"])
-    if r["processed"]:
-        _audit(db, "品牌评价重新打标", "sentiment_config", brand_id,
-               {"scope": payload.scope, "days": payload.days, **{k: r[k] for k in ("processed", "changed", "failed")}})
-    db.commit()
-    return r
-
-
 # ---- 核验标准（按「品牌 + 管理员」各一条；所有管理员都能创建自己的） ----
 class VerificationStandardUpdate(BaseModel):
     verification_standard: str
@@ -2078,32 +1831,14 @@ def delete_answer_record(answer_id: str, db: Session = Depends(get_db)):
     except Exception:  # noqa: BLE001
         pass
     _audit(db, "删除回答记录", "record", answer_id,
-           {"brand": brand_id, "mentions": mention_n, "citations": cite_n, "cards": card_n})
+           {"brand": brand_id, "citations": cite_n, "cards": card_n})
     db.commit()
     try:
         recompute_run(brand_id=brand_id)
     except Exception:  # noqa: BLE001 指标重算失败不回滚已删数据
         pass
     return {"ok": True, "id": answer_id,
-            "removed": {"mentions": mention_n, "citations": cite_n, "product_cards": card_n}}
-
-
-@router.post("/records/{answer_id}/relabel")
-def relabel_record(answer_id: str, db: Session = Depends(get_db)):
-    """手动补跑 AI 情感打标（分享链接补填的记录不走采集自动打标，用这个补）。"""
-    rec = db.get(m.AnswerRecord, answer_id)
-    if not rec:
-        raise HTTPException(404, "record not found")
-    if not (rec.answer_text or "").strip():
-        raise HTTPException(400, "该记录还没有回答正文，无法判定情感")
-    stats = m_sa.label_answer_records(rec.brand_id, [rec.id])
-    if not stats.get("processed"):
-        raise HTTPException(400, "情感打标模型未配置或未启用，请先在「AI 情感打标」里配置")
-    # label_answer_records 用的是自建会话；先结束本会话事务再过期缓存，否则快照读回旧值
-    db.commit()
-    db.expire(rec)
-    return {"ok": True, "sentiment": rec.sentiment, "sentiment_judged": bool(rec.sentiment_judged),
-            "stats": {k: stats.get(k) for k in ("processed", "changed", "failed")}}
+            "removed": {"citations": cite_n, "product_cards": card_n}}
 
 
 # ---- 分享页截图：豆包等 AI 分享页为浏览器渲染，只能用无头 Chromium 截屏当缩略图 ----
@@ -2240,7 +1975,31 @@ def _extract_share_answer(url: str) -> str:
             try:
                 page.goto(url, timeout=30000, wait_until="domcontentloaded")
                 page.wait_for_timeout(6000)  # 等 SPA 渲染出正文
-                text = page.inner_text("body")
+                # 只从回答容器取正文；取不到才回退 body，避免把侧栏/推荐当正文
+                from urllib.parse import urlparse
+                from ..collector_browser import PLATFORM_SELECTORS
+                host = (urlparse(url).hostname or "").lower()
+                code = next((c for c in ("doubao", "deepseek", "qwen", "kimi", "yuanbao")
+                             if c in host), "")
+                preset = PLATFORM_SELECTORS.get(code) or {}
+                candidates = [preset.get("answer") or ""] + list(preset.get("answer_candidates") or [])
+                candidates += [".answer-common-card", "[class*='markdown']", "main"]
+                text = ""
+                for target in candidates:
+                    if not target:
+                        continue
+                    try:
+                        loc = page.locator(target)
+                        if not loc.count():
+                            continue
+                        candidate = loc.last.inner_text(timeout=5000)
+                        if len(candidate.strip()) >= 50:
+                            text = candidate
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+                if not text:
+                    text = page.inner_text("body")
             finally:
                 browser.close()
     except Exception as exc:  # noqa: BLE001
@@ -2265,158 +2024,9 @@ def _extract_share_answer(url: str) -> str:
 
 
 @router.get("/collect-rules")
-def get_collect_rules(db: Session = Depends(get_db)):
-    """AI 采集规则（只读说明页数据）：全局规则 + 浏览器通道各平台等待参数 + 管理员绑定统计。
-    普通管理员只看本人绑定；超管可查看全部管理员的绑定。"""
-    from sqlalchemy import func
-    from ..collector_browser import PLATFORM_SELECTORS
-    me = get_current_admin()
-    pmap = {p.code: p.name for p in db.query(m.Platform).all()}
-    plats = []
-    for code in ("doubao", "deepseek", "qwen", "kimi", "yuanbao"):
-        sel = PLATFORM_SELECTORS.get(code) or {}
-        plats.append({
-            "code": code,
-            "name": pmap.get(code, code),
-            "min_wait_secs": sel.get("min_wait_secs", 0),
-            "stable_secs": float(sel.get("stable_secs") or 2.5),
-            "min_answer_chars": sel.get("min_answer_chars", 0),
-        })
-    global_rules = GLOBAL_RULES
-    # 绑定统计：按 管理员 × 平台 聚合采集记录（数据即绑定事实）
-    q = db.query(
-        m.AnswerRecord.owner_admin_id,
-        m.AnswerRecord.owner_admin_name,
-        m.AnswerRecord.platform_code,
-        func.count(m.AnswerRecord.id),
-        func.max(m.AnswerRecord.collected_at),
-    )
-    if me and not me.is_super:
-        q = q.filter(m.AnswerRecord.owner_admin_id == me.id)
-    rows = q.group_by(
-        m.AnswerRecord.owner_admin_id,
-        m.AnswerRecord.owner_admin_name,
-        m.AnswerRecord.platform_code,
-    ).all()
-    bmap = {}
-    for aid, aname, pcode, cnt, last in rows:
-        b = bmap.setdefault(int(aid or 0), {
-            "admin_id": int(aid or 0),
-            "admin_name": aname or ("超级管理员" if int(aid or 0) == 1 else "未归属"),
-            "items": [],
-        })
-        b["items"].append({
-            "platform": pcode,
-            "platform_name": pmap.get(pcode, pcode),
-            "count": int(cnt),
-            "last_at": str(last or ""),
-        })
-    bindings = sorted(bmap.values(), key=lambda x: x["admin_id"])
-    # 本人覆盖值 → 生效参数（默认值仍保留在 min_wait_secs 等字段里）
-    mine = {}
-    if me:
-        for r in db.query(m.CollectRuleConfig).filter(m.CollectRuleConfig.owner_admin_id == me.id).all():
-            mine[r.platform_code] = r
-    _uni = mine.get("*")  # 通用平台规则：对所有平台生效
-    for p in plats:
-        r = mine.get(p["code"]) or _uni
-        p["overridden"] = bool(r)
-        p["eff_min_wait_secs"] = float(r.min_wait_secs) if r and r.min_wait_secs else p["min_wait_secs"]
-        p["eff_stable_secs"] = float(r.stable_secs) if r and r.stable_secs else p["stable_secs"]
-        p["eff_min_answer_chars"] = int(r.min_answer_chars) if r and r.min_answer_chars else p["min_answer_chars"]
-        p["eff_skip_today"] = bool(r.skip_today) if r else True
-    admin_rules = []
-    if me:
-        rq = db.query(m.CollectRuleConfig)
-        if not me.is_super:
-            rq = rq.filter(m.CollectRuleConfig.owner_admin_id == me.id)  # 非超管只看自己
-        amap = {}
-        for r in rq.order_by(m.CollectRuleConfig.owner_admin_id.asc()).all():
-            a = amap.setdefault(r.owner_admin_id, {"admin_id": r.owner_admin_id,
-                                                   "admin_name": r.owner_admin_name or "未归属", "rules": []})
-            a["rules"].append({"platform_code": r.platform_code, "min_wait_secs": float(r.min_wait_secs or 0),
-                               "stable_secs": float(r.stable_secs or 0),
-                               "min_answer_chars": int(r.min_answer_chars or 0),
-                               "skip_today": bool(r.skip_today),
-                               "remark": (r.remark or "").replace("\\n", "\n")})
-        admin_rules = sorted(amap.values(), key=lambda x: x["admin_id"])
-    # 全部管理员列表（供「自定义规则」弹窗超管切换编辑对象）
-    admins = [{"admin_id": a.id, "admin_name": a.username, "is_super": bool(a.is_super)}
-              for a in db.query(m.AdminUser).order_by(m.AdminUser.id.asc()).all()]
-    return {"is_super": bool(me and me.is_super), "platforms": plats,
-            "global_rules": global_rules, "bindings": bindings, "admin_rules": admin_rules,
-            "admins": admins}
-
-
-class CollectRuleAdminIn(BaseModel):
-    platform_code: str | None = None  # 兼容旧字段；现统一存为 '*'（通用平台，对所有平台生效）
-    min_wait_secs: float | None = None
-    stable_secs: float | None = None
-    min_answer_chars: int | None = None
-    skip_today: bool | None = None
-    remark: str | None = None
-    admin_id: int | None = None
-
-
-@router.put("/collect-rules")
-def update_collect_rule(payload: CollectRuleAdminIn, db: Session = Depends(get_db)):
-    """编辑 AI 抓取规则（管理员 × 通用平台，对所有平台生效）。普通管理员只能改自己的；超管可带 admin_id 改他人。"""
-    me = get_current_admin()
-    if not me:
-        raise HTTPException(401, "未登录")
-    code = "*"
-    target = int(payload.admin_id or 0) or me.id
-    if target != me.id and not me.is_super:
-        raise HTTPException(403, "只有超级管理员可以修改其他管理员的抓取规则")
-    target_admin = db.get(m.AdminUser, target)
-    if not target_admin:
-        raise HTTPException(404, f"管理员不存在：{target}")
-    if payload.min_wait_secs is not None and not (0 <= payload.min_wait_secs <= 180):
-        raise HTTPException(400, "min_wait_secs 需在 0~180 秒之间")
-    if payload.stable_secs is not None and not (0 <= payload.stable_secs <= 60):
-        raise HTTPException(400, "stable_secs 需在 0~60 秒之间")
-    if payload.min_answer_chars is not None and not (0 <= payload.min_answer_chars <= 5000):
-        raise HTTPException(400, "min_answer_chars 需在 0~5000 字之间")
-    row = (db.query(m.CollectRuleConfig)
-           .filter(m.CollectRuleConfig.owner_admin_id == target,
-                   m.CollectRuleConfig.platform_code == code).first())
-    created = row is None
-    if created:
-        row = m.CollectRuleConfig(id=_new_id(), owner_admin_id=target,
-                                  owner_admin_name=target_admin.username,
-                                  platform_code=code, skip_today=True)
-        db.add(row)
-    if payload.min_wait_secs is not None:
-        row.min_wait_secs = float(payload.min_wait_secs)
-    if payload.stable_secs is not None:
-        row.stable_secs = float(payload.stable_secs)
-    if payload.min_answer_chars is not None:
-        row.min_answer_chars = int(payload.min_answer_chars)
-    if payload.skip_today is not None:
-        row.skip_today = bool(payload.skip_today)
-    if payload.remark is not None:
-        if len(payload.remark) > 5000:
-            raise HTTPException(400, "补充要求最多 5000 字")
-        row.remark = payload.remark[:5000]
-    row.owner_admin_name = target_admin.username
-    # 规则已统一为「通用平台」维度：清理该管理员历史按平台分开的旧规则行
-    db.query(m.CollectRuleConfig).filter(
-        m.CollectRuleConfig.owner_admin_id == target,
-        m.CollectRuleConfig.platform_code != code).delete(synchronize_session=False)
-    db.commit()
-    db.refresh(row)
-    _audit(db, "修改AI抓取规则", "collect_rule", f"{target}:{code}",
-           {"platform": code, "admin": target_admin.username,
-            "min_wait_secs": float(row.min_wait_secs or 0),
-            "stable_secs": float(row.stable_secs or 0),
-            "min_answer_chars": int(row.min_answer_chars or 0),
-            "skip_today": bool(row.skip_today), "remark": (row.remark or "")[:80]})
-    db.commit()  # _audit 只 add 不 commit，需再次提交
-    return {"created": created, "admin_id": target, "admin_name": target_admin.username,
-            "rule": {"platform_code": code, "min_wait_secs": float(row.min_wait_secs or 0),
-                     "stable_secs": float(row.stable_secs or 0),
-                     "min_answer_chars": int(row.min_answer_chars or 0),
-                     "skip_today": bool(row.skip_today), "remark": row.remark or ""}}
+def get_collect_rules():
+    """采集规则（只读）：问答正文、分享链接、信源、标题、平台。"""
+    return {"rules": COLLECT_RULES}
 
 
 class ArticleRuleIn(BaseModel):
@@ -2501,7 +2111,7 @@ def _is_stub_text(t: str) -> bool:
 
 @router.post("/records/{answer_id}/fetch-share")
 def fetch_share_content(answer_id: str, payload: FetchShareBody | None = None, db: Session = Depends(get_db)):
-    """抓取分享链接的对话正文并填充：重解析品牌提及/排名/情感，顺带补缩略图，重算指标。"""
+    """抓取分享链接的对话正文并填充；只保留正文/分享链接/信源/标题/平台，不做分析。"""
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
@@ -2515,43 +2125,12 @@ def fetch_share_content(answer_id: str, payload: FetchShareBody | None = None, d
     if len(text) < 50:
         raise HTTPException(502, "抓取失败：分享页打开超时、已失效或未渲染出正文")
     rec.answer_text = text
-    brand = db.get(m.Brand, rec.brand_id)
-    n_mentions = 0
-    if brand:
-        competitors = db.query(m.Competitor).filter(
-            m.Competitor.brand_id == brand.id).all()
-        mentions = collector.parse_mentions(text, brand, competitors)
-        db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == rec.id).delete()
-        target = next((x for x in mentions if x.is_target), None)
-        for mn in mentions:
-            db.add(m.AnswerMention(
-                answer_id=rec.id, brand_name=mn.brand_name, is_target=mn.is_target,
-                rank=float(mn.rank), sentiment=mn.sentiment))
-        rec.rank = float(target.rank) if target else 0.0
-        rec.sentiment = target.sentiment if target else "neutral"
-        rec.mentioned = bool(target)
-        n_mentions = len(mentions)
-    rec.sentiment_judged = False  # 新正文，旧情感判定作废
-    thumb_ok = False
-    if not (rec.share_thumb or "").strip():
-        out = _SHOT_DIR / f"{rec.id}.png"
-        thumb_ok = _capture_share_screenshot(url, out)
-        if thumb_ok:
-            rec.share_thumb = f"{_SHOT_URL_PREFIX}{rec.id}/share-shot.png"
-    rec.raw = dict(rec.raw or {}) | {"fetched_from_share": True, "mention_count": n_mentions}
+    # 只更新正文；历史打标数据保留，不再生成/清理
+    rec.raw = dict(rec.raw or {}) | {"fetched_from_share": True}
     db.commit()
-    recompute_run(rec.brand_id)
-    _audit(db, "分享链接抓取填充", "record", rec.id,
-           {"chars": len(text), "mentions": n_mentions, "thumb": thumb_ok})
+    _audit(db, "分享链接抓取填充", "record", rec.id, {"chars": len(text)})
     db.commit()
-    # 补填也自动打标：分享页抓到的新正文同样走 AI 情感判定（异步，失败不影响填充）
-    try:
-        from .. import sentiment as sen_svc
-        sen_svc.label_records_async(rec.brand_id, [rec.id])
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger("uvicorn.error").warning("分享抓取后情感打标失败: %s", exc)
-    return {"ok": True, "chars": len(text), "mentions": n_mentions,
-            "mentioned": rec.mentioned, "rank": rec.rank, "thumb": thumb_ok}
+    return {"ok": True, "chars": len(text)}
 
 
 @router.post("/records/{answer_id}/answer-shot")
@@ -2586,285 +2165,6 @@ def answer_shot_image(answer_id: str, request: Request, t: str = ""):
     if f.parent != _SHOT_DIR.resolve() or not f.is_file():
         raise HTTPException(404, "screenshot not found")
     return FileResponse(f, media_type="image/png", headers={"Cache-Control": "no-store"})
-
-
-@router.get("/records/{answer_id}/share-diagnosis")
-def share_diagnosis(answer_id: str, db: Session = Depends(get_db)):
-    """分享链接记录的诊断面板：顺位 / 正面率 / 准确率（近似口径）/ 不达标原因 / 预案。
-
-    口径（同品牌、同提问全文匹配）：
-      - 正面率 = 已判定情感的回答中正面占比（目标 ≥80%）
-      - 准确率 = 已判定回答中无明显负面表述的占比（近似口径，精确值需人工复核；目标 ≥90%）
-      - 顺位 = 本条回答的品牌排名（目标 TOP3）
-    """
-    rec = db.get(m.AnswerRecord, answer_id)
-    if not rec:
-        raise HTTPException(404, "record not found")
-    POS_TARGET, ACC_TARGET, RANK_TARGET = 80.0, 90.0, 3.0
-    same = []
-    if (rec.query_str or "").strip():
-        same = (db.query(m.AnswerRecord)
-                .filter(m.AnswerRecord.brand_id == rec.brand_id,
-                        m.AnswerRecord.query_str == rec.query_str).all())
-    sample_count = len(same)
-    mentioned = [x for x in same if x.mentioned]
-    mention_count = len(mentioned)
-    exposure = round(mention_count * 100.0 / sample_count, 1) if sample_count else 0.0
-    judged = [x for x in mentioned if x.sentiment in ("positive", "negative", "mixed", "neutral")]
-    negatives = [x for x in judged if x.sentiment == "negative"]
-    # 正面率 = 各已判定记录「正面得分」的平均（档位制 100/50/0；字数加权为实际百分比）
-    _scores = [_rec_pos_score(x) for x in judged]
-    positive_rate = round(sum(_scores) / len(_scores), 1) if _scores else None
-    accuracy_rate = round((len(judged) - len(negatives)) * 100.0 / len(judged), 1) if judged else None
-    rank = float(rec.rank or 0)
-
-    # 不达标原因（逐项）
-    reasons = []
-    if positive_rate is not None and positive_rate < POS_TARGET:
-        reasons.append(f"正面率 {positive_rate}% 低于目标 {POS_TARGET:.0f}%："
-                       f"同提问 {len(judged)} 条已判定回答里正面 {positives_n} 条、"
-                       f"负面 {len(negatives)} 条，中性/负面表述偏多。")
-    if accuracy_rate is not None and accuracy_rate < ACC_TARGET:
-        reasons.append(f"准确率 {accuracy_rate}% 低于目标 {ACC_TARGET:.0f}%："
-                       f"同提问回答中存在负面评价（近似口径），需人工核对具体表述。")
-    if rank > 0 and rank > RANK_TARGET:
-        ranked = [float(x.rank or 0) for x in mentioned if x.rank]
-        avg = round(sum(ranked) / sample_count, 1) if (sample_count and ranked) else 0
-        reasons.append(f"本条顺位 TOP{int(rank)}，超出目标 TOP{int(RANK_TARGET)}；"
-                       f"同提问平均排名 {avg}（排名总和÷总样本数，统计指标定义口径）。")
-    if not (rec.query_str or "").strip():
-        reasons.append("该分享记录尚未关联提问（query 为空），无法统计正面率/准确率——"
-                       "采集正文或补录提问后自动重算。")
-
-    # 正负面情况：本条回答负面提及的情感判定依据（evidence 只放情感内容，不混准确性）
-    neg_ev = [x.evidence for x in db.query(m.AnswerMention)
-              .filter(m.AnswerMention.answer_id == rec.id,
-                      m.AnswerMention.sentiment == "negative").all()
-              if (x.evidence or "").strip()]
-    if not neg_ev and negatives:
-        neg_ev = [f"同提问某条回答被判定为负面（平台 {x.platform_code or '未知'}）" for x in negatives[:3]]
-
-    # 准确性情况：与事实/知识库口径的核对结果（accuracy_evidence，2026-11-05 与正负面分开存）
-    acc_ev = [x.accuracy_evidence for x in db.query(m.AnswerMention)
-              .filter(m.AnswerMention.answer_id == rec.id).all()
-              if (x.accuracy_evidence or "").strip()]
-
-    # 预案：按缺失项给可执行动作
-    plans = []
-    if positive_rate is not None and positive_rate < POS_TARGET:
-        plans.append("正面率预案：围绕品牌优势场景补充第三方实测/对比内容，推动 AI 引用；"
-                     "对负面集中的点（价格/售后/兼容性）产出澄清型问答素材并投放权威平台。")
-    if accuracy_rate is not None and accuracy_rate < ACC_TARGET:
-        plans.append("准确率预案：逐条核对负面/存疑表述，向高权重信源（官网/白皮书/权威媒体）"
-                     "提交勘误内容；在知识库补充标准口径文案，供写稿引用纠偏。")
-    if rank > 0 and rank > RANK_TARGET:
-        plans.append("顺位预案：加强「品牌名+核心词」的内容覆盖（官网结构化数据、百科词条、"
-                     "高权重测评稿），提高 AI 推荐列表中的出现位次。")
-    if mention_count == 0 and sample_count > 0:
-        plans.append("未被提及预案：同提问下回答均未出现品牌——优先补品牌词与提问词的"
-                     "命中内容（GEO 关键词布局），并检查提问是否偏离品牌场景。")
-    if sample_count == 0:
-        plans.append("暂无同提问数据：先通过「AI 采集」或桌面采集补齐该提问的回答样本，"
-                     "系统会自动重算指标并生成诊断。")
-    if not plans:
-        plans.append("各项指标均达标：保持当前内容节奏，按周监控顺位与正面率波动即可。")
-
-    return {
-        "answer_id": rec.id,
-        "platform_code": rec.platform_code,
-        "share_url": rec.share_url or "",
-        "share_thumb": rec.share_thumb or "",
-        "query_str": rec.query_str or "",
-        "rank": rank,
-        "rank_text": (f"TOP {int(rank)}" if rank > 0 else "未入榜/未采集"),
-        "sample_count": sample_count,
-        "mention_count": mention_count,
-        "exposure": exposure,
-        "positive_rate": positive_rate,
-        "accuracy_rate": accuracy_rate,
-        "accuracy_note": "近似口径：无负面表述占比；精确信息准确率需人工复核",
-        "targets": {"positive": POS_TARGET, "accuracy": ACC_TARGET, "rank": RANK_TARGET},
-        "fail_reasons": reasons,
-        "sentiment_evidences": neg_ev[:5],        # 正负面情况（情感判定依据）
-        "accuracy_evidences": acc_ev[:5],         # 准确性情况（与知识库口径核对结果）
-        "negative_evidences": neg_ev[:5],         # 兼容旧字段：= sentiment_evidences
-        "plans": plans,
-    }
-
-
-@router.get("/prompts/{prompt_id}/compliance")
-def prompt_compliance(prompt_id: str, start: str = "", end: str = "",
-                      db: Session = Depends(get_db)):
-    """用户提问 × 时间区间 的「达标情况」（项目级口径，不是单条回答）。
-
-    统计范围：该提问在 [start, end] 内采集的全部回答（同品牌；优先 prompt_id，
-    兼容仅靠 query_str 匹配的分享记录）。口径与单条诊断一致：
-      - 提及率 = 提及品牌的样本占比
-      - 正面率 = 已判定情感的回答中正面占比（目标 ≥80%）
-      - 准确率 = 已判定回答中无明显负面表述的占比（近似口径，目标 ≥90%）
-      - 顺位   = 平均排名 = 排名总和 ÷ 总样本数（统计指标定义口径，目标 TOP3）
-    返回：总体 / 分平台明细 / 按天趋势 / 达标结论 / 不达标原因 / 建议。
-    """
-    POS_TARGET, ACC_TARGET, RANK_TARGET = 80.0, 90.0, 3.0
-    p = db.get(m.Prompt, prompt_id)
-    if not p:
-        raise HTTPException(404, "提问不存在")
-
-    def _day(s: str):
-        s = (s or "").strip()
-        if not s:
-            return None
-        try:
-            return datetime.strptime(s[:10], "%Y-%m-%d")
-        except ValueError:
-            raise HTTPException(400, f"日期格式应为 YYYY-MM-DD：{s}")
-
-    today = now_cn().replace(hour=0, minute=0, second=0, microsecond=0)
-    end_dt = _day(end) or today
-    start_dt = _day(start) or (end_dt - timedelta(days=29))
-    if start_dt > end_dt:
-        start_dt, end_dt = end_dt, start_dt
-    lo, hi = start_dt, end_dt + timedelta(days=1)
-
-    match = [m.AnswerRecord.prompt_id == p.id]
-    if (p.query_str or "").strip():
-        match.append(m.AnswerRecord.query_str == p.query_str)
-    rows = (db.query(m.AnswerRecord)
-            .filter(m.AnswerRecord.brand_id == p.brand_id,
-                    m.AnswerRecord.collected_at >= lo,
-                    m.AnswerRecord.collected_at < hi,
-                    or_(*match))
-            .all())
-
-    def _stat(items):
-        n = len(items)
-        men = [x for x in items if x.mentioned]
-        judged = [x for x in men if x.sentiment in ("positive", "negative", "mixed", "neutral")]
-        pos = len([x for x in judged if x.sentiment == "positive"])
-        neg = len([x for x in judged if x.sentiment == "negative"])
-        ranked = [float(x.rank or 0) for x in men if x.rank]
-        # 正面率 = 各已判定记录「正面得分」平均（档位制 100/50/0；字数加权为实际百分比）
-        _scores = [_rec_pos_score(x) for x in judged]
-        return {
-            "sample_count": n,
-            "mention_count": len(men),
-            "exposure": round(len(men) * 100.0 / n, 1) if n else 0.0,
-            "judged_count": len(judged),
-            "positive_count": pos,
-            "negative_count": neg,
-            "neutral_count": len(judged) - pos - neg,
-            "positive_rate": round(sum(_scores) / len(_scores), 1) if _scores else None,
-            "accuracy_rate": (round((len(judged) - neg) * 100.0 / len(judged), 1)
-                              if judged else None),
-            "avg_rank": (round(sum(ranked) / n, 1)
-                          if (n and ranked) else None),
-        }
-
-    def _verdict(s):
-        """(达标/不达标/未判定/无数据, 不达标项 key 列表)"""
-        if not s["sample_count"]:
-            return "无数据", []
-        bad = []
-        if s["positive_rate"] is not None and s["positive_rate"] < POS_TARGET:
-            bad.append("positive")
-        if s["accuracy_rate"] is not None and s["accuracy_rate"] < ACC_TARGET:
-            bad.append("accuracy")
-        if s["avg_rank"] is not None and s["avg_rank"] > RANK_TARGET:
-            bad.append("rank")
-        if s["judged_count"] == 0:
-            return ("未判定" if not bad else "不达标"), bad
-        return ("不达标" if bad else "达标"), bad
-
-    total = _stat(rows)
-    verdict, bad = _verdict(total)
-
-    # ---- 不达标原因 ----
-    reasons = []
-    if not total["sample_count"]:
-        reasons.append(f"{start_dt:%Y-%m-%d} ~ {end_dt:%Y-%m-%d} 区间内该提问没有采集样本，"
-                       "先通过「AI 采集」或分配采集补齐样本再判定。")
-    if "positive" in bad:
-        reasons.append(f"正面率 {total['positive_rate']}% 低于目标 {POS_TARGET:.0f}%："
-                       f"{total['judged_count']} 条已判定回答里正面 {total['positive_count']} 条、"
-                       f"负面 {total['negative_count']} 条、中性 {total['neutral_count']} 条。")
-    if "accuracy" in bad:
-        reasons.append(f"准确率 {total['accuracy_rate']}% 低于目标 {ACC_TARGET:.0f}%："
-                       f"{total['negative_count']} 条回答存在负面/存疑表述（近似口径），需人工核对。")
-    if "rank" in bad:
-        reasons.append(f"平均顺位 TOP{total['avg_rank']}，低于目标 TOP{int(RANK_TARGET)}："
-                       "品牌在推荐列表中出现位置偏后。")
-    if total["sample_count"] and not total["judged_count"]:
-        reasons.append(f"{total['sample_count']} 条样本均未完成情感判定，"
-                       "正面率/准确率暂无法计算——可在回答记录里补跑「AI 判定」。")
-    if total["sample_count"] and not total["mention_count"]:
-        reasons.append("区间内回答一次都没提到本品牌（提及率 0%）——GEO 关键词覆盖不足。")
-
-    # ---- 分平台 ----
-    pmap = {x.code: x.name for x in db.query(m.Platform).all()}
-    by_p = {}
-    for x in rows:
-        by_p.setdefault(x.platform_code or "", []).append(x)
-    platforms = []
-    for code, items in sorted(by_p.items(), key=lambda kv: -len(kv[1])):
-        s = _stat(items)
-        v, b = _verdict(s)
-        platforms.append({**s, "code": code, "name": pmap.get(code, code or "未知"),
-                          "verdict": v, "bad_items": b})
-
-    # ---- 按天趋势 ----
-    by_d = {}
-    for x in rows:
-        if x.collected_at:
-            by_d.setdefault(x.collected_at.strftime("%Y-%m-%d"), []).append(x)
-    daily = []
-    cur = start_dt
-    while cur <= end_dt:
-        key = cur.strftime("%Y-%m-%d")
-        daily.append({"date": key, **_stat(by_d.get(key, []))})
-        cur += timedelta(days=1)
-
-    # ---- 建议 ----
-    plans = []
-    if "positive" in bad:
-        plans.append("正面率：围绕品牌优势场景补第三方实测/对比内容，对负面集中的点"
-                     "（价格/售后/兼容性）产出澄清型问答素材并投权威平台。")
-    if "accuracy" in bad:
-        plans.append("准确率：逐条核对负面/存疑表述，向高权重信源（官网/白皮书/权威媒体）"
-                     "提交勘误；知识库补标准口径文案供写稿引用纠偏。")
-    if "rank" in bad:
-        plans.append("顺位：加强「品牌名+核心词」内容覆盖（官网结构化数据、百科词条、"
-                     "高权重测评稿），提升 AI 推荐列表中的位次。")
-    if total["sample_count"] and not total["mention_count"]:
-        plans.append("未被提及：补品牌词与提问词的命中内容（GEO 关键词布局），"
-                     "并检查提问是否偏离品牌场景。")
-    if total["sample_count"] and not total["judged_count"]:
-        plans.append("情感未判定：在「回答记录」里对本提问样本补跑 AI 判定，正面率才有意义。")
-    if not plans:
-        plans.append("各项指标均达标：保持当前内容节奏，按周监控顺位与正面率波动即可。")
-
-    head = (f"{start_dt:%Y-%m-%d} ~ {end_dt:%Y-%m-%d} 共 {total['sample_count']} 条样本、"
-            f"覆盖 {len(platforms)} 个平台；提及率 {total['exposure']}%，"
-            f"正面率 {total['positive_rate'] if total['positive_rate'] is not None else '—'}%"
-            f"（目标≥80%），平均顺位 "
-            f"{'TOP' + str(total['avg_rank']) if total['avg_rank'] else '—'}（目标TOP3）"
-            f" → {verdict}。")
-
-    return {
-        "prompt_id": p.id,
-        "query_str": p.query_str or "",
-        "brand_id": p.brand_id,
-        "start": start_dt.strftime("%Y-%m-%d"),
-        "end": end_dt.strftime("%Y-%m-%d"),
-        "targets": {"positive": POS_TARGET, "accuracy": ACC_TARGET, "rank": RANK_TARGET},
-        "verdict": verdict,
-        "bad_items": bad,
-        "summary": head,
-        "totals": total,
-        "platforms": platforms,
-        "daily": daily,
-        "reasons": reasons,
-        "plans": plans,
-    }
 
 
 # ---- 内容归属划归（仅超管；0 = 取消归属，回到「未归属」公共池） ----
@@ -3805,8 +3105,280 @@ def update_store(store_id: str, payload: StoreUpdate, db: Session = Depends(get_
 
 
 # --------------------------------------------------------------------------
+# AI判定指标定义（按品牌 + 管理员隔离）
+# --------------------------------------------------------------------------
+class MetricDefCreateIn(BaseModel):
+    brand_id: str
+    admin_id: Optional[int] = None
+    name: str
+    definition: str = ""
+    target: str = ""
+    sort_order: int = 0
+
+
+class MetricDefUpdateIn(BaseModel):
+    name: Optional[str] = None
+    definition: Optional[str] = None
+    target: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+@router.get("/metric-defs")
+def list_metric_defs(brand_id: str, admin_id: int = 0, db: Session = Depends(get_db)):
+    _brand_or_404(db, brand_id)
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    target = int(admin_id or 0) if me.is_super else me.id
+    target = target or me.id
+    rows = (
+        db.query(m.MetricDef)
+        .filter(m.MetricDef.brand_id == brand_id, m.MetricDef.owner_admin_id == target)
+        .order_by(m.MetricDef.sort_order.asc(), m.MetricDef.created_at.asc())
+        .all()
+    )
+    return {"list": [row(x) for x in rows], "total": len(rows), "admin_id": target}
+
+
+@router.post("/metric-defs")
+def create_metric_def(payload: MetricDefCreateIn, db: Session = Depends(get_db)):
+    _brand_or_404(db, payload.brand_id)
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    owner = int(payload.admin_id or 0) if me.is_super else me.id
+    owner = owner or me.id
+    if owner != me.id and not me.is_super:
+        raise HTTPException(403, "只有超级管理员可以给其他管理员新建指标")
+    if not db.get(m.AdminUser, owner):
+        raise HTTPException(404, f"管理员不存在：{owner}")
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(422, "指标名称不能为空")
+    duplicate = db.query(m.MetricDef).filter(
+        m.MetricDef.brand_id == payload.brand_id,
+        m.MetricDef.owner_admin_id == owner,
+        m.MetricDef.name == name,
+    ).first()
+    if duplicate:
+        raise HTTPException(409, f"同名指标已存在：{name}")
+    x = m.MetricDef(
+        id=_new_id(), brand_id=payload.brand_id, owner_admin_id=owner,
+        name=name, definition=payload.definition, target=payload.target,
+        sort_order=payload.sort_order, created_at=now_cn(), updated_at=now_cn(),
+    )
+    db.add(x)
+    _audit(db, "新增 AI 判定指标", "metric_def", x.id, {"name": name, "brand_id": payload.brand_id})
+    db.commit()
+    return row(x)
+
+
+@router.get("/metric-defs/{def_id}")
+def get_metric_def(def_id: str, db: Session = Depends(get_db)):
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    x = db.get(m.MetricDef, def_id)
+    if not x:
+        raise HTTPException(404, "指标定义不存在")
+    if x.owner_admin_id not in (None, me.id) and not me.is_super:
+        raise HTTPException(403, "只能查看自己的 AI 判定指标")
+    return row(x)
+
+
+@router.put("/metric-defs/{def_id}")
+def update_metric_def(def_id: str, payload: MetricDefUpdateIn, db: Session = Depends(get_db)):
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    x = db.get(m.MetricDef, def_id)
+    if not x:
+        raise HTTPException(404, "指标定义不存在")
+    if x.owner_admin_id not in (None, me.id) and not me.is_super:
+        raise HTTPException(403, "只能修改自己的 AI 判定指标")
+    if x.owner_admin_id is None:
+        x.owner_admin_id = me.id
+    data = payload.model_dump(exclude_unset=True)
+    if "name" in data:
+        name = (data["name"] or "").strip()
+        if not name:
+            raise HTTPException(422, "指标名称不能为空")
+        duplicate = db.query(m.MetricDef).filter(
+            m.MetricDef.brand_id == x.brand_id,
+            m.MetricDef.owner_admin_id == x.owner_admin_id,
+            m.MetricDef.name == name,
+            m.MetricDef.id != x.id,
+        ).first()
+        if duplicate:
+            raise HTTPException(409, f"同名指标已存在：{name}")
+        data["name"] = name
+    for key, value in data.items():
+        setattr(x, key, value)
+    x.updated_at = now_cn()
+    _audit(db, "编辑 AI 判定指标", "metric_def", x.id,
+           {"name": x.name, "changed": list(data.keys())})
+    db.commit()
+    return row(x)
+
+
+@router.delete("/metric-defs/{def_id}")
+def delete_metric_def(def_id: str, db: Session = Depends(get_db)):
+    me = get_current_admin()
+    if not me:
+        raise HTTPException(401, "未登录")
+    x = db.get(m.MetricDef, def_id)
+    if not x:
+        raise HTTPException(404, "指标定义不存在")
+    if x.owner_admin_id not in (None, me.id) and not me.is_super:
+        raise HTTPException(403, "只能删除自己的 AI 判定指标")
+    _audit(db, "删除 AI 判定指标", "metric_def", x.id, {"name": x.name})
+    db.delete(x)
+    db.commit()
+    return {"ok": True, "id": def_id}
+
+
+# --------------------------------------------------------------------------
 # 品牌 / 平台配置
 # --------------------------------------------------------------------------
+def _brand_category_name(raw: str) -> str:
+    name = (raw or "").strip()
+    if not name:
+        raise HTTPException(400, "分类名称不能为空")
+    if len(name) > 100:
+        raise HTTPException(400, "分类名称最多 100 字")
+    return name
+
+
+def _check_brand_category(db: Session, category_id: int | None, brand_id: str | None) -> int:
+    cid = int(category_id or 0)
+    if not cid:
+        return 0
+    category = db.get(m.BrandCategory, cid)
+    if not category or category.brand_id != (brand_id or ""):
+        raise HTTPException(400, "提问分类不存在或不属于当前品牌")
+    return cid
+
+
+class BrandCategoryBody(BaseModel):
+    brand_id: str
+    name: str
+
+
+@router.get("/query-categories")
+@router.get("/brand-categories", include_in_schema=False)
+def list_brand_categories(brand_id: str, db: Session = Depends(get_db)):
+    brand = _brand_or_404(db, brand_id)
+    categories = (
+        db.query(m.BrandCategory)
+        .filter(m.BrandCategory.brand_id == brand.id)
+        .order_by(m.BrandCategory.name.asc(), m.BrandCategory.id.asc())
+        .all()
+    )
+    usage = {
+        int(cid or 0): int(count)
+        for cid, count in (
+            db.query(m.Prompt.classification_id, func.count(m.Prompt.id))
+            .filter(m.Prompt.brand_id == brand.id)
+            .group_by(m.Prompt.classification_id)
+            .all()
+        )
+    }
+    return {
+        "list": [
+            {**row(c), "used_count": usage.get(int(c.id), 0)}
+            for c in categories
+        ],
+        "total": len(categories),
+    }
+
+
+@router.post("/query-categories")
+@router.post("/brand-categories", include_in_schema=False)
+def create_brand_category(payload: BrandCategoryBody, db: Session = Depends(get_db)):
+    brand = _brand_or_404(db, payload.brand_id)
+    name = _brand_category_name(payload.name)
+    team_id = brand.team_id or ""
+    duplicate = (
+        db.query(m.BrandCategory)
+        .filter(m.BrandCategory.brand_id == brand.id, m.BrandCategory.name == name)
+        .first()
+    )
+    if duplicate:
+        raise HTTPException(400, f"分类「{name}」已存在")
+    category = m.BrandCategory(
+        team_id=team_id, brand_id=brand.id, name=name,
+        created_at=now_cn(), updated_at=now_cn(),
+    )
+    db.add(category)
+    db.flush()
+    _audit(db, "新增提问分类", "brand_category", str(category.id), {"name": name})
+    db.commit()
+    return row(category)
+
+
+@router.put("/query-categories/{category_id}")
+@router.put("/brand-categories/{category_id}", include_in_schema=False)
+def update_brand_category(
+    category_id: int, payload: BrandCategoryBody, db: Session = Depends(get_db),
+):
+    brand = _brand_or_404(db, payload.brand_id)
+    category = db.get(m.BrandCategory, category_id)
+    if not category or category.brand_id != brand.id:
+        raise HTTPException(404, "提问分类不存在")
+    name = _brand_category_name(payload.name)
+    duplicate = (
+        db.query(m.BrandCategory)
+        .filter(
+            m.BrandCategory.brand_id == brand.id,
+            m.BrandCategory.name == name,
+            m.BrandCategory.id != category.id,
+        )
+        .first()
+    )
+    if duplicate:
+        raise HTTPException(400, f"分类「{name}」已存在")
+    old_name = category.name
+    category.name = name
+    category.updated_at = now_cn()
+    _audit(db, "修改提问分类", "brand_category", str(category.id),
+           {"old": old_name, "name": name})
+    db.commit()
+    return row(category)
+
+
+@router.delete("/query-categories/{category_id}")
+@router.delete("/brand-categories/{category_id}", include_in_schema=False)
+def delete_brand_category(
+    category_id: int, brand_id: str, db: Session = Depends(get_db),
+):
+    _require_super_only("删除提问分类")
+    brand = _brand_or_404(db, brand_id)
+    category = db.get(m.BrandCategory, category_id)
+    if not category or category.brand_id != brand.id:
+        raise HTTPException(404, "提问分类不存在")
+    affected = (
+        db.query(m.Brand)
+        .filter(m.Brand.category_id == category.id)
+        .update({m.Brand.category_id: 0}, synchronize_session=False)
+    )
+    affected_prompts = (
+        db.query(m.Prompt)
+        .filter(
+            m.Prompt.classification_id == category.id,
+            m.Prompt.brand_id == brand.id,
+        )
+        .update({m.Prompt.classification_id: 0}, synchronize_session=False)
+    )
+    name = category.name
+    db.delete(category)
+    _audit(db, "删除提问分类", "brand_category", str(category_id),
+           {"name": name, "unassigned_brands": int(affected or 0),
+            "unassigned_prompts": int(affected_prompts or 0)})
+    db.commit()
+    return {"ok": True, "unassigned_brands": int(affected or 0),
+            "unassigned_prompts": int(affected_prompts or 0)}
+
+
 class BrandUpdate(BaseModel):
     brand_name: Optional[str] = None
     alias: Optional[str] = None
@@ -3815,16 +3387,20 @@ class BrandUpdate(BaseModel):
     note: Optional[str] = None
     icon_url: Optional[str] = None
     default_language: Optional[str] = None
+    category_id: Optional[int] = None
     status: Optional[int] = None
 
 
 @router.patch("/brands/{brand_id}")
 def update_brand(brand_id: str, payload: BrandUpdate, db: Session = Depends(get_db)):
     b = _brand_or_404(db, brand_id)
-    for k, v in payload.model_dump(exclude_none=True).items():
+    data = payload.model_dump(exclude_none=True)
+    if "category_id" in data:
+        data["category_id"] = _check_brand_category(db, data["category_id"], b.id)
+    for k, v in data.items():
         setattr(b, k, v)
     b.updated_at = now_cn()
-    _audit(db, "编辑品牌", "brand", brand_id, payload.model_dump(exclude_none=True))
+    _audit(db, "编辑品牌", "brand", brand_id, data)
     db.commit()
     return row(b)
 
@@ -3837,6 +3413,7 @@ class BrandCreate(BaseModel):
     note: str = ""
     icon_url: str = ""
     default_language: str = "zh-CN"
+    category_id: int = 0
 
 
 @router.post("/brands")
@@ -3863,6 +3440,7 @@ def create_brand(payload: BrandCreate, db: Session = Depends(get_db)):
         note=payload.note,
         icon_url=payload.icon_url,
         default_language=payload.default_language,
+        category_id=0,
         created_at=now_cn(),
     )
     db.add(b)
@@ -5245,7 +4823,10 @@ def _normalize_platform_selectors(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raise HTTPException(400, "selectors 必须是对象")
     out: dict = {}
-    for key in ("new_chat", "input", "send", "answer", "cite", "stop", "login_indicator"):
+    for key in (
+        "new_chat", "input", "send", "answer", "cite", "stop",
+        "share_trigger", "share_copy", "login_indicator",
+    ):
         value = raw.get(key, "")
         if value is None:
             value = ""
@@ -5580,25 +5161,6 @@ def _test_log(msg: str) -> None:
     PLATFORM_TEST_JOB["log"] = (PLATFORM_TEST_JOB.get("log") or [])[-200:] + [line]
 
 
-def _trial_screenshot_b64(path: str) -> str:
-    if not path:
-        return ""
-    try:
-        target = os.path.abspath(path)
-        roots = [
-            os.path.abspath(DATA_DIR),
-            os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data")),
-        ]
-        if not any(target == root or target.startswith(root + os.sep) for root in roots):
-            return ""
-        if os.path.getsize(target) > 2_000_000:
-            return ""
-        with open(target, "rb") as f:
-            return base64.b64encode(f.read()).decode("ascii")
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def _platform_test_job_payload(code: str) -> dict:
     job = {
         "id": PLATFORM_TEST_JOB.get("id") or "",
@@ -5612,12 +5174,6 @@ def _platform_test_job_payload(code: str) -> dict:
         "log": list(PLATFORM_TEST_JOB.get("log") or []),
         "result": dict(PLATFORM_TEST_JOB.get("result") or {}) or None,
     }
-    if (job["status"] in ("done", "failed") and job["platform"] == code and job["result"]):
-        result = dict(job["result"])
-        screenshot = _trial_screenshot_b64(result.get("screenshot_path") or "")
-        if screenshot:
-            result["screenshot_b64"] = screenshot
-        job["result"] = result
     return job
 
 
@@ -5748,7 +5304,6 @@ def _bg_platform_test(brand_id: str, code: str, question: str, actor: str = "sys
             "citation_count": len(raw.citations or []),
             "selector_counts": getattr(adapter, "_last_selector_counts", {}) or {},
             "diagnostic_path": getattr(adapter, "_last_diagnostic", "") or "",
-            "screenshot_path": getattr(adapter, "_last_shot", "") or "",
             "error": "",
         }
         job.update(status="done", finished_at=now_cn().isoformat(), result=result, error="")
@@ -5775,7 +5330,6 @@ def _bg_platform_test(brand_id: str, code: str, question: str, actor: str = "sys
             "citation_count": 0,
             "selector_counts": getattr(adapter, "_last_selector_counts", {}) or {},
             "diagnostic_path": getattr(adapter, "_last_diagnostic", "") or "",
-            "screenshot_path": getattr(adapter, "_last_shot", "") or "",
             "error": f"{type(exc).__name__}: {exc}"[:1000],
         }
         job.update(status="failed", finished_at=now_cn().isoformat(), result=result, error=result["error"])
@@ -5886,22 +5440,12 @@ def _bg_try_collect() -> None:
                 stats["last_error"] = f"{type(exc).__name__}: {exc}"
                 _tlog(f"    ✗ 采集失败：{exc}")
                 continue
-            collector.write_answer(
-                db, brand, p, raw, platform,
-                surface=getattr(ad, "surface", ""),
-                extra={"run_id": job.get("run_id") or "", **ad.meta()},
-            )
+            # 试采只验证平台可用性，不写入正式回答记录，也不触发正式指标重算
             stats["records"] += 1
             stats["citations"] += len(raw.citations)
-            hits = "、".join(
-                f"{x.brand_name}(第{x.rank}名{'·我' if x.is_target else ''})"
-                for x in (raw.mentions or [])
-            ) or "未提及任何品牌"
-            _tlog(f"    ✓ 回答 {len(raw.answer_text)} 字 · 引用 {len(raw.citations)} 条 · 命中：{hits}")
+            _tlog(f"    ✓ 回答 {len(raw.answer_text)} 字 · 引用 {len(raw.citations)} 条")
             _tlog(f"    回答预览：{(raw.answer_text or '')[:100]}...")
         db.commit()
-        _tlog("触发指标重算 ...")
-        collector.recompute_all()
         _tlog(f"完成：成功 {stats['records']} · 失败 {stats['errors']} · 引用 {stats['citations']}")
         job.update(status="done", finished_at=now_cn().isoformat(), stats=stats)
         with SessionLocal() as s:

@@ -52,13 +52,11 @@ def main() -> None:
             fulfill(route, {"list": [], "total": 0})
         elif path == "/api/prompts":
             prompt_calls += 1
-            exposure = 0.0 if prompt_calls == 1 else 100.0
             fulfill(route, {
                 "prompts": [{
                     "id": "p1", "query_str": "测试提问", "group_name": "默认",
                     "platforms": ["deepseek"], "platform_codes": ["deepseek"],
                     "platform_collect_status": {"deepseek": "failed"},
-                    "exposure": exposure, "avg_rank": 1.0,
                     "real_sample_count": 0, "last_failed": True, "status": 1,
                 }],
                 "total": 1, "page": 1, "page_size": 100,
@@ -101,7 +99,6 @@ def main() -> None:
                     "page_errors": errors,
                     "console_errors": console_errors,
                 })
-            assert page.get_by_text("0.00%", exact=True).count() >= 1
             assert page.get_by_role("button", name="分配采集").is_visible()
             assert page.locator("thead").get_by_role("button", name="AI采集").count() == 0
             assert page.get_by_role("button", name="释放AI锁").count() == 0
@@ -118,7 +115,7 @@ def main() -> None:
             assert page.get_by_role("button", name="释放AI锁").count() == 0
             checkbox.uncheck()
             page.wait_for_timeout(9000)
-            assert page.get_by_text("100.00%", exact=True).count() >= 1
+            assert prompt_calls >= 2, "prompt list did not auto-refresh"
             assert not page.locator(".pSel").first.is_checked()
             browser.close()
     finally:

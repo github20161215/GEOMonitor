@@ -15,7 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-from sqlalchemy.dialects.mysql import MEDIUMTEXT
+from sqlalchemy.dialects.mysql import DOUBLE as MYSQL_DOUBLE, MEDIUMTEXT
 
 from .database import Base
 
@@ -71,6 +71,7 @@ class Brand(Base):
     note = Column(Text, default="")
     icon_url = Column(String(500), default="")
     default_language = Column(String(20), default="zh-CN")
+    category_id = Column(Integer, index=True, default=0)
     website_auto_trace = Column(Boolean, default=False)
     verification_standard = Column(Text, default="")   # 品牌级核验标准（生文注入，满分100 目标90+）
     # 核验标准最后修改人（后台编辑 = 当前登录管理员；MCP 编辑 = 令牌所属管理员）
@@ -83,6 +84,21 @@ class Brand(Base):
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
     deleted_at = Column(DateTime, nullable=True)
+
+
+class BrandCategory(Base):
+    """品牌级提问分类。每个品牌拥有一套独立分类。"""
+    __tablename__ = "brand_categories"
+    __table_args__ = (
+        UniqueConstraint("brand_id", "name", name="uq_brand_category_brand_name"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(String(32), index=True, default="")
+    brand_id = Column(String(32), index=True, default="")
+    name = Column(String(100), nullable=False)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
 
 
 class VerificationStandard(Base):
@@ -303,6 +319,8 @@ class Prompt(Base):
     # 提问类别（2026-11-06 正面率分类标准）：app=APP类 / consumer_brand=消费品品牌类 /
     # company=品牌类（公司）/ product=消费品类；空=旧数据，运行时按规则兜底归类
     category = Column(String(20), default="")
+    # 用户维护的项目级提问分类（引用 brand_categories.id；0=未分类）
+    classification_id = Column(Integer, index=True, default=0)
     trace_article_cnt = Column(Integer, default=0)
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
@@ -323,30 +341,10 @@ class PromptTagRel(Base):
     tag_id = Column(String(32), ForeignKey("prompt_tags.id"), primary_key=True)
 
 
-class CollectRuleConfig(Base):
-    """AI 抓取规则：每个管理员 × 平台一套覆盖参数（数值 0 = 不覆盖，跟随平台默认）。
-
-    采集时按「分配采集分享的创建人」应用其规则；MCP 令牌决定能改谁（超管可代改）。"""
-    __tablename__ = "collect_rule_configs"
-    __table_args__ = (UniqueConstraint("owner_admin_id", "platform_code", name="uq_collect_rule"),)
-
-    id = Column(String(32), primary_key=True)
-    owner_admin_id = Column(Integer, index=True, default=0)
-    owner_admin_name = Column(String(64), default="")
-    platform_code = Column(String(50), index=True, default="")
-    min_wait_secs = Column(Float, default=0)
-    stable_secs = Column(Float, default=0)
-    min_answer_chars = Column(Integer, default=0)
-    skip_today = Column(Boolean, default=True)
-    remark = Column(Text, default="")  # 补充要求（2026-11-06 由 200 字扩到 5000 字，DB TEXT）
-    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
-
-
 class ArticleRuleConfig(Base):
     """自定义文章规则：每个管理员一条补充要求文本（AI 文章环节用）。
 
-    权限同采集规则（collect_rule_configs）：普通管理员只读写自己名下那条，超管可带 admin_id 代改。
-    独立新表，不与采集规则共用。"""
+    普通管理员只读写自己名下那条，超管可带 admin_id 代改。独立表，与采集无关。"""
     __tablename__ = "article_rule_configs"
     __table_args__ = (UniqueConstraint("owner_admin_id", name="uq_article_rule"),)
 
@@ -373,6 +371,9 @@ class AnswerRecord(Base):
     # 单条回答的正面得分（2026-11-06）：0~100。档位制=100/50/0；字数加权=按句子标注算出的实际百分比。
     # 正面率 = 各已判定记录该字段的平均。旧数据已按旧口径回填（positive=100/neutral,mixed=50/negative=0）。
     sentiment_score = Column(Float)
+    # 新口径：行级百分率，0~100；NULL = 未判定。MySQL 使用 DOUBLE，SQLite 使用 FLOAT。
+    positive_rate = Column(Float().with_variant(MYSQL_DOUBLE(), "mysql"), nullable=True)
+    accuracy_rate = Column(Float().with_variant(MYSQL_DOUBLE(), "mysql"), nullable=True)
     mentioned = Column(Boolean, default=False)
     score = Column(Float, default=0)
     sample_count = Column(Integer, default=1)
@@ -409,7 +410,8 @@ class AnswerMention(Base):
     rank = Column(Float, default=0)
     sentiment = Column(String(20), default="neutral")
     evidence = Column(Text, default="")            # 正负面情况：情感判定依据（正面点/负面点，不混准确性内容）
-    accuracy_evidence = Column(Text, default="")   # 准确性情况：与事实/知识库口径的核对结果（2026-11-05 与 evidence 分开存）
+    # 兼容旧数据：提及级准确性评分。新口径以 answer_records.accuracy_rate 为准。
+    accuracy_rate = Column(Float().with_variant(MYSQL_DOUBLE(), "mysql"), nullable=True)
 
 
 class Citation(Base):
@@ -721,7 +723,7 @@ class ProductCard(Base):
     first_seen_at = Column(DateTime, nullable=True)
     last_seen_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=now_cn)
-    # 写入来源与归属（MCP 写入的商品卡落在令牌所属管理员名下，口径与其他四模块一致）
+    # 写入来源与归属（MCP 写入的商品卡落在令牌所属管理员名下，口径与其他业务模块一致）
     source = Column(String(32), default="")
     owner_admin_id = Column(Integer, default=0)
     owner_admin_name = Column(String(64), default="")

@@ -1,10 +1,12 @@
 """AnswerBit GEO · MCP Server（stdio）
 
-把 AnswerBit 后台的四个模块封装成 MCP 工具，供 WorkBuddy / 其他 Agent 调用：
+把 AnswerBit 后台的业务模块封装成 MCP 工具，供 WorkBuddy / 其他 Agent 调用：
   · 风格画像 style_profile_*
   · 知识库   knowledge_*
   · 内容管理 article_*
   · 回答记录 record_*
+  · 商品GEO  product_card_*
+  · 核验标准 / 参考格式 verification_* / article_format_*
 
 鉴权
 ----
@@ -17,7 +19,7 @@
 ANSWERBIT_BASE_URL   服务地址，默认 http://127.0.0.1:8088
                      线上带子路径时写成 https://geo.zs-sy.com/geomonitor
 ANSWERBIT_MCP_TOKEN  必填，后台生成的 abmcp_ 开头令牌
-ANSWERBIT_TIMEOUT    单次请求超时秒数，默认 120（导入回答会同步重算指标，别设太小）
+ANSWERBIT_TIMEOUT    单次请求超时秒数，默认 120
 
 本地自检
 --------
@@ -30,22 +32,41 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextvars import ContextVar
 from typing import Any, Optional
 
 import requests
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 BASE_URL = (os.environ.get("ANSWERBIT_BASE_URL") or "http://127.0.0.1:8088").rstrip("/")
 TOKEN = (os.environ.get("ANSWERBIT_MCP_TOKEN") or "").strip()
 TIMEOUT = float(os.environ.get("ANSWERBIT_TIMEOUT") or "120")
+REQUEST_TOKEN: ContextVar[str] = ContextVar("answerbit_mcp_request_token", default="")
 
 mcp = FastMCP(
     "answerbit-geo",
     instructions=(
-        "AnswerBit GEO 数据操作工具。可读写风格画像、内容管理、回答记录、商品卡（商品GEO）；"
+        "AnswerBit GEO 数据操作工具。可读写风格画像、内容管理、回答记录、"
+        "商品卡（商品GEO）；"
         "知识库仅支持查看（增删改请到后台网页）；核验标准/参考格式按「品牌+管理员」一人一套。"
         "首次使用先调 answerbit_ping 确认身份与可用模块，再调 answerbit_meta 获取品牌 / 提问 / 平台。"
         "所有写入都会归属到令牌对应的管理员；列表接口统一分页（page/page_size，page_size 上限 200）。"
+    ),
+    streamable_http_path="/mcp",
+    # 无需跨请求保存 MCP 会话；Token 仍由每个请求的 Authorization 头携带。
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[
+            "geo.zs-sy.com",
+            "localhost",
+            "localhost:*",
+            "127.0.0.1",
+            "127.0.0.1:*",
+            "geomonitor-mcp:8091",
+        ],
+        allowed_origins=["https://geo.zs-sy.com"],
     ),
 )
 
@@ -54,10 +75,11 @@ mcp = FastMCP(
 # HTTP 封装
 # --------------------------------------------------------------------------
 def _request(method: str, path: str, *, params: dict | None = None, body: dict | None = None) -> Any:
-    if not TOKEN:
+    token = REQUEST_TOKEN.get() or TOKEN
+    if not token:
         raise RuntimeError("未配置 ANSWERBIT_MCP_TOKEN：请先在 AnswerBit 后台「MCP 接入」生成令牌")
     url = f"{BASE_URL}/api/mcp{path}"
-    headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json"}
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     try:
         resp = requests.request(
             method, url, params=params, json=body, headers=headers, timeout=TIMEOUT
@@ -103,7 +125,7 @@ def _compact(**kwargs) -> dict:
 # --------------------------------------------------------------------------
 @mcp.tool()
 def answerbit_ping() -> dict:
-    """检查连通性与令牌身份：返回管理员、令牌有效期、可操作的四个模块。"""
+    """检查连通性与令牌身份：返回管理员、令牌有效期与当前可操作的业务模块。"""
     return _request("GET", "/ping")
 
 
@@ -363,25 +385,22 @@ def answerbit_record_list(
     prompt_id: str = "",
     start: str = "",
     end: str = "",
-    mentioned: Optional[bool] = None,
     owner: str = "",
     page: int = 1,
     page_size: int = 20,
 ) -> dict:
-    """分页查询大模型回答记录（含品牌提及明细）。start/end 为 YYYY-MM-DD，end 含当日。"""
+    """分页查询大模型回答记录（正文/分享链接/信源/标题/平台）。start/end 为 YYYY-MM-DD，end 含当日。"""
     params = {"page": page, "page_size": page_size}
     for k, v in (("brand_id", brand_id), ("platform", platform), ("prompt_id", prompt_id),
                  ("start", start), ("end", end), ("owner", owner)):
         if v:
             params[k] = v
-    if mentioned is not None:
-        params["mentioned"] = "true" if mentioned else "false"
     return _request("GET", "/records", params=params)
 
 
 @mcp.tool()
 def answerbit_record_get(answer_id: str) -> dict:
-    """按 ID 读取一条回答记录（完整正文 + 品牌提及 + 引用信源）。"""
+    """按 ID 读取一条回答记录（完整正文、引用信源，以及 positive_rate / accuracy_rate）。"""
     return _request("GET", f"/records/{answer_id}")
 
 
@@ -395,7 +414,7 @@ def answerbit_record_import(
 ) -> dict:
     """把一条外部 AI 回答导入回答记录（归属当前令牌管理员）。
 
-    服务端会用与采集器一致的口径解析品牌提及（名称/别名、按首次出现定位排名）后写库并重算指标。
+    与采集器一致，只写正文/分享链接/信源/标题/平台，不做品牌提及/情感/准确率打标。
     citations 传数组或 JSON 字符串：[{"domain":"","url":"","title":""}]；
     collected_at 可选，ISO 时间，如 2026-11-03T10:00:00。
     """
@@ -428,12 +447,12 @@ def answerbit_record_update(
     model_version: str = "",
     surface: str = "",
     parser_version: str = "",
-    target_evidence: str = "",
-    target_accuracy_evidence: str = "",
+    positive_rate: Optional[float] = None,
+    accuracy_rate: Optional[float] = None,
 ) -> dict:
     """更新一条回答记录：整条数据的所有字段均可操作，不按归属限制（改动前建议先 record_get 给用户确认）。
 
-    - answer_text：传新正文；内容变化时服务端按采集器同口径重新解析品牌提及（排名/提及/情感）并重算指标；
+    - answer_text：传新正文（只更新正文，不重新打标）；
     - citations：传数组即整体替换引用信源 [{"domain":"","url":"","title":""}]，不传保持不变；
     - platform_code / collected_at（ISO 时间，如 2026-11-03T10:00:00）/ prompt_id：可选修改，
       prompt 只能迁移到同品牌下的其他提问；
@@ -442,10 +461,9 @@ def answerbit_record_update(
     - answer_html / profile_id / login_state / region / proxy_id / model_version：
       回答 HTML、浏览器 profile、登录态、采集地区、出口代理、模型版本等通道元数据，均可直接补填；
     - surface：采集通道标识，只允许 api / browser / demo / mcp（传空串 = 历史数据/清空）；
-    - parser_version：解析器版本（如 "1"）；
-    - target_evidence：目标品牌提及的「正负面情况」（情感判定依据：正面点/负面点），不混准确性内容；
-    - target_accuracy_evidence：目标品牌提及的「准确性情况」（与事实/知识库口径的核对结果）。
-      两者分开存（2026-11-05 起），传空串清空对应字段，都不传则不动提及。
+    - parser_version：解析器版本（如 "1"）。
+    - positive_rate：正面情况百分率，范围 0~100；accuracy_rate：准确百分率，范围 0~100。
+      两者存为 DOUBLE，NULL 表示未判定。
     只传需要修改的字段，其余留空即不动。返回更新后的完整记录。
     """
     body = {}
@@ -466,12 +484,12 @@ def answerbit_record_update(
         _v = locals()[_k]
         if _v:
             body[_k] = _v
-    for _k in ("target_evidence", "target_accuracy_evidence"):
-        _v = locals()[_k]
-        if _v != "":
-            body[_k] = _v
+    if positive_rate is not None:
+        body["positive_rate"] = positive_rate
+    if accuracy_rate is not None:
+        body["accuracy_rate"] = accuracy_rate
     if not body:
-        raise ValueError("没有要修改的字段：至少传 answer_text / share_url / target_evidence 等任一要改的字段")
+        raise ValueError("没有要修改的字段：至少传 answer_text / share_url 等任一要改的字段")
     return _request("PUT", f"/records/{answer_id}", body=body)
 
 
@@ -479,23 +497,9 @@ def answerbit_record_update(
 def answerbit_record_delete(answer_id: str) -> dict:
     """删除一条回答记录（有回答记录权限的令牌即可操作；删除前必须与用户确认）。
 
-    会一并删除该回答的品牌提及、引用信源与商品卡快照，并重算该品牌指标。
+    会一并删除该回答的引用信源与商品卡快照。
     属高风险操作：先向用户说明影响范围并取得明确确认后再调用。"""
     return _request("DELETE", f"/records/{answer_id}")
-
-
-@mcp.tool()
-def answerbit_record_relabel(answer_id: str, overwrite_evidence: bool = False) -> dict:
-    """手动重跑某条回答的 AI 情感打标（同步调用打标模型，约 1~3 秒）。
-
-    - 采集入库、MCP 导入、改文、分享链接补填 本身都会自动打标，通常无需调用；
-    - 仅在自动打标失败、或怀疑判定不准时用它强制重判；
-    - 打标会同时生成「正负面情况」理由：默认只补进**空的** evidence，不覆盖人工核对过的内容；
-      传 overwrite_evidence=true 才用模型理由覆盖旧 evidence（accuracy_evidence 永不被覆盖）；
-    - 记录没有正文返回 400；品牌未配置打标模型返回 400；
-    - 返回 sentiment（positive/negative/mixed/neutral）、sentiment_judged 与 evidence（写入后的正负面情况）。"""
-    body = {"overwrite_evidence": True} if overwrite_evidence else None
-    return _request("POST", f"/records/{answer_id}/relabel", body=body)
 
 
 @mcp.tool()
@@ -514,17 +518,83 @@ def answerbit_record_share_shot(answer_id: str) -> dict:
 # --------------------------------------------------------------------------
 @mcp.tool()
 def answerbit_collect_rule_get(admin_id: str = "") -> dict:
-    """查看采集规则（只读，MCP 无修改权限，改动请在后台「自定义采集规则」操作）。
+    """查看采集规则（只读，MCP 无修改权限）。
 
-    返回三块：
-    - custom_rules：自定义采集规则 = 本人名下的补充要求文本（remark）；数值参数不在 MCP 输出里，在后台设置；
-    - global_rules：AI 采集规则（全局规则说明，含采集通道/分配采集/当天跳过/隔天解锁/完成判定等 7 条）；
-    - platforms：浏览器通道各平台（豆包/千问/元宝）的等待参数，含平台默认值与当前管理员生效值
-      （min_wait_secs / stable_secs / min_answer_chars / skip_today / overridden）。
-    超管令牌可传 admin_id 查看其他管理员的；普通令牌只看自己的（传别人的 admin_id 返回 403）。
+    采集只记录 5 项：问答正文、分享链接、信源、标题、平台。
+    旧的每管理员采集参数、当天跳过开关、自定义备注已全部删除；admin_id 仅保留兼容，忽略。
     """
-    params = {"admin_id": admin_id} if admin_id else None
-    return _request("GET", "/collect-rules", params=params)
+    return _request("GET", "/collect-rules")
+
+
+# --------------------------------------------------------------------------
+# AI判定（指标口径 / 达标标准，按品牌 + 管理员隔离）
+# --------------------------------------------------------------------------
+@mcp.tool()
+def answerbit_metric_def_list(
+    brand_id: str,
+    admin_id: int = 0,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict:
+    """分页查看后台「AI判定」里的指标定义与达标标准（普通令牌只看自己那套）。"""
+    params = {"brand_id": brand_id, "page": page, "page_size": page_size}
+    if admin_id:
+        params["admin_id"] = admin_id
+    return _request("GET", "/metric-defs", params=params)
+
+
+@mcp.tool()
+def answerbit_metric_def_get(def_id: str) -> dict:
+    """按 ID 查看一条「AI判定」指标定义。"""
+    return _request("GET", f"/metric-defs/{def_id}")
+
+
+@mcp.tool()
+def answerbit_metric_def_create(
+    brand_id: str,
+    name: str,
+    definition: str = "",
+    target: str = "",
+    sort_order: int = 0,
+    admin_id: int = 0,
+) -> dict:
+    """新增一条「AI判定」指标定义；默认归属当前令牌管理员，仅超管可为他人新增。"""
+    body = {
+        "brand_id": brand_id,
+        "name": name,
+        "definition": definition,
+        "target": target,
+        "sort_order": sort_order,
+    }
+    if admin_id:
+        body["admin_id"] = admin_id
+    return _request("POST", "/metric-defs", body=body)
+
+
+@mcp.tool()
+def answerbit_metric_def_update(
+    def_id: str,
+    name: Optional[str] = None,
+    definition: Optional[str] = None,
+    target: Optional[str] = None,
+    sort_order: Optional[int] = None,
+) -> dict:
+    """修改一条「AI判定」指标定义，只传要改的字段。"""
+    body = _compact(
+        name=name,
+        definition=definition,
+        target=target,
+        sort_order=sort_order,
+    )
+    if not body:
+        raise ValueError("没有要修改的字段")
+    return _request("PUT", f"/metric-defs/{def_id}", body=body)
+
+
+@mcp.tool()
+def answerbit_metric_def_delete(def_id: str) -> dict:
+    """删除一条「AI判定」指标定义（删除前请与用户确认）。"""
+    return _request("DELETE", f"/metric-defs/{def_id}")
 
 
 # --------------------------------------------------------------------------

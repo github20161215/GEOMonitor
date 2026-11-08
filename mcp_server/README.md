@@ -1,7 +1,34 @@
 # AnswerBit GEO · MCP Server
 
-把 AnswerBit 后台的 **风格画像 / 知识库 / 内容管理 / 回答记录 / 核验标准 / 商品卡** 六个模块暴露为 MCP 工具，
+把 AnswerBit 后台的 **风格画像 / 知识库 / 内容管理 / 回答记录 / 核验标准 / 商品卡**
+六个模块暴露为 MCP 工具，
 供 WorkBuddy 等 Agent 调用。所有请求都必须携带管理员在后台生成的 MCP 令牌。
+
+## 线上连接（推荐）
+
+生产环境已经部署独立的 `geomonitor-mcp` 服务，客户端直接使用 Streamable HTTP，不需要本机 Python 转发：
+
+```text
+URL:     https://geo.zs-sy.com/mcp
+Transport: streamable-http
+Header:  Authorization: Bearer <后台生成的 abmcp_ 令牌>
+```
+
+DeepSeek Harness 配置示例：
+
+```yaml
+- id: mcp-answerbit-geo
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: answerbit-geo
+    transport: streamable-http
+    url: 'https://geo.zs-sy.com/mcp'
+    headers:
+      Authorization: 'Bearer <MCP_TOKEN>'
+    toolCallTimeoutMs: 120000
+```
+
+线上服务通过 Docker 内网调用 `geomonitor-api`，不会与 API 主进程争用同一个事件循环。
 
 ## 1. 生成令牌
 
@@ -11,16 +38,16 @@
 - 超级管理员可以指定归属管理员；普通管理员只能给自己生成
 - 明文令牌**只显示一次**，复制后填到下面的 `ANSWERBIT_MCP_TOKEN`
 
-令牌权限 = 归属管理员已有的栏目权限。MCP 只会用到
-`styleProfiles / knowledge / articles / records` 四项。
+令牌权限 = 归属管理员已有的栏目权限。MCP 会按令牌所有者的权限开放风格画像、知识库、
+内容管理、回答记录、核验标准和商品卡等模块；没有对应栏目权限的模块会返回 403。
 
-## 2. 安装依赖
+## 2. 本地 stdio 模式（兼容旧客户端）
 
 ```bash
 "D:/installation program/Python310/python.exe" -m pip install -r mcp_server/requirements.txt
 ```
 
-需要 Python 3.10+。服务端本身不需要 `mcp` 包，只有这个 MCP Server 需要。
+需要 Python 3.10+。线上 Streamable HTTP 服务由 `mcp_server/Dockerfile` 独立打包，不依赖 API 容器安装 `mcp`。
 
 ## 3. 自检
 
@@ -57,7 +84,7 @@ set ANSWERBIT_MCP_TOKEN=abmcp_xxxxxxxx
 
 保存后到「连接器管理」右上角的自定义连接器入口，对新 server 点「信任」启用。
 
-## 5. 工具清单（30 个）
+## 5. 工具清单（39 个）
 
 | 模块 | 工具 |
 |---|---|
@@ -67,6 +94,7 @@ set ANSWERBIT_MCP_TOKEN=abmcp_xxxxxxxx
 | 内容管理 | `answerbit_article_list/get/create/update/delete` |
 | 回答记录 | `answerbit_record_list/get/import` |
 | 核验标准 | `answerbit_verification_get/update` |
+| 参考格式 | `answerbit_article_format_get/update` |
 | 商品卡 | `answerbit_product_card_list/get/stats/create/update/delete/import` |
 
 所有列表工具都分页：`page`（从 1 开始）、`page_size`（默认 20，上限 200），

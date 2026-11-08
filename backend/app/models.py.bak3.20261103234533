@@ -1,0 +1,820 @@
+from datetime import datetime
+from app.timeutil import now_cn
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
+
+from .database import Base
+
+
+class Team(Base):
+    __tablename__ = "teams"
+
+    id = Column(String(32), primary_key=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, default="")
+    version_type = Column(Integer, default=2)
+    icon_url = Column(String(500), default="")
+    timezone = Column(String(50), default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(String(32), primary_key=True)
+    username = Column(String(100), nullable=False, unique=True)
+    email = Column(String(200), default="")
+    phone = Column(String(50), default="")
+    status = Column(Integer, default=1)
+    is_super_admin = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class TeamMember(Base):
+    __tablename__ = "team_members"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(String(32), ForeignKey("teams.id"), index=True)
+    user_id = Column(String(32), ForeignKey("users.id"), index=True)
+    role = Column(String(50), default="member")
+    status = Column(Integer, default=1)
+    joined_at = Column(DateTime, default=now_cn)
+
+
+class Brand(Base):
+    __tablename__ = "brands"
+
+    id = Column(String(32), primary_key=True)
+    team_id = Column(String(32), ForeignKey("teams.id"), index=True)
+    brand_name = Column(String(200), nullable=False)
+    alias = Column(String(500), default="")
+    status = Column(Integer, default=1)
+    task_count = Column(Integer, default=0)
+    website = Column(JSON, default=list)
+    description = Column(Text, default="")
+    note = Column(Text, default="")
+    icon_url = Column(String(500), default="")
+    default_language = Column(String(20), default="zh-CN")
+    website_auto_trace = Column(Boolean, default=False)
+    verification_standard = Column(Text, default="")   # 品牌级核验标准（生文注入，满分100 目标90+）
+    # 核验标准最后修改人（后台编辑 = 当前登录管理员；MCP 编辑 = 令牌所属管理员）
+    verification_owner_admin_id = Column(Integer, default=0, index=True)
+    verification_owner_admin_name = Column(String(64), default="")
+    # 品牌级默认采集平台（平台 code 列表；空 = 跟随「AI 采集设置」启用的全部平台）
+    collect_platforms = Column(JSON, default=list)
+    # 品牌级默认生文渠道（provider_code；空 = 无默认，回退「已启用且填好 Key」的渠道）
+    default_gen_platform = Column(String(50), default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+    deleted_at = Column(DateTime, nullable=True)
+
+
+class VerificationStandard(Base):
+    """核验标准：按「品牌 + 管理员」各一条。
+
+    所有管理员都能在自己名下创建/修改；生成与评分按执行人取用（后台=当前登录人，MCP=令牌所属管理员）。
+    brands.verification_standard / verification_owner_* 为历史品牌级字段，仅作迁移来源保留。
+    """
+
+    __tablename__ = "verification_standards"
+    __table_args__ = (UniqueConstraint("brand_id", "admin_id", name="uq_vs_brand_admin"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    admin_id = Column(Integer, index=True, default=0)
+    admin_name = Column(String(64), default="")
+    content = Column(Text, default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class Competitor(Base):
+    __tablename__ = "competitors"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    name = Column(String(200), nullable=False)
+    alias = Column(String(500), default="")
+    description = Column(Text, default="")
+    website = Column(String(500), default="")
+    created_at = Column(DateTime, default=now_cn)
+
+
+class Platform(Base):
+    __tablename__ = "platforms"
+
+    code = Column(String(50), primary_key=True)
+    name = Column(String(100), nullable=False)
+    market_group = Column(String(20), default="domestic")
+    enabled = Column(Boolean, default=True)
+    capabilities = Column(JSON, default=dict)
+
+
+class BrandPlatformConfig(Base):
+    __tablename__ = "brand_platform_configs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    platform_code = Column(String(50), ForeignKey("platforms.code"))
+    enabled = Column(Boolean, default=True)
+    frequency_count = Column(Integer, default=1)
+    frequency_unit = Column(String(20), default="day")
+    execution_config = Column(JSON, default=dict)
+    associated_prompt_count = Column(Integer, default=0)
+
+
+class AiGenConfig(Base):
+    """AI 生文（写作用大模型）配置：按品牌隔离，一个平台一条。
+
+    与 BrandPlatformConfig（采集用）分开存：采集关心"平台回答了什么"，
+    生文关心"用哪个模型写稿"，两者的接口地址/模型/参数口径完全不同。
+    参数预置在代码目录（GEN_PROVIDERS）里，库里只存用户改过/填过的部分。
+    """
+
+    __tablename__ = "ai_gen_configs"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    provider_code = Column(String(50), index=True)
+    enabled = Column(Boolean, default=True)
+    endpoint = Column(String(500), default="")
+    model = Column(String(200), default="")
+    params = Column(JSON, default=dict)
+    api_key = Column(String(500), default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class SentimentConfig(Base):
+    """品牌评价（情感打标）大模型配置：按品牌隔离，每个品牌一条。
+
+    采集入库后用该模型对「品牌上下文」判定情感（positive/negative/mixed/neutral），
+    结果写回 answer_records.sentiment（口碑分布/舆论变化的数据源）。
+    与 AiGenConfig（AI 生文）分开：打标要求便宜、快、输出 JSON，口径完全不同。
+    """
+
+    __tablename__ = "sentiment_configs"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True, unique=True)
+    enabled = Column(Boolean, default=False)
+    endpoint = Column(String(500), default="")
+    model = Column(String(200), default="")
+    api_key = Column(String(500), default="")
+    provider_code = Column(String(50), default="")  # 当前打标渠道（GEN_PROVIDERS code，空=自定义）
+    keys = Column("sen_keys", JSON, default=dict)  # 渠道 -> API Key，按渠道分别保存；api_key 始终同步为当前渠道的 Key
+    params = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class CollectShare(Base):
+    """分配采集分享：把一批提问（>=4 条）生成带 token 的分享链接，
+    每个打开链接的人（按指纹）自动分到 3 条采集。"""
+    __tablename__ = "collect_shares"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    token = Column(String(64), unique=True, index=True)
+    prompt_ids = Column(JSON, default=list)   # 参与分配的提问 id 列表
+    note = Column(String(200), default="")
+    created_by = Column(String(100), default="")
+    created_at = Column(DateTime, default=now_cn)
+
+
+class CollectShareBatch(Base):
+    """分享链接的一次领取：指纹 → 3 条提问的采集批次。
+    status: assigned 已领取 / running 采集中 / incomplete 中途停止 / failed 风控中止 /
+    released 正常执行完或管理员释放（成功项完成，失败项回池）/ done 全部成功。
+    prompt_results: query_id -> success|failed|skipped，成功项立即完成，不再占用分配名额。"""
+    __tablename__ = "collect_share_batches"
+
+    id = Column(String(32), primary_key=True)
+    share_id = Column(String(32), ForeignKey("collect_shares.id"), index=True)
+    fingerprint = Column(String(64), index=True)
+    prompt_ids = Column(JSON, default=list)
+    adapter = Column(String(20), default="http")       # http AI接口 / browser 浏览器
+    profile_dir = Column(String(500), default="")      # 指纹对应的浏览器档案目录（保留登录信息）
+    status = Column(String(20), default="assigned")
+    prompt_results = Column(JSON, default=dict)
+    # prompt_id -> platform_code -> {"status": success|failed|skipped, "error": ...}
+    platform_results = Column(JSON, default=dict)
+    log = Column(JSON, default=list)
+    created_at = Column(DateTime, default=now_cn)
+    done_at = Column(DateTime, default=None)
+
+
+class PromptCollectBatch(Base):
+    """本机 AI/浏览器批量采集闸门：同一品牌存在未完成批次时不能开始下一批。"""
+    __tablename__ = "prompt_collect_batches"
+
+    id = Column(String(64), primary_key=True)
+    brand_id = Column(String(32), index=True)
+    adapter = Column(String(20), default="http")
+    prompt_ids = Column(JSON, default=list)
+    completed_prompt_ids = Column(JSON, default=list)
+    pending_prompt_ids = Column(JSON, default=list)
+    status = Column(String(20), default="running", index=True)
+    incomplete_reason = Column(String(500), default="")
+    created_at = Column(DateTime, default=now_cn)
+    finished_at = Column(DateTime, default=None)
+
+
+class PromptGroup(Base):
+    __tablename__ = "prompt_groups"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    title_name = Column(String(200), nullable=False)
+    title_desc = Column(Text, default="")
+    prompt_count = Column(Integer, default=0)
+    exposure = Column(Float, default=0)
+    avg_rank = Column(Float, default=0)
+    # 以下三列为 recompute 写入，口径见 app/metrics.py
+    score = Column(Float, default=0)
+    fluctuation = Column(Float, default=0)
+    sample_count = Column(Integer, default=0)
+    # 分组创建人，用于列表页"创建"列
+    creator_id = Column(String(32), default="")
+    creator_name = Column(String(100), default="")
+    created_at = Column(DateTime, default=now_cn)
+
+
+class Prompt(Base):
+    __tablename__ = "prompts"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    group_id = Column(String(32), ForeignKey("prompt_groups.id"), index=True)
+    query_str = Column(String(500), nullable=False)
+    status = Column(Integer, default=1)
+    # 该提问只在哪些平台采集（平台 code 列表；空 = 跟随品牌启用的全部平台）
+    platforms = Column(JSON, default=list)
+    exposure = Column(Float, default=0)
+    avg_rank = Column(Float, default=0)
+    # recompute 写入
+    score = Column(Float, default=0)
+    fluctuation = Column(Float, default=0)
+    sample_count = Column(Integer, default=0)
+    daily_avg_score = Column(Float, default=0)
+    # 创建人（抓包 prompts_019.json 每个 prompt 都带 creator_name）
+    creator_id = Column(String(32), default="")
+    creator_name = Column(String(100), default="")
+    language = Column(String(20), default="zh-CN")
+    region_code = Column(String(50), default="")
+    region_level = Column(Integer, default=0)
+    is_shared = Column(Boolean, default=False)
+    share_source_brand_id = Column(String(32), default="0")
+    share_source_prompt_id = Column(String(32), default="0")
+    trace_article_cnt = Column(Integer, default=0)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class PromptTag(Base):
+    __tablename__ = "prompt_tags"
+
+    id = Column(String(32), primary_key=True)
+    name = Column(String(100), nullable=False)
+    tag_type = Column(Integer, default=3)
+
+
+class PromptTagRel(Base):
+    __tablename__ = "prompt_tag_rel"
+
+    prompt_id = Column(String(32), ForeignKey("prompts.id"), primary_key=True)
+    tag_id = Column(String(32), ForeignKey("prompt_tags.id"), primary_key=True)
+
+
+class AnswerRecord(Base):
+    __tablename__ = "answer_records"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    prompt_id = Column(String(32), ForeignKey("prompts.id"), index=True)
+    platform_code = Column(String(50), index=True)
+    query_str = Column(String(500), default="")
+    answer_text = Column(Text, default="")
+    answer_html = Column(Text, default="")
+    rank = Column(Float, default=0)
+    sentiment = Column(String(20), default="neutral")
+    sentiment_judged = Column(Boolean, default=False)  # 模型是否已判定过（区分「判了是中性」与「从未判定」）
+    mentioned = Column(Boolean, default=False)
+    score = Column(Float, default=0)
+    sample_count = Column(Integer, default=1)
+    collected_at = Column(DateTime, default=now_cn, index=True)
+    raw = Column(JSON, default=dict)
+    # ---- 采集通道元数据（9.28）：API/浏览器双通道口径分离与校准，详见 文档/Linux采集端设计.md ----
+    surface = Column(String(16), default="")           # api | browser | demo | ""(历史数据)
+    login_state = Column(String(16), default="")       # fresh | logged_in
+    profile_id = Column(String(64), default="")        # 浏览器 profile 目录名（账号隔离）
+    proxy_id = Column(String(64), default="")          # 出口代理标识（sticky）
+    model_version = Column(String(100), default="")    # API 模型名 / 浏览器灰度版本
+    region = Column(String(32), default="")            # 采集地区
+    run_id = Column(String(32), default="")            # 一次采集任务的标识
+    parser_version = Column(String(16), default="")    # 解析器版本（离线重解析依据）
+    raw_html_path = Column(String(500), default="")    # 原始 HTML 落盘路径
+    screenshot_path = Column(String(500), default="")  # 截图落盘路径
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 采集器或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
+
+
+class AnswerMention(Base):
+    __tablename__ = "answer_mentions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    answer_id = Column(String(32), ForeignKey("answer_records.id"), index=True)
+    brand_name = Column(String(200), nullable=False)
+    is_target = Column(Boolean, default=False)
+    rank = Column(Float, default=0)
+    sentiment = Column(String(20), default="neutral")
+    evidence = Column(Text, default="")
+
+
+class Citation(Base):
+    __tablename__ = "citations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    answer_id = Column(String(32), ForeignKey("answer_records.id"), index=True)
+    domain = Column(String(200), default="")
+    url = Column(String(1000), default="")
+    title = Column(String(500), default="")
+    published_at = Column(DateTime, nullable=True)
+    is_own = Column(Boolean, default=False)
+
+
+class DomainRank(Base):
+    __tablename__ = "domain_ranks"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    domain = Column(String(200), nullable=False)
+    is_own = Column(Boolean, default=False)
+    count = Column(Integer, default=0)
+    current_rank = Column(Integer, default=0)
+    previous_rank = Column(Integer, default=0)
+    rank_change = Column(Integer, default=0)
+    rank_change_status = Column(String(20), default="unchanged")
+    mine_article_share = Column(Float, default=0)
+    mine_citation_share = Column(Float, default=0)
+    previous_count = Column(Integer, default=0)
+    count_change = Column(Integer, default=0)
+    period_start = Column(Date, nullable=True)
+    period_end = Column(Date, nullable=True)
+
+
+class Article(Base):
+    __tablename__ = "articles"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    title = Column(String(500), nullable=False)
+    content = Column(MEDIUMTEXT().with_variant(Text, "sqlite"), default="")
+    tags = Column(JSON, default=list)
+    status = Column(Integer, default=1)
+    # 新状态体系（对齐内容管理页 Tab；与旧 status 互不影响）
+    article_state = Column(String(32), default="draft")  # draft 待发布/generating 生成中/publishing 发布中/adjusted 已调整/failed 生成失败/published 已发布
+    origin = Column(String(20), default="local")         # ai=AI生成 / local=本地导入 / published=已发布导入
+    article_type = Column(String(20), default="normal")  # normal 常规 / promo 宣传文章
+    summary = Column(String(500), default="")            # 摘要
+    publish_url = Column(String(1000), default="")       # 发布链接（导入已发布/发布后登记）
+    generate_error = Column(String(500), default="")     # 生成失败原因
+    profile_id = Column(String(32), default="")          # 生成所用风格画像
+    query_id = Column(String(32), default="")             # 关联的提问（prompts.id；空 = 不关联）
+    quality_score = Column(Integer, nullable=True)        # AI 按核验标准打的分（0-100，null = 未评分）
+    quality_reason = Column(String(500), default="")      # 评分依据摘要
+    template_type = Column(Integer, default=0)
+    source = Column(Integer, default=3)
+    ref_count = Column(Integer, default=0)
+    fluctuation = Column(Float, default=0)
+    high_ref = Column(Integer, nullable=True)
+    video_count = Column(Integer, default=0)
+    language = Column(String(20), default="zh-CN")
+    published_platforms = Column(JSON, default=list)
+    ref_trends = Column(JSON, default=list)
+    image_urls = Column(JSON, default=list)
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 后台人工录入或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class ArticlePrompt(Base):
+    __tablename__ = "article_prompts"
+
+    article_id = Column(String(32), ForeignKey("articles.id"), primary_key=True)
+    prompt_id = Column(String(32), ForeignKey("prompts.id"), primary_key=True)
+
+
+class ArticleTag(Base):
+    __tablename__ = "article_tags"
+
+    article_id = Column(String(32), ForeignKey("articles.id"), primary_key=True)
+    tag_id = Column(String(32), ForeignKey("prompt_tags.id"), primary_key=True)
+
+
+class ArticleLink(Base):
+    """文章发布追踪链接（已追踪能力的核心）。
+
+    「已追踪」= 用户把文章发布到各平台后，将发布 URL 登记到这里；
+    监控 = 后台抓取该 URL，判断页面可达性 + 正文是否命中品牌名，
+    结果落在 status / brand_mention / check_count / last_checked_at。
+    """
+    __tablename__ = "article_links"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    article_id = Column(String(32), ForeignKey("articles.id"), index=True)
+    platform = Column(String(32), default="")        # 平台代码（URL 自动识别）
+    platform_name = Column(String(64), default="")   # 平台显示名（知乎/官网/微信公众号…）
+    url = Column(String(1000), nullable=False)
+    status = Column(String(32), default="pending")   # pending/ok/unreachable/blocked
+    brand_mention = Column(Integer, default=0)       # 最近一次检测页面是否命中品牌名
+    check_count = Column(Integer, default=0)         # 累计检测次数
+    last_checked_at = Column(DateTime, nullable=True)
+    last_message = Column(String(500), default="")   # 最近一次检测结果说明
+    created_at = Column(DateTime, default=now_cn)
+
+
+class Material(Base):
+    __tablename__ = "materials"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    parent_id = Column(String(32), default="0")
+    title = Column(String(300), nullable=False)
+    is_dir = Column(Integer, default=2)
+    material_type = Column(Integer, default=3)
+    parse_status = Column(Integer, default=0)
+    tags = Column(JSON, default=list)
+    url = Column(String(1000), default="")
+    source_url = Column(String(1000), default="")
+    content = Column(MEDIUMTEXT().with_variant(Text, "sqlite"), default="")
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 后台人工录入或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class StyleProfile(Base):
+    """风格画像：一篇稿子「怎么写」的硬结构，按品牌隔离（对齐 AI-goe-cms 的 style_profile 表）。
+
+    一个品牌可以有多套，按「平台 × 内容类型 × 意图」区分；
+    字段口径与 AI-goe-cms schema_geo_cms.sql 保持一致，便于后续互通/迁移。
+    """
+    __tablename__ = "style_profiles"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    name = Column(String(128), nullable=False)
+    platform = Column(String(32), default="any")       # toutiao/baijiahao/sohu/zhihu/guanwang/any
+    content_type = Column(String(32), default="")      # review/listicle/compare/howto/news/faq/opinion
+    intent = Column(String(64), default="")            # 匹配意图（品牌词/品类词/对比词，空=不限）
+    structure_skeleton = Column(JSON, nullable=True)   # 结构骨架（数组，元素可为字符串或 {title, items}）
+    entity_rules = Column(JSON, nullable=True)         # 实体口径（品牌名/竞品/数据标注）
+    evidence_rules = Column(JSON, nullable=True)       # 证据规则（信源等级/采集时间/可核动作）
+    tone_boundary = Column(Text, default="")           # 语言边界
+    length_spec = Column(JSON, nullable=True)          # 篇幅 {target, min, max, sections}
+    rubric = Column(JSON, nullable=True)               # 质检评分表 {项名: 分值}，合计 100
+    prompt_template = Column(MEDIUMTEXT().with_variant(Text, "sqlite"), default="")  # 写作提示词模板
+    sample_excerpt = Column(Text, default="")          # 范文片段
+    status = Column(String(32), default="active")      # active 启用 / archived 归档
+    remark = Column(Text, default="")
+    # 归属管理员（MCP / Skill 写入时按 token 匹配；0/空 = 后台人工录入或历史数据）
+    owner_admin_id = Column(Integer, default=0, index=True)
+    owner_admin_name = Column(String(64), default="")
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class MetricDef(Base):
+    """统计指标定义：品牌 GEO 监测的指标口径与达标标准（按品牌隔离）。
+
+    与 metrics.py 计算的真实指标解耦——这里存的是「定义 / 口径 / 达标线」，
+    供运营在后台沉淀口径、统一对外的指标说明，可新增、编辑、删除。
+    """
+    __tablename__ = "metric_defs"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    name = Column(String(128), nullable=False)
+    definition = Column(Text, default="")        # 指标定义 / 口径
+    target = Column(String(255), default="")     # 达标标准（如 ≥ 60% / ≥ 20 天）
+    sort_order = Column(Integer, default=0)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class MetricDaily(Base):
+    __tablename__ = "metric_daily"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    platform_code = Column(String(50), default="all")
+    date = Column(Date, nullable=False, index=True)
+    exposure = Column(Float, default=0)
+    avg_rank = Column(Float, default=0)
+    score = Column(Float, default=0)
+    sample_count = Column(Integer, default=0)
+    mention_count = Column(Integer, default=0)
+    citation_count = Column(Integer, default=0)
+    article_count = Column(Integer, default=0)
+    # 与前一周期（等长窗口）的绝对差，不是变化率
+    fluctuation = Column(Float, default=0)
+    rank_fluctuation = Column(Float, default=0)
+    score_fluctuation = Column(Float, default=0)
+
+
+class Issue(Base):
+    __tablename__ = "issues"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    title = Column(String(500), nullable=False)
+    severity = Column(String(20), default="warning")
+    issue_type = Column(String(50), default="business")
+    status = Column(String(30), default="pending")
+    owner_name = Column(String(100), default="")
+    impact = Column(String(300), default="")
+    evidence = Column(JSON, default=list)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class Report(Base):
+    __tablename__ = "reports"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    template_name = Column(String(100), default="月度复盘")
+    title = Column(String(300), nullable=False)
+    period = Column(String(100), default="")
+    status = Column(String(30), default="generated")
+    snapshot = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=now_cn)
+
+
+class CollectionRun(Base):
+    """采集批次明细（9.57）：每轮采集一条，记录计划/成功/失败，让「有效回答」能对上账。
+
+    一行 = 一次 run_collection/run_single_prompt 在一个平台上的执行结果。
+    失败明细（errors_by_type）按失败分类十类计数；hard_stop 记触发的硬阻断类别。
+    """
+
+    __tablename__ = "collection_runs"
+
+    id = Column(String(64), primary_key=True)  # run_id + "-" + platform
+    run_id = Column(String(32), index=True, default="")
+    brand_id = Column(String(32), index=True, default="")
+    platform = Column(String(50), default="")
+    adapter = Column(String(30), default="")  # http / browser
+    planned = Column(Integer, default=0)
+    success = Column(Integer, default=0)
+    failed = Column(Integer, default=0)
+    skipped = Column(Integer, default=0)
+    citations = Column(Integer, default=0)
+    errors_by_type = Column(JSON, default=dict)
+    hard_stop = Column(String(30), default="")
+    dry_run = Column(Integer, default=0)
+    # 每条提问的采集明细（9.58）：[{prompt, prompt_id, status, error, time, cost}]
+    details = Column(JSON, default=list)
+    started_at = Column(DateTime, default=now_cn)
+    finished_at = Column(DateTime, nullable=True)
+
+
+class Product(Base):
+    __tablename__ = "products"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    name = Column(String(300), nullable=False)
+    sku = Column(String(100), default="")
+    category = Column(String(100), default="")
+    price = Column(Float, default=0)
+
+
+class Store(Base):
+    __tablename__ = "stores"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    name = Column(String(200), nullable=False)
+    platform = Column(String(50), default="doubao")
+    exposure_count = Column(Integer, default=0)
+
+
+class ProductCard(Base):
+    __tablename__ = "product_cards"
+
+    id = Column(String(32), primary_key=True)
+    brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
+    answer_id = Column(String(32), ForeignKey("answer_records.id"), nullable=True)
+    platform_code = Column(String(50), default="doubao")
+    product_id = Column(String(32), ForeignKey("products.id"), nullable=True)
+    product_name = Column(String(300), default="")
+    brand_name = Column(String(200), default="")
+    shop_name = Column(String(200), default="")
+    price = Column(Float, default=0)
+    # 平台商品卡原始字段（2026-11-03：按抖音商品卡 widget 真实结构补齐）
+    pid = Column(String(64), default="", index=True)      # 平台商品 ID（抖店 product_id），跨会话追踪同一商品
+    sku_id = Column(String(64), default="")
+    shop_id = Column(String(64), default="")
+    image_url = Column(String(512), default="")
+    price_label = Column(String(32), default="")          # 券后价 / 原价 / 补贴价
+    sales_text = Column(String(64), default="")           # 已售3万+
+    promo_tags = Column(String(512), default="")          # 促销标签，逗号分隔
+    shop_label = Column(String(64), default="")           # 官方正品等店铺资质
+    sku_detail = Column(String(255), default="")          # 规格/颜色
+    coupon_text = Column(String(255), default="")         # 券卡：豆包惊喜补贴券 42元 满250可用
+    widget = Column(String(64), default="")               # 采集到的卡片组件标识
+    position = Column(Integer, default=0)
+    card_type = Column(String(50), default="own")
+    exposure_count = Column(Integer, default=0)
+    # 建立归属所需的外键：卡出现在哪条提问、哪个分组的回答里
+    prompt_id = Column(String(32), ForeignKey("prompts.id"), nullable=True, index=True)
+    group_id = Column(String(32), ForeignKey("prompt_groups.id"), nullable=True)
+    # 首次出现/最后出现时间，用于趋势
+    first_seen_at = Column(DateTime, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=now_cn)
+    # 写入来源与归属（MCP 写入的商品卡落在令牌所属管理员名下，口径与其他四模块一致）
+    source = Column(String(32), default="")
+    owner_admin_id = Column(Integer, default=0)
+    owner_admin_name = Column(String(64), default="")
+    updated_at = Column(DateTime, nullable=True)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(String(32), index=True)
+    user_name = Column(String(100), default="")
+    action = Column(String(200), default="")
+    target_type = Column(String(100), default="")
+    target_id = Column(String(100), default="")
+    target_name = Column(String(300), default="")  # 对象名称（如文章标题/素材名），便于人读
+    detail = Column(JSON, default=dict)
+    ip = Column(String(100), default="")
+    created_at = Column(DateTime, default=now_cn)
+
+
+class BillingPlan(Base):
+    __tablename__ = "billing_plans"
+
+    id = Column(String(32), primary_key=True)
+    name = Column(String(100), nullable=False)
+    tier = Column(String(50), default="starter")
+    price = Column(Float, default=0)
+    description = Column(Text, default="")
+    quotas = Column(JSON, default=list)
+    allowed_models = Column(JSON, default=list)
+    credit_amount = Column(Integer, default=0)
+
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(String(32), index=True)
+    plan_id = Column(String(32), ForeignKey("billing_plans.id"))
+    plan_name = Column(String(100), default="")
+    tier = Column(String(50), default="starter")
+    status = Column(Integer, default=1)
+    started_at = Column(DateTime, nullable=True)
+    expired_at = Column(DateTime, nullable=True)
+    credit_total = Column(Integer, default=0)
+    credit_used = Column(Integer, default=0)
+
+
+class CreditLedger(Base):
+    __tablename__ = "credit_ledger"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    team_id = Column(String(32), index=True)
+    source_type = Column(Integer, default=1)
+    total_amount = Column(Integer, default=0)
+    used_amount = Column(Integer, default=0)
+    expire_time = Column(DateTime, nullable=True)
+    status = Column(Integer, default=1)
+
+
+class AdminUser(Base):
+    """后台管理员账号。id=1 固定为超级管理员（admin/admin），拥有全部权限；
+    普通管理员按 perms（栏目 key 列表）授权可查看的栏目与操作日志。"""
+
+    __tablename__ = "admin_users"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    username = Column(String(64), unique=True, nullable=False)
+    password_hash = Column(String(128), nullable=False)
+    is_super = Column(Boolean, default=False)
+    perms = Column(JSON, default=list)  # 栏目 key 列表，超管忽略
+    enabled = Column(Boolean, default=True)
+    remark = Column(String(200), default="")
+    last_login_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=now_cn)
+
+
+class PortalUser(Base):
+    """前台门户账号（客户查看账号）。
+
+    与后台 AdminUser 完全隔离：只能登录前台 /app，只读，且只能看 brand_ids
+    里授权的品牌。由超级管理员在「设置 → 用户管理」里维护。
+    """
+
+    __tablename__ = "portal_users"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    username = Column(String(64), unique=True, nullable=False)
+    password_hash = Column(String(128), nullable=False)
+    display_name = Column(String(64), default="")
+    brand_ids = Column(JSON, default=list)  # 可查看的品牌 id 列表
+    enabled = Column(Boolean, default=True)
+    expires_at = Column(DateTime, nullable=True)  # 空 = 长期有效
+    remark = Column(String(200), default="")
+    last_login_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=now_cn)
+
+
+class CuriosityQuestion(Base):
+    """十万个为什么题库：采集时随机抽一条做探针提问，回答不入业务库。"""
+
+    __tablename__ = "curiosity_questions"
+
+    id = Column(String(32), primary_key=True)
+    question = Column(String(500), nullable=False)
+    category = Column(String(64), default="")
+    enabled = Column(Boolean, default=True)
+    used_count = Column(Integer, default=0)
+    last_used_at = Column(String(32), default="")
+    created_at = Column(String(32), default="")
+
+
+class McpToken(Base):
+    """MCP / Skill 访问令牌：每个管理员可生成多个，按 token 匹配到管理员。
+
+    - 明文 token 存 token_plain（2026-11-03 起：后台列表点击 Token 可直接复制完整令牌），
+      同时保留 sha256 摘要 + 前缀用于鉴权与核对；历史令牌（无明文）点击复制会提示重新生成；
+    - 权限不单独存：直接用所属管理员的 perms（超管 = 全部），保证"token 不会越权"；
+    - expires_at 为空表示长期有效；enabled=false 立即失效；
+    - 每次 MCP 调用会刷新 last_used_at / call_count，并写一条 mcp_operation_logs。
+    """
+
+    __tablename__ = "mcp_tokens"
+
+    id = Column(String(32), primary_key=True)
+    admin_id = Column(Integer, index=True, nullable=False)
+    admin_name = Column(String(64), default="")
+    name = Column(String(128), default="")            # 令牌备注名（如「WorkBuddy 本机」）
+    token_hash = Column(String(64), unique=True, index=True, nullable=False)
+    token_prefix = Column(String(16), default="")      # 前 8 位，列表展示用
+    token_plain = Column(String(200), default="")      # 明文（后台点击 Token 复制用；历史令牌为空）
+    expires_at = Column(DateTime, nullable=True)       # 空 = 永不过期
+    enabled = Column(Boolean, default=True)
+    last_used_at = Column(DateTime, nullable=True)
+    last_used_ip = Column(String(100), default="")
+    call_count = Column(Integer, default=0)
+    remark = Column(String(200), default="")
+    created_at = Column(DateTime, default=now_cn)
+
+
+class McpOperationLog(Base):
+    """MCP 工具调用记录（带分页查询）：谁（token/管理员）在什么时候调了什么、
+    操作了哪个模块、成功与否、耗时多久、影响多少条。"""
+
+    __tablename__ = "mcp_operation_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    token_id = Column(String(32), index=True, default="")
+    admin_id = Column(Integer, index=True, default=0)
+    admin_name = Column(String(64), default="")
+    tool = Column(String(100), default="")             # MCP 工具名，如 style_profile_create
+    module = Column(String(32), default="")            # styleProfiles/knowledge/articles/records
+    action = Column(String(32), default="")            # list/get/create/update/delete/import
+    params = Column(JSON, default=dict)                # 脱敏后的入参摘要
+    status = Column(String(16), default="ok")          # ok / error
+    result_count = Column(Integer, default=0)
+    error = Column(String(500), default="")
+    duration_ms = Column(Integer, default=0)
+    ip = Column(String(100), default="")
+    created_at = Column(DateTime, default=now_cn, index=True)

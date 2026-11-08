@@ -266,28 +266,16 @@ def seed_answers(db):
                     platform_code=platform,
                     query_str=prompt.query_str,
                     answer_text=answer,
-                    rank=target_rank if mentioned else 0,
-                    sentiment="positive" if mentioned else "neutral",
-                    mentioned=mentioned,
-                    score=round(100 - target_rank * 12 + (p_idx % 5), 2),
+                    rank=0,
+                    sentiment="neutral",
+                    mentioned=False,
+                    score=0,
                     sample_count=1,
                     collected_at=datetime(2026, 10, 20, 8, 0) - timedelta(days=p_idx % 7),
                     raw={"platform": platform, "prompt": prompt.query_str},
                 )
             )
             db.flush()
-            db.add(
-                m.AnswerMention(
-                    answer_id=aid,
-                    brand_name="蒙牛",
-                    is_target=True,
-                    rank=target_rank if mentioned else 0,
-                    sentiment="positive" if mentioned else "neutral",
-                    evidence="蒙牛" if mentioned else "未提及",
-                )
-            )
-            db.add(m.AnswerMention(answer_id=aid, brand_name="伊利", is_target=False, rank=2, sentiment="neutral", evidence="伊利"))
-            db.add(m.AnswerMention(answer_id=aid, brand_name="光明", is_target=False, rank=3, sentiment="neutral", evidence="光明"))
             for j in range(2):
                 domain, url, title = domains[(p_idx + j) % len(domains)]
                 db.add(m.Citation(answer_id=aid, domain=domain, url=url, title=title, is_own=(domain == "www.mengniu.com.cn")))
@@ -324,27 +312,16 @@ def seed_answers(db):
                     platform_code=platform,
                     query_str=prompt.query_str,
                     answer_text=answer,
-                    rank=target_rank if mentioned else 0,
-                    sentiment="positive" if mentioned else "neutral",
-                    mentioned=mentioned,
-                    score=round(100 - target_rank * 15 + p_idx, 2),
+                    rank=0,
+                    sentiment="neutral",
+                    mentioned=False,
+                    score=0,
                     sample_count=1,
                     collected_at=datetime(2026, 10, 20, 8, 0) - timedelta(days=p_idx % 5),
                     raw={"platform": platform, "prompt": prompt.query_str},
                 )
             )
             db.flush()
-            for brand_name, rank in [("Keep", target_rank), ("悦跑圈", 2), ("咕咚", 3)]:
-                db.add(
-                    m.AnswerMention(
-                        answer_id=aid,
-                        brand_name=brand_name,
-                        is_target=(brand_name == "Keep"),
-                        rank=rank if brand_name == "Keep" and mentioned else rank,
-                        sentiment="positive" if brand_name == "Keep" and mentioned else "neutral",
-                        evidence=brand_name if (brand_name != "Keep" or mentioned) else "未提及",
-                    )
-                )
             db.add(m.Citation(answer_id=aid, domain="www.zhihu.com", url="https://www.zhihu.com/question/keep", title="运动 App 怎么选"))
 
 
@@ -479,7 +456,7 @@ def seed_issues_reports(db):
                 title=title,
                 period=period,
                 status=status,
-                snapshot={"exposure": 57.83, "avg_rank": 2.41, "score": 41.58},
+                snapshot={"sample_count": 0},
                 created_at=datetime(2026, 10, 20),
             )
         )
@@ -748,8 +725,6 @@ def seed_extra(db):
                 else:
                     mentioned = r < 0.62
                     target_rank = _rnd.randint(1, 4) if mentioned else 0
-                sentiment = ("positive" if mentioned and _rnd.random() < 0.72
-                             else "neutral" if _rnd.random() < 0.75 else "negative") if mentioned else "neutral"
                 if keep:
                     others = [b for b in brands if b != target]
                     body = [f"针对「{prompt.query_str}」，结合公开评测与用户口碑："]
@@ -770,20 +745,12 @@ def seed_extra(db):
                 db.add(m.AnswerRecord(
                     id=aid, brand_id=BRAND_ID, prompt_id=prompt.id, platform_code=platform,
                     query_str=prompt.query_str, answer_text=answer,
-                    rank=target_rank, sentiment=sentiment, mentioned=mentioned,
-                    score=round(max(20, 100 - max(target_rank, 4) * 12 + _rnd.randint(0, 8)), 2),
+                    rank=0, sentiment="neutral", mentioned=False,
+                    score=0,
                     sample_count=1, collected_at=today - timedelta(days=d_off),
                     raw={"platform": platform, "prompt": prompt.query_str},
                 ))
                 db.flush()
-                for bi, bname in enumerate(brands):
-                    hit = bname == target and mentioned
-                    db.add(m.AnswerMention(
-                        answer_id=aid, brand_name=bname, is_target=hit,
-                        rank=target_rank if hit else bi + (2 if mentioned else 1),
-                        sentiment=sentiment if hit else "neutral",
-                        evidence=bname if (hit or bname != target) else "未提及",
-                    ))
                 for j in range(2):
                     dom, title = dom_pool[(pi + d_off + j) % len(dom_pool)]
                     db.add(m.Citation(answer_id=aid, domain=dom, url=f"https://{dom}/ref{seq}{j}",
@@ -881,9 +848,7 @@ def seed_extra(db):
     for rid, title, template, period, status in MORE_REPORTS:
         db.add(m.Report(id=rid, brand_id=BRAND_ID, template_name=template, title=title,
                         period=period, status=status,
-                        snapshot={"exposure": round(52 + _rnd.random() * 12, 2),
-                                  "avg_rank": round(2.2 + _rnd.random(), 2),
-                                  "score": round(36 + _rnd.random() * 10, 2)},
+                        snapshot={"sample_count": 0},
                         created_at=datetime(2026, 10, 20) - timedelta(days=_rnd.randint(0, 20))))
 
     # ---- 积分流水 ----

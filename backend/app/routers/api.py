@@ -64,6 +64,29 @@ def row(obj):
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
 
 
+# 历史库仍有打标列，但采集/接口不再使用，也不对外返回。
+_TAG_FIELDS = ("rank", "mentioned", "sentiment", "sentiment_judged",
+               "sentiment_score", "score", "sample_count")
+
+
+def _record_row(obj):
+    data = row(obj)
+    for key in _TAG_FIELDS:
+        data.pop(key, None)
+    return data
+
+
+_PROMPT_TAG_FIELDS = ("exposure", "avg_rank", "score", "fluctuation",
+                      "sample_count", "daily_avg_score", "category")
+
+
+def _prompt_row(obj):
+    data = row(obj)
+    for key in _PROMPT_TAG_FIELDS:
+        data.pop(key, None)
+    return data
+
+
 def _brand_or_404(db: Session, brand_id: str) -> m.Brand:
     brand = db.get(m.Brand, brand_id)
     if not brand or brand.deleted_at is not None:
@@ -176,20 +199,6 @@ def _group_payload(db: Session, brand_id: str, start: Optional[date] = None,
 @router.get("/health")
 def health():
     return {"ok": True, "service": "answerbit-geo-admin", "time": now_cn().isoformat()}
-
-
-@router.get("/meta/quality")
-def data_quality(brand_id: str, db: Session = Depends(get_db)):
-    """数据完整率 + 双源一致性核对。
-
-    前端原来的"数据完整率 98.6%"是写死的，这里换成实算值；
-    同时暴露 mentioned 与 answer_mentions 的一致性差异，便于定位采集问题。
-    """
-    _brand_or_404(db, brand_id)
-    return {
-        "quality": metrics.quality(db, brand_id),
-        "consistency": metrics.consistency_audit(db, brand_id),
-    }
 
 
 @router.get("/meta")
@@ -1143,14 +1152,12 @@ def team_overview(db: Session = Depends(get_db)):
     brands = _scoped_brands(db)
     rows = []
     for brand in brands:
-        mt = metrics.mention_stats(db, brand.id)
         rows.append(
             {
                 "brand_id": brand.id,
                 "brand_name": brand.brand_name,
-                **mt.as_dict(),
                 "prompt_count": db.query(m.Prompt).filter(m.Prompt.brand_id == brand.id).count(),
-                "answer_count": mt.sample_count,
+                "answer_count": db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == brand.id).count(),
                 "article_count": db.query(m.Article).filter(m.Article.brand_id == brand.id).count(),
                 "issue_count": db.query(m.Issue)
                 .filter(m.Issue.brand_id == brand.id, m.Issue.status != "closed")
@@ -1431,8 +1438,7 @@ def prompt_groups(brand_id: str, db: Session = Depends(get_db)):
         .order_by(m.PromptGroup.created_at)
         .all()
     ):
-        mt = metrics.mention_stats(db, brand_id, group_id=g.id)
-        data = row(g)
+        data = _prompt_row(g)
         # 模型配置：聚合组内提问配置的平台（去重）；全空 = 跟随品牌配置
         union: list[str] = []
         for (pls,) in (
@@ -1445,16 +1451,10 @@ def prompt_groups(brand_id: str, db: Session = Depends(get_db)):
             [_platform_label(c) for c in union] if union else brand_plats
         )
         data["platform_codes"] = union or list(brand.collect_platforms or [])
-        data.update(
-            {
-                "exposure": mt.exposure,
-                "avg_rank": mt.avg_rank,
-                "score": mt.score,
-                "sample_count": mt.sample_count,
-                "prompt_count": db.query(m.Prompt).filter(m.Prompt.group_id == g.id).count(),
-                "creator_name": g.creator_name,
-            }
-        )
+        data.update({
+            "prompt_count": db.query(m.Prompt).filter(m.Prompt.group_id == g.id).count(),
+            "creator_name": g.creator_name,
+        })
         items.append(data)
     return {"list": items, "total": len(items)}
 
@@ -1485,10 +1485,18 @@ def prompts(
         .all()
     )
     group_names = {g.id: g.title_name for g in db.query(m.PromptGroup).filter(m.PromptGroup.brand_id == brand_id).all()}
-    # 批量预取：指标 / 迷你趋势 / 标签，消除逐条 N+1（100 条提问 ~3000 次查询 → 4 次）
+    classification_ids = {
+        int(p.classification_id or 0) for p in items if int(p.classification_id or 0)
+    }
+    classification_names = {
+        int(c.id): c.name
+        for c in (
+            db.query(m.BrandCategory).filter(m.BrandCategory.id.in_(classification_ids)).all()
+            if classification_ids else []
+        )
+    }
+    # 批量预取标签，消除逐条 N+1
     ids = [p.id for p in items]
-    stats_map = metrics.prompt_batch_stats(db, brand_id, ids)
-    trend_map = metrics.prompt_batch_trend(db, brand_id, ids, days=7)
     tag_rows = (
         db.query(m.PromptTagRel.prompt_id, m.PromptTag)
         .join(m.PromptTag, m.PromptTag.id == m.PromptTagRel.tag_id)
@@ -1552,8 +1560,7 @@ def prompts(
         last_failed = {pid for pid, st in last_attempt.items() if st != "success"}
     result = []
     for p in items:
-        mt = stats_map.get(p.id) or metrics.Metric()
-        data = row(p)
+        data = _prompt_row(p)
         data.update(
             {
                 # 关键补齐：抓包 prompts_019.json 每个 prompt 都带 creator_name
@@ -1561,14 +1568,9 @@ def prompts(
                 "creator_name": p.creator_name or "",
                 "status_text": PROMPT_STATUS.get(p.status, str(p.status)),
                 "group_name": group_names.get(p.group_id, ""),
-                "exposure": mt.exposure,
-                "avg_rank": mt.avg_rank,
-                "score": mt.score,
-                "sample_count": mt.sample_count,
+                "classification_name": classification_names.get(int(p.classification_id or 0), ""),
                 "real_sample_count": real_map.get(p.id, 0),
                 "last_failed": p.id in last_failed,
-                "fluctuation": round(p.fluctuation or 0, 2),
-                "trend": [s["exposure"] for s in trend_map.get(p.id, [])],
                 "tags": tags_map.get(p.id, []),
                 # 模型配置：该提问配置的采集平台；空 = 跟随品牌配置
                 "platform_labels": [_platform_label(c) for c in (p.platforms or [])] or brand_plats,
@@ -1588,30 +1590,6 @@ def prompts(
 # --------------------------------------------------------------------------
 # 回答记录
 # --------------------------------------------------------------------------
-def _brand_mention_keywords(db: Session, brand_id: str) -> list[str]:
-    """品牌提及判定关键词：品牌名 + 别名（逗号/分号/斜杠分隔），小写。"""
-    brand = db.get(m.Brand, brand_id)
-    if not brand:
-        return []
-    kws = [(brand.brand_name or "").strip().lower()]
-    alias = (brand.alias or "").strip()
-    if alias:
-        kws += [x.strip().lower() for x in re.split(r"[,，;；/|]", alias) if x.strip()]
-    return [k for k in kws if k]
-
-
-def _citation_mention_flag(cite: dict, keywords: list[str]) -> bool:
-    """单条信源是否提及品牌：品牌名/别名出现在信源标题或链接里（大小写不敏感）。
-
-    口径说明：信源表没有独立的提及字段，这里用标题+URL 文本匹配近似判定，
-    例如标题「Keep - AI 运动教练」含品牌名 Keep → 已提及。
-    """
-    if not keywords:
-        return False
-    hay = f"{cite.get('title') or ''} {cite.get('url') or ''}".lower()
-    return any(k in hay for k in keywords)
-
-
 @router.get("/records")
 def records(
     brand_id: str,
@@ -1619,7 +1597,6 @@ def records(
     surface: Optional[str] = None,
     prompt_id: Optional[str] = None,
     day: Optional[str] = None,
-    sentiment: Optional[str] = None,
     platforms: Optional[str] = None,
     groups: Optional[str] = None,
     start: Optional[str] = None,
@@ -1649,10 +1626,6 @@ def records(
         q = q.filter(m.AnswerRecord.surface == surface)
     if prompt_id:
         q = q.filter(m.AnswerRecord.prompt_id == prompt_id)
-    # 情感筛选：positive / neutral / negative / mixed，逗号分隔可多选。
-    # 先记下参数、在列表查询前再应用；表头聚合（summary）的口径不含情绪筛选，
-    # 否则筛"负面"时正面率/准确率会被筛得只剩 0，失去参考意义。
-    sentiment_vals = [x.strip() for x in sentiment.split(",") if x.strip()] if sentiment else []
     # 单日过滤（9.36）：热力图点格子跳转「每日追踪记录」用
     if day:
         try:
@@ -1675,71 +1648,21 @@ def records(
             q = q.filter(m.AnswerRecord.collected_at < datetime(d1.year, d1.month, d1.day) + timedelta(days=1))
         except ValueError:
             pass
-    # 列表查询：情绪筛选在这里应用（分页 total 也按筛选后的范围算）
-    q_list = q.filter(m.AnswerRecord.sentiment.in_(sentiment_vals)) if sentiment_vals else q
-    total = q_list.count()
+    total = q.count()
     items = (
-        q_list.order_by(m.AnswerRecord.collected_at.desc())
+        q.order_by(m.AnswerRecord.collected_at.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
-    # 表头聚合（口径按「统计指标定义」）：
-    # 跟随提问/平台/日期等筛选，但不受情绪筛选影响。单次聚合查询，不做 N+1。
-    #   平均排名 = 排名的总和 ÷ 总样本数（含未提及样本，按管理员在统计指标定义中的公式）
-    #   提及率   = 提及品牌的样本 / 总样本
-    #   正面率   = 各已判定记录「正面得分」平均（档位制 100/50/0；字数加权为 AI 逐句标注的实际百分比，
-    #              存于 sentiment_score；旧数据无得分时按情感标签 100/50/0 兜底）
-    #   准确率   = 已判定回答中非负面的占比（近似口径，目标 ≥90%）
-    _agg = q.with_entities(
-        func.count(m.AnswerRecord.id),
-        func.sum(case((m.AnswerRecord.mentioned.is_(True), 1), else_=0)),
-        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
-                            m.AnswerRecord.sentiment.in_(("positive", "neutral", "mixed", "negative"))), 1), else_=0)),
-        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
-                            m.AnswerRecord.sentiment == "positive"), 1), else_=0)),
-        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
-                            m.AnswerRecord.sentiment.in_(("neutral", "mixed"))), 1), else_=0)),
-        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True),
-                            m.AnswerRecord.sentiment == "negative"), 1), else_=0)),
-        func.sum(case((and_(m.AnswerRecord.mentioned.is_(True), m.AnswerRecord.rank > 0),
-                       m.AnswerRecord.rank), else_=0)),
-        func.avg(case((and_(m.AnswerRecord.mentioned.is_(True),
-                            m.AnswerRecord.sentiment_judged.is_(True),
-                            m.AnswerRecord.sentiment_score.isnot(None)),
-                       m.AnswerRecord.sentiment_score), else_=None)),
-    ).one()
-    _n, _men, _jud, _pos, _half, _neg = [int(x or 0) for x in _agg[:6]]
-    _rank_sum = int(_agg[6] or 0)
-    _avg_score = _agg[7]
-    # 正面率：优先用各记录 sentiment_score 平均；全部为空（极端旧数据）退回标签标位制
-    if _avg_score is not None:
-        _pos_rate = round(float(_avg_score), 1)
-    else:
-        _pos_rate = round((_pos + _half * 0.5) * 100.0 / _jud, 1) if _jud else None
-    summary = {
-        "sample_count": _n,
-        "mention_count": _men,
-        "mention_rate": round(_men * 100.0 / _n, 1) if _n else None,
-        "positive_rate": _pos_rate,
-        "accuracy_rate": round((_jud - _neg) * 100.0 / _jud, 1) if _jud else None,
-        # 平均排名 = 排名总和 / 总样本数；一个有排名的样本都没有时不展示
-        "avg_rank": round(_rank_sum * 1.0 / _n, 1) if (_n and _rank_sum > 0) else None,
-    }
     result = []
-    _mkw = _brand_mention_keywords(db, brand_id)
     for rec in items:
-        data = row(rec)
-        data["mentions"] = [
-            row(x) for x in db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == rec.id).all()
+        data = _record_row(rec)
+        data["citations"] = [
+            row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all()
         ]
-        data["citations"] = []
-        for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all():
-            d = row(x)
-            d["mention"] = _citation_mention_flag(d, _mkw)
-            data["citations"].append(d)
         result.append(data)
-    return {"list": result, "total": total, "page": page, "page_size": page_size, "summary": summary}
+    return {"list": result, "total": total, "page": page, "page_size": page_size}
 
 
 @router.get("/records/{answer_id}")
@@ -1747,18 +1670,12 @@ def record_detail(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
-    data = row(rec)
-    data["mentions"] = [
-        row(x) for x in db.query(m.AnswerMention).filter(m.AnswerMention.answer_id == answer_id).all()
+    data = _record_row(rec)
+    data["citations"] = [
+        row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == answer_id).all()
     ]
-    _mkw = _brand_mention_keywords(db, rec.brand_id)
-    data["citations"] = []
-    for x in db.query(m.Citation).filter(m.Citation.answer_id == answer_id).all():
-        d = row(x)
-        d["mention"] = _citation_mention_flag(d, _mkw)
-        data["citations"].append(d)
     prompt = db.get(m.Prompt, rec.prompt_id) if rec.prompt_id else None
-    data["prompt"] = row(prompt) if prompt else None
+    data["prompt"] = _prompt_row(prompt) if prompt else None
     cards = db.query(m.ProductCard).filter(m.ProductCard.answer_id == answer_id).all()
     data["product_cards"] = [row(c) for c in cards]
     return data
@@ -1991,11 +1908,18 @@ def product_cards(brand_id: str, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 # 品牌 / 竞品
 # --------------------------------------------------------------------------
+def _brand_data(db: Session, brand: m.Brand) -> dict:
+    data = row(brand)
+    category = db.get(m.BrandCategory, int(brand.category_id or 0))
+    data["category_name"] = category.name if category else ""
+    return data
+
+
 @router.get("/brands")
 def brands(db: Session = Depends(get_db)):
     items = []
     for brand in _scoped_brands(db):
-        data = row(brand)
+        data = _brand_data(db, brand)
         data["competitors"] = [
             row(c) for c in db.query(m.Competitor).filter(m.Competitor.brand_id == brand.id).all()
         ]
@@ -2006,22 +1930,23 @@ def brands(db: Session = Depends(get_db)):
 @router.get("/brands/{brand_id}")
 def brand_detail(brand_id: str, db: Session = Depends(get_db)):
     brand = _brand_or_404(db, brand_id)
-    data = row(brand)
+    data = _brand_data(db, brand)
     data["competitors"] = [
         row(c) for c in db.query(m.Competitor).filter(m.Competitor.brand_id == brand_id).all()
     ]
     data["platform_configs"] = [
         row(c) for c in db.query(m.BrandPlatformConfig).filter(m.BrandPlatformConfig.brand_id == brand_id).all()
     ]
-    data["metrics"] = metrics.mention_stats(db, brand_id).as_dict()
     return data
 
 
 @router.get("/competitors")
 def competitors(brand_id: str, db: Session = Depends(get_db)):
-    """竞品列表带真实指标，不再只返回名字。"""
+    """竞品列表：只返回竞品基础信息，不返回打标派生的指标。"""
     _brand_or_404(db, brand_id)
-    return {"list": metrics.competitor_metrics(db, brand_id)}
+    return {"list": [
+        row(c) for c in db.query(m.Competitor).filter(m.Competitor.brand_id == brand_id).all()
+    ]}
 
 
 # --------------------------------------------------------------------------
@@ -2260,9 +2185,6 @@ def article_tracking(
                 "platform_label": _platform_label(code),
                 "date": day,
                 "query_str": a.query_str or "",
-                "sentiment": a.sentiment or "neutral",
-                "score": round(float(a.score or 0), 1),
-                "rank": a.rank or 0,
                 "cited_url": c.url or "",
                 "answer_excerpt": (a.answer_text or "")[:300],
             }
@@ -2476,26 +2398,13 @@ def _month_range(period: str):
 def create_report(payload: ReportCreate, db: Session = Depends(get_db)):
     # period='YYYY-MM' 时按该月数据出快照；不传则按全量数据（兼容旧调用）
     start, end = _month_range(payload.period)
-    wf = {"start": start, "end": end} if start else {}
-    mt = metrics.mention_stats(db, payload.brand_id, **wf)
-    # 分平台快照：该月每个有数据的平台单独算一遍指标
-    plat_q = db.query(m.AnswerRecord.platform_code).filter(m.AnswerRecord.brand_id == payload.brand_id)
+    sample_q = db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == payload.brand_id)
     if start:
-        plat_q = plat_q.filter(
+        sample_q = sample_q.filter(
             m.AnswerRecord.collected_at >= datetime.combine(start, datetime.min.time()),
             m.AnswerRecord.collected_at < datetime.combine(end + timedelta(days=1), datetime.min.time()),
         )
-    platform_rows = []
-    for code in [c for (c,) in plat_q.distinct().all() if c]:
-        pm = metrics.mention_stats(db, payload.brand_id, platform=code, **wf)
-        platform_rows.append({"platform": code, **pm.as_dict()})
-    # 该月每日提及率/分数走势（前端 sparkline 用）
-    daily_rows = []
-    if start:
-        daily_rows = [
-            {"date": d["date"], "exposure": d["exposure"], "score": d["score"], "avg_rank": d["avg_rank"]}
-            for d in metrics.daily_series(db, payload.brand_id, start, end)
-        ]
+    sample_count = sample_q.count()
     # 问题快照：指定月份 = 当月新增的全部问题；未指定 = 当前未关闭问题
     iq = db.query(m.Issue).filter(m.Issue.brand_id == payload.brand_id)
     if start:
@@ -2521,10 +2430,8 @@ def create_report(payload: ReportCreate, db: Session = Depends(get_db)):
         period=payload.period,
         status="generated",
         snapshot={
-            **mt.as_dict(),
             "brand_name": brand.brand_name if brand else "",
-            "platforms": platform_rows,
-            "daily": daily_rows,
+            "sample_count": sample_count,
             "issues": issue_rows,
             "issues_scope": issues_scope,
             "generated_at": now_cn().isoformat(),

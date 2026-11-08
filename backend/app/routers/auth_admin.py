@@ -2,7 +2,7 @@
 
 - id=1 固定为超级管理员（初始 admin/admin），拥有全部权限
 - 普通管理员按 perms（栏目 key 列表）授权可查看的栏目；「设置」类栏目
-  （AI 生文 / 采集设置 / 品牌评价设置等）与「操作日志」一样按栏目授权
+  （AI 生文 / 采集设置等）与「操作日志」一样按栏目授权
 - 权限在后端强制校验：guard 按 URL 前缀映射栏目，无权限返回 403；
   前端导航过滤只是展示层
 - token 存内存（服务重启后需重新登录），有效期 7 天
@@ -29,17 +29,20 @@ TOKEN_TTL = timedelta(days=7)
 
 # 可授权的栏目 key（对齐前端导航 data-view）。managers 仅超管，不在此列。
 PERM_ALL = [
-    "overview", "brand", "prompts", "records", "metricDefs", "collectRuns",
+    "brand", "prompts", "records", "metricDefs", "collectRuns",
     "styleProfiles", "knowledge", "articles", "products", "issues", "reports", "audit",
-    "aigen", "collect", "sentiment", "browser",
+    "aigen", "collect", "browser",
 ]
 
 # URL 前缀 -> 栏目 key（/api/admin 后的部分）
 PERM_MAP: list[tuple[str, str]] = [
     ("/prompt-groups", "prompts"),
     ("/prompts", "prompts"),
+    ("/prompt-categories", "prompts"),
+    ("/query-categories", "prompts"),
     ("/collect-assign", "prompts"),
     ("/brands", "brand"),
+    ("/brand-categories", "brand"),
     ("/competitors", "brand"),
     ("/verification-standard", "brand"),
     ("/metric-defs", "metricDefs"),
@@ -52,7 +55,6 @@ PERM_MAP: list[tuple[str, str]] = [
     ("/product-cards", "products"),
     ("/stores", "products"),
     ("/ai-gen-configs", "aigen"),
-    ("/sentiment-config", "sentiment"),
     ("/curiosity-questions", "collect"),
     # 分配采集设置专用权限；必须放在宽泛的 /collector -> collect 之前
     ("/collector/browser", "browser"),

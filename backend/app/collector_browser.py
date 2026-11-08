@@ -44,6 +44,7 @@ import random
 import re
 import time
 from datetime import datetime
+from urllib.parse import urlparse
 
 from . import models as m
 from .browser_runtime import chromium_sandbox_enabled
@@ -53,7 +54,6 @@ from .collector import (
     Citation,
     PlatformAdapter,
     RawAnswer,
-    parse_mentions,
     register_adapter,
 )
 
@@ -62,7 +62,6 @@ log = logging.getLogger("collector.browser")
 DATA_DIR = os.environ.get("GEO_DATA_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
 )
-SHOT_DIR = os.environ.get("GEO_SHOT_DIR") or os.path.join(DATA_DIR, "shots")
 # 失败诊断包放 backend/data/diagnostics，与 Docker 挂载的 ./data:/app/backend/data 一致
 DIAG_DIR = os.environ.get("GEO_DIAG_DIR") or os.path.join(DATA_DIR, "diagnostics")
 
@@ -72,8 +71,16 @@ DEFAULT_SELECTORS = {
     "send": "button[type=submit]",
     "answer": "main",
     "answer_candidates": [],
-    "cite": "a[href]",
+    "cite": "",
     "stop": "",
+    "share_trigger": (
+        'button:has-text("分享"), [role="button"]:has-text("分享"), '
+        '[aria-label*="分享"]'
+    ),
+    "share_copy": (
+        'button:has-text("复制链接"), [role="menuitem"]:has-text("复制链接"), '
+        'button:has-text("复制分享链接"), [role="menuitem"]:has-text("复制分享链接")'
+    ),
     # 桌面端网络层完成判定（2026-11-06）：命中平台完成接口的 URL 片段 / 解析器名
     "stream_urls": [],
     "stream_parser": "",
@@ -111,6 +118,7 @@ PLATFORM_SELECTORS = {
             '[data-testid="receive_message"] [class*="md-box-root"]',
             '[data-testid="receive_message"] [data-testid="message_text_content"]',
         ],
+        "cite": '[data-testid="receive_message"] a[href]',
         # 生成中才可见的「停止」按钮；:visible 让常驻隐藏节点不参与计数
         "stop": '[data-testid="chat_input_local_break_button"]:visible',
         "min_wait_secs": 12,
@@ -133,6 +141,7 @@ PLATFORM_SELECTORS = {
             ".ds-markdown",
             "[class*='ds-assistant-message-main-content']",
         ],
+        "cite": ".ds-assistant-message-main-content a[href], .ds-markdown a[href]",
         "min_wait_secs": 20,
         "stable_secs": 10,
         "min_answer_chars": 300,
@@ -159,6 +168,8 @@ PLATFORM_SELECTORS = {
             '[data-testid="login-submit"]'
         ),
         "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
+        # Kimi 暂无稳定的回答区引用选择器：保持为空，不抓全页；信源仅靠网络流补充
+        "cite": "",
         "min_wait_secs": 12,
         "stable_secs": 8,
         "min_answer_chars": 300,
@@ -282,7 +293,6 @@ class BrowserAdapter(PlatformAdapter):
         self._ctx = None         # 当前上下文（持久或经典）
         self._ctx_key = None     # 当前上下文对应的 (平台, profile, storage_state) 键
         self._pw_flavor = ""     # patchright / playwright
-        self._last_shot = ""     # 最近一次截图路径（写入 answer_records.screenshot_path）
         self._last_selector_counts: dict = {}
         self._last_diagnostic = ""
         self.selector_counts_enabled = False  # 试采时打开，常规采集不额外统计
@@ -426,7 +436,6 @@ class BrowserAdapter(PlatformAdapter):
         return {
             "login_state": "logged_in" if (profile or state) else "fresh",
             "profile_id": os.path.basename(profile.replace("\\", "/").rstrip("/")) if profile else "",
-            "screenshot_path": self._last_shot or "",
             "parser_version": PARSER_VERSION,
         }
 
@@ -454,7 +463,7 @@ class BrowserAdapter(PlatformAdapter):
     # ---- 主流程 ----
     def fetch_answer(self, prompt: m.Prompt, brand: m.Brand, competitors: list[m.Competitor]) -> RawAnswer:
         timeout = int(self.cfg.get("timeout") or 90) * 1000
-        text, links, shot_path = "", [], None
+        text, links, share_url = "", [], ""
         started = time.time()
         self._last_selector_counts = {}
         self._last_diagnostic = ""
@@ -483,18 +492,14 @@ class BrowserAdapter(PlatformAdapter):
                 # 3) 等回答完成：停止按钮消失 + 正文长度稳定，二者取先满足
                 self._wait_answer(page, timeout)
 
-                # 4) 抓正文、引用、截图
+                # 4) 只抓正文、引用信源、分享链接；不再保存成功采集截图
                 text = self._extract_answer(page, prompt.query_str)
                 links = self._harvest_links(page)
-                shot_path = self._screenshot(page, brand, prompt)
+                share_url = self._extract_share_url(page, self.cfg.get("chat_url") or "")
                 if self.selector_counts_enabled:
                     self._last_selector_counts = self._count_selectors(page)
             except Exception as exc:
-                # 失败现场：截图 + 选择器命中数 + DOM/meta 诊断包，便于排查
-                try:
-                    self._last_shot = self._screenshot(page, brand, prompt) or self._last_shot
-                except Exception:  # noqa: BLE001
-                    pass
+                # 失败现场：仅保留诊断包，不把截图作为回答采集内容
                 try:
                     self._last_selector_counts = self._count_selectors(page)
                 except Exception:  # noqa: BLE001
@@ -513,10 +518,10 @@ class BrowserAdapter(PlatformAdapter):
             except Exception:  # noqa: BLE001
                 pass
 
-        self._last_shot = shot_path or ""
         citations = self._citations(links)
-        mentions = parse_mentions(text, brand, competitors)
-        raw = RawAnswer(answer_text=text, mentions=mentions, citations=citations)
+        raw = RawAnswer(
+            answer_text=text, citations=citations, share_url=share_url,
+        )
         return raw
 
     # ---- 内部 ----
@@ -872,10 +877,6 @@ class BrowserAdapter(PlatformAdapter):
             except Exception:  # noqa: BLE001
                 pass
             try:
-                page.screenshot(path=os.path.join(folder, "screenshot.png"), timeout=10000)
-            except Exception as err:  # noqa: BLE001
-                meta["screenshot_error"] = str(err)[:200]
-            try:
                 with open(os.path.join(folder, "page.html"), "w", encoding="utf-8") as f:
                     f.write(page.content())
             except Exception as err:  # noqa: BLE001
@@ -893,17 +894,134 @@ class BrowserAdapter(PlatformAdapter):
             log.warning("保存浏览器失败诊断包失败：%s", err)
             return ""
 
-    def _screenshot(self, page, brand: m.Brand, prompt: m.Prompt) -> str | None:
+    @staticmethod
+    def _valid_share_url(value: str, platform_code: str = "") -> str:
+        value = (value or "").strip()
+        if len(value) > 1000 or not re.match(r"https?://", value, re.I):
+            return ""
         try:
-            day = datetime.now().strftime("%Y-%m-%d")
-            folder = os.path.join(SHOT_DIR, brand.id, day)
-            os.makedirs(folder, exist_ok=True)
-            path = os.path.join(folder, f"{self.platform_code}-{prompt.id[-8:]}-{int(time.time())}.png")
-            page.screenshot(path=path, full_page=False)
-            return path
-        except Exception as exc:  # noqa: BLE001
-            log.warning("截图失败: %s", exc)
-            return None
+            parsed = urlparse(value)
+            if not parsed.hostname:
+                return ""
+            host = (parsed.hostname or "").lower()
+            path = parsed.path or ""
+            if re.search(r"/share/", path, re.I):
+                return value
+            if (platform_code or "").lower() == "doubao" or host.endswith("doubao.com"):
+                if re.search(r"/thread/", path, re.I):
+                    return value
+            return ""
+        except ValueError:
+            return ""
+
+    @staticmethod
+    def _clipboard_text(page) -> str:
+        try:
+            return str(page.evaluate(
+                "async () => { try { return await navigator.clipboard.readText(); } catch (e) { return ''; } }"
+            ) or "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _extract_share_url(self, page, target_url: str = "") -> str:
+        """尝试点击平台“分享/复制链接”，提取单条回答分享地址。
+
+        优先读取点击“复制链接”后发生变化的剪贴板内容，其次读取分享弹窗中的
+        可见链接，最后才使用带会话路径的当前页面地址。任何失败都不影响正文采集。
+        """
+        trigger_sel = (self.selectors.get("share_trigger") or "").strip()
+        copy_sel = (self.selectors.get("share_copy") or "").strip()
+        before = self._clipboard_text(page)
+        clicked = False
+        try:
+            origin = urlparse(page.url)
+            if origin.scheme in ("http", "https") and origin.netloc:
+                page.context.grant_permissions(
+                    ["clipboard-read", "clipboard-write"],
+                    origin=f"{origin.scheme}://{origin.netloc}",
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        if trigger_sel:
+            try:
+                triggers = page.locator(trigger_sel)
+                for i in range(triggers.count() - 1, -1, -1):
+                    item = triggers.nth(i)
+                    if item.is_visible():
+                        item.click(timeout=3000)
+                        clicked = True
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+        if clicked:
+            page.wait_for_timeout(500)
+            if copy_sel:
+                try:
+                    copies = page.locator(copy_sel)
+                    for i in range(copies.count() - 1, -1, -1):
+                        item = copies.nth(i)
+                        if item.is_visible():
+                            item.click(timeout=3000)
+                            page.wait_for_timeout(600)
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+            after = self._clipboard_text(page)
+            candidate = self._valid_share_url(after, self.platform_code)
+            if candidate and after != before:
+                self._close_share_overlay(page)
+                return candidate
+            try:
+                candidate = self._valid_share_url(page.evaluate(
+                    """() => {
+                        const visible = el => {
+                            const r = el.getBoundingClientRect();
+                            const cs = getComputedStyle(el);
+                            return r.width > 0 && r.height > 0
+                                && cs.display !== 'none' && cs.visibility !== 'hidden';
+                        };
+                        const roots = Array.from(document.querySelectorAll(
+                            '[role="dialog"], [role="menu"], [class*="share"], [class*="modal"], [class*="dialog"]'
+                        )).filter(visible).slice(-10);
+                        const values = [];
+                        for (const root of roots) {
+                            for (const a of root.querySelectorAll('a[href]')) {
+                                if (visible(a)) values.push(a.href);
+                            }
+                            for (const el of root.querySelectorAll('input[value], textarea')) {
+                                if (visible(el) && el.value) values.push(el.value);
+                            }
+                            for (const el of root.querySelectorAll('[data-clipboard-text], [data-url]')) {
+                                const value = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url');
+                                if (value) values.push(value);
+                            }
+                            const text = (root.innerText || '').replace(/\\s+/g, ' ');
+                            values.push(...(text.match(/https?:\\/\\/[^\\s\"'<>]+/g) || []));
+                        }
+                        return values.find(v => /^https?:\\/\\//i.test(v)
+                            && /(share|thread)/i.test(v)) || '';
+                    }"""
+                ), self.platform_code)
+            except Exception:  # noqa: BLE001
+                candidate = ""
+            self._close_share_overlay(page)
+            if candidate:
+                return candidate
+        try:
+            current = self._valid_share_url(page.url, self.platform_code)
+            target = self._valid_share_url(target_url, self.platform_code)
+            if current and current.split("#", 1)[0] != target.split("#", 1)[0]:
+                return current
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    @staticmethod
+    def _close_share_overlay(page) -> None:
+        try:
+            page.keyboard.press("Escape")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _harvest_links(self, page) -> list[dict]:
         """收集引用外链（带上链接可见文本，作为标题的第一来源）。
@@ -928,7 +1046,7 @@ class BrowserAdapter(PlatformAdapter):
         return links
 
     def _expand_citations(self, page) -> list[dict]:
-        """展开「共参考 N 篇资料」面板，hover 来源卡触发渲染后抓全页外链。"""
+        """展开引用面板并只从引用/来源面板里取链接，不再抓全页导航链接。"""
         try:
             trig = page.locator('span.cursor-pointer:has-text("篇资料")')
             if trig.count():
@@ -948,13 +1066,28 @@ class BrowserAdapter(PlatformAdapter):
             pass
         try:
             return page.evaluate(
-                """() => Array.from(document.querySelectorAll('a[href]'))
-                    .map(a => ({
-                        href: a.href,
-                        text: (a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim(),
-                    }))
-                    .filter(x => x.href.startsWith('http')
-                        && !/qianwen\\.com|tongyi\\.com|mmstat\\.com|aliapp\\.org|\\.aliyun\\.com/.test(x.href))"""
+                """() => {
+                    const visible = el => {
+                        const r = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0
+                            && cs.display !== 'none' && cs.visibility !== 'hidden';
+                    };
+                    const roots = Array.from(document.querySelectorAll(
+                        '[role="dialog"], [class*="reference"], [class*="cite"], [class*="source-panel"], [class*="link-title"]'
+                    )).filter(visible).slice(-20);
+                    const out = [];
+                    for (const root of roots) {
+                        for (const a of root.querySelectorAll('a[href]')) {
+                            if (!a.href.startsWith('http')) continue;
+                            out.push({
+                                href: a.href,
+                                text: (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim(),
+                            });
+                        }
+                    }
+                    return out.filter(x => !/qianwen\.com|tongyi\.com|mmstat\.com|aliapp\.org|\.aliyun\.com/.test(x.href));
+                }"""
             )
         except Exception:  # noqa: BLE001
             return []

@@ -58,6 +58,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     # brands：品牌级核验标准（生文注入）
     ("brands", "verification_standard", "TEXT NULL"),
     ("brands", "collect_platforms", "JSON NULL"),
+    ("brands", "category_id", "INT DEFAULT 0"),
+    ("brand_categories", "brand_id", "VARCHAR(32) DEFAULT ''"),
     # answer_records：采集通道元数据（2026-10-28 surface 维度/校准/失败分类）
     ("answer_records", "surface", "VARCHAR(16) DEFAULT ''"),
     ("answer_records", "login_state", "VARCHAR(16) DEFAULT ''"),
@@ -81,7 +83,7 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("collect_share_batches", "prompt_results", "JSON NULL"),
     # collect_share_batches：逐 query × 平台状态，用于分享页/桌面端渠道配色
     ("collect_share_batches", "platform_results", "JSON NULL"),
-    # ---- MCP / Skill 接入（2026-11-03）：四模块按管理员归属 ----
+    # ---- MCP / Skill 接入（2026-11-03）：业务数据按管理员归属 ----
     ("style_profiles", "owner_admin_id", "INT DEFAULT 0"),
     ("style_profiles", "owner_admin_name", "VARCHAR(64) DEFAULT ''"),
     ("materials", "owner_admin_id", "INT DEFAULT 0"),
@@ -114,10 +116,14 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("product_cards", "sku_detail", "VARCHAR(255) DEFAULT ''"),
     ("product_cards", "coupon_text", "VARCHAR(255) DEFAULT ''"),
     ("product_cards", "widget", "VARCHAR(64) DEFAULT ''"),
-    # ---- 提及判定依据拆分（2026-11-05：正负面情况与准确性情况分开存）----
-    ("answer_mentions", "accuracy_evidence", "TEXT NULL"),
+    # ---- 正面情况 / 准确改为行级百分率（0~100；NULL = 未判定）----
+    ("answer_records", "positive_rate", "DOUBLE NULL"),
+    ("answer_records", "accuracy_rate", "DOUBLE NULL"),
+    # 旧提及级准确性字段保留兼容，并同步升级为 DOUBLE
+    ("answer_mentions", "accuracy_rate", "DOUBLE NULL"),
     # ---- 提问类别 + 正面率按记录得分（2026-11-06：档位制/字数加权分类标准）----
     ("prompts", "category", "VARCHAR(20) DEFAULT ''"),
+    ("prompts", "classification_id", "INT DEFAULT 0"),
     ("answer_records", "sentiment_score", "FLOAT NULL"),
 ]
 
@@ -128,12 +134,20 @@ INDEXES: list[tuple[str, str, str]] = [
     ("materials", "ix_materials_owner", "owner_admin_id"),
     ("articles", "ix_articles_owner", "owner_admin_id"),
     ("answer_records", "ix_answer_records_owner", "owner_admin_id"),
+    ("prompts", "ix_prompts_classification_id", "classification_id"),
+    ("brand_categories", "ix_brand_categories_brand_id", "brand_id"),
+    ("brands", "ix_brands_category_id", "category_id"),
     # 商品卡：按管理员过滤自己的快照
     ("product_cards", "ix_product_cards_owner", "owner_admin_id"),
     ("product_cards", "ix_product_cards_group_id", "group_id"),
     # 商品卡：按平台商品 ID 追踪同一商品在不同会话/时间的卡位
     ("product_cards", "ix_product_cards_pid", "pid"),
     ("product_cards", "ix_product_cards_shop_id", "shop_id"),
+]
+
+COLUMN_TYPE_CHANGES: list[tuple[str, str, str]] = [
+    # 旧版本曾把提及级准确性建成 DECIMAL(5,2)；统一升级为 DOUBLE。
+    ("answer_mentions", "accuracy_rate", "DOUBLE NULL"),
 ]
 
 
@@ -144,6 +158,16 @@ def _existing_columns(conn, table: str) -> set[str]:
     return {c["name"] for c in insp.get_columns(table)}
 
 
+def _existing_column_type(conn, table: str, column: str) -> str:
+    insp = inspect(conn)
+    if table not in insp.get_table_names():
+        return ""
+    for item in insp.get_columns(table):
+        if item["name"] == column:
+            return str(item["type"]).lower()
+    return ""
+
+
 def _existing_indexes(conn, table: str) -> set[str]:
     insp = inspect(conn)
     if table not in insp.get_table_names():
@@ -151,9 +175,53 @@ def _existing_indexes(conn, table: str) -> set[str]:
     return {i["name"] for i in insp.get_indexes(table)}
 
 
+def _migrate_brand_category_scope(conn) -> list[str]:
+    """Backfill brand ownership and replace the old team/name unique index."""
+    done: list[str] = []
+    tables = set(inspect(conn).get_table_names())
+    if "brand_categories" not in tables or "brands" not in tables:
+        return done
+    cols = _existing_columns(conn, "brand_categories")
+    if "brand_id" not in cols:
+        return done
+
+    rows = conn.execute(text(
+        "SELECT id, team_id FROM brand_categories "
+        "WHERE brand_id IS NULL OR brand_id = ''"
+    )).mappings().all()
+    for row in rows:
+        brand_id = conn.execute(text(
+            "SELECT id FROM brands "
+            "WHERE team_id = :team_id AND deleted_at IS NULL "
+            "ORDER BY created_at ASC LIMIT 1"
+        ), {"team_id": row["team_id"] or ""}).scalar()
+        if not brand_id:
+            continue
+        conn.execute(text(
+            "UPDATE brand_categories SET brand_id = :brand_id WHERE id = :id"
+        ), {"brand_id": brand_id, "id": row["id"]})
+        done.append(f"brand_categories#{row['id']} -> brand {brand_id}")
+
+    if engine.dialect.name == "mysql":
+        indexes = _existing_indexes(conn, "brand_categories")
+        if "uq_brand_category_team_name" in indexes:
+            sql = "ALTER TABLE `brand_categories` DROP INDEX `uq_brand_category_team_name`"
+            conn.execute(text(sql))
+            done.append(sql)
+        if "uq_brand_category_brand_name" not in indexes:
+            sql = (
+                "ALTER TABLE `brand_categories` "
+                "ADD UNIQUE INDEX `uq_brand_category_brand_name` (`brand_id`, `name`)"
+            )
+            conn.execute(text(sql))
+            done.append(sql)
+    return done
+
+
 def upgrade() -> list[str]:
     """执行迁移，返回实际执行的语句列表（用于日志/幂等验证）。"""
     done: list[str] = []
+    added: set[tuple[str, str]] = set()
     with engine.begin() as conn:
         for table, column, ddl in COLUMNS:
             cols = _existing_columns(conn, table)
@@ -164,6 +232,38 @@ def upgrade() -> list[str]:
             sql = f"ALTER TABLE `{table}` ADD COLUMN `{column}` {ddl}"
             conn.execute(text(sql))
             done.append(sql)
+            added.add((table, column))
+
+        if engine.dialect.name == "mysql":
+            for table, column, ddl in COLUMN_TYPE_CHANGES:
+                current = _existing_column_type(conn, table, column)
+                if not current or "double" in current:
+                    continue
+                sql = f"ALTER TABLE `{table}` MODIFY COLUMN `{column}` {ddl}"
+                conn.execute(text(sql))
+                done.append(sql)
+
+        if ("answer_records", "positive_rate") in added:
+            sql = (
+                "UPDATE answer_records SET positive_rate = sentiment_score "
+                "WHERE positive_rate IS NULL AND sentiment_score IS NOT NULL"
+            )
+            conn.execute(text(sql))
+            done.append(sql)
+        if ("answer_records", "accuracy_rate") in added:
+            sql = (
+                "UPDATE answer_records SET accuracy_rate = ("
+                "SELECT am.accuracy_rate FROM answer_mentions am "
+                "WHERE am.answer_id = answer_records.id AND am.is_target = 1 "
+                "ORDER BY am.id DESC LIMIT 1"
+                ") WHERE accuracy_rate IS NULL AND EXISTS ("
+                "SELECT 1 FROM answer_mentions am "
+                "WHERE am.answer_id = answer_records.id AND am.is_target = 1 "
+                "AND am.accuracy_rate IS NOT NULL)"
+            )
+            conn.execute(text(sql))
+            done.append(sql)
+        done.extend(_migrate_brand_category_scope(conn))
         for table, name, column in INDEXES:
             if name in _existing_indexes(conn, table):
                 continue

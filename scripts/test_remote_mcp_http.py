@@ -1,0 +1,162 @@
+"""End-to-end test for the remote Streamable HTTP MCP endpoint."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import requests
+import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "backend"))
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def main() -> None:
+    api_port = free_port()
+    mcp_port = free_port()
+    raw_token = "abmcp_remote_test_token"
+    db_file = tempfile.NamedTemporaryFile(prefix="answerbit-mcp-", suffix=".db", delete=False)
+    db_file.close()
+    os.environ["DATABASE_URL"] = f"sqlite:///{db_file.name}"
+    os.environ["ANSWERBIT_BASE_URL"] = f"http://127.0.0.1:{api_port}"
+    os.environ["ANSWERBIT_TIMEOUT"] = "15"
+
+    from app import models as m  # noqa: E402
+    from app.database import Base, SessionLocal, engine  # noqa: E402
+
+    Base.metadata.create_all(engine)
+    with SessionLocal() as db:
+        admin = m.AdminUser(
+            id=1, username="admin", password_hash="test",
+            is_super=True, perms=[], enabled=True,
+        )
+        token_hash = hashlib.sha256(f"answerbit-mcp:{raw_token}".encode()).hexdigest()
+        token = m.McpToken(
+            id="mcp-test", admin_id=1, admin_name="admin", name="remote-test",
+            token_hash=token_hash, token_prefix=raw_token[:8],
+            token_plain=raw_token, enabled=True,
+        )
+        brand = m.Brand(
+            id="brand-test", team_id="team-test", brand_name="MCP Test Brand",
+            website=[], collect_platforms=[],
+        )
+        prompt = m.Prompt(
+            id="prompt-test", brand_id="brand-test",
+            query_str="MCP accuracy rate test",
+        )
+        answer = m.AnswerRecord(
+            id="answer-test", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP accuracy rate test", answer_text="MCP test answer",
+        )
+        db.add_all([admin, token, brand, prompt, answer])
+        db.commit()
+
+    from app.main import app  # noqa: E402
+    from mcp_server.remote_server import app as remote_mcp_app  # noqa: E402
+
+    api_server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=api_port, log_level="warning")
+    )
+    mcp_server = uvicorn.Server(
+        uvicorn.Config(remote_mcp_app, host="127.0.0.1", port=mcp_port, log_level="warning")
+    )
+    api_thread = threading.Thread(target=api_server.run, daemon=True)
+    mcp_thread = threading.Thread(target=mcp_server.run, daemon=True)
+    api_thread.start()
+    mcp_thread.start()
+    try:
+        for _ in range(50):
+            try:
+                if (
+                    requests.get(f"http://127.0.0.1:{api_port}/api/health", timeout=1).ok
+                    and requests.get(f"http://127.0.0.1:{mcp_port}/health", timeout=1).ok
+                ):
+                    break
+            except requests.RequestException:
+                pass
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("FastAPI test server did not start")
+
+        unauth = requests.get(f"http://127.0.0.1:{mcp_port}/mcp", timeout=5)
+        assert unauth.status_code == 401, unauth.text
+
+        async def exercise():
+            url = f"http://127.0.0.1:{mcp_port}/mcp"
+            async with streamablehttp_client(
+                url, headers={"Authorization": f"Bearer {raw_token}"},
+            ) as (read_stream, write_stream, _session_id):
+                async with ClientSession(read_stream, write_stream) as session:
+                    initialized = await session.initialize()
+                    assert initialized.serverInfo.name
+                    tools = await session.list_tools()
+                    names = {tool.name for tool in tools.tools}
+                    assert "answerbit_ping" in names
+                    assert "answerbit_metric_def_list" in names
+                    assert len(names) == 39
+                    result = await session.call_tool("answerbit_ping", {})
+                    text = " ".join(
+                        block.text for block in result.content if hasattr(block, "text")
+                    )
+                    assert not result.isError, text
+                    assert "admin" in text
+
+                    async def tool_json(name: str, arguments: dict) -> dict:
+                        response = await session.call_tool(name, arguments)
+                        payload = " ".join(
+                            block.text for block in response.content if hasattr(block, "text")
+                        )
+                        assert not response.isError, payload
+                        return json.loads(payload)
+
+                    before = await tool_json("answerbit_record_get", {
+                        "answer_id": "answer-test",
+                    })
+                    assert before["positive_rate"] is None
+                    assert before["accuracy_rate"] is None
+                    updated_record = await tool_json("answerbit_record_update", {
+                        "answer_id": "answer-test",
+                        "positive_rate": 82.555,
+                        "accuracy_rate": 87.555,
+                    })
+                    assert updated_record["positive_rate"] == 82.56
+                    assert updated_record["accuracy_rate"] == 87.56
+
+            return names
+
+        names = asyncio.run(exercise())
+
+        print(f"remote mcp http: OK ({len(names)} tools)")
+
+    finally:
+        api_server.should_exit = True
+        mcp_server.should_exit = True
+        api_thread.join(timeout=10)
+        mcp_thread.join(timeout=10)
+        try:
+            os.unlink(db_file.name)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

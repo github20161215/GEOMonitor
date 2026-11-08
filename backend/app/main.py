@@ -89,8 +89,6 @@ def on_startup():
         ensure_super_admin(db)
     finally:
         db.close()
-
-
 @app.get("/")
 def root(request: Request):
     prefix = request.scope.get("root_path", "").rstrip("/")

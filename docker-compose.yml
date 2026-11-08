@@ -52,6 +52,24 @@ services:
       - internal
       - frontend
 
+  geomonitor-mcp:
+    build:
+      context: .
+      dockerfile: mcp_server/Dockerfile
+    image: geomonitor-mcp:latest
+    container_name: geomonitor-mcp
+    restart: unless-stopped
+    environment:
+      ANSWERBIT_BASE_URL: http://geomonitor-api:8088
+      ANSWERBIT_TIMEOUT: "120"
+      TZ: Asia/Shanghai
+    depends_on:
+      geomonitor-api:
+        condition: service_healthy
+    networks:
+      - internal
+      - frontend
+
 networks:
   internal:
     name: geomonitor_internal

@@ -3,7 +3,7 @@
 规则
 ----
 - 只补「当天无任何采集记录」的平台日；有真实数据的日子一律不动；
-- 走 write_answer 统一入口，mentioned/rank/sentiment 推导与真实采集同口径；
+- 走 write_answer 统一入口，只补原始回答/信源，不生成提及/排名/情感打标；
 - 所有合成记录 surface="demo"，可单独查看/区分/清理：
     查看：/api/records?surface=demo
     清理：DELETE FROM answer_records WHERE surface='demo';
@@ -22,7 +22,7 @@ from app.timeutil import now_cn
 
 from . import metrics
 from . import models as m
-from .collector import RawAnswer, parse_mentions, write_answer
+from .collector import RawAnswer, write_answer
 from .database import SessionLocal
 
 # 合成回答模板：{b}=品牌 {c}=竞品。控制品牌出现位置即可控制 rank。
@@ -139,11 +139,7 @@ def backfill(days: int = 14, dry_run: bool = False) -> dict:
                     for rank_want in _records_for_day(target, n):
                         prompt = _pick_prompt(prompts)
                         text = _make_text(brand, comps, rank_want)
-                        raw = RawAnswer(
-                            answer_text=text,
-                            mentions=parse_mentions(text, brand, comps),
-                            citations=[],
-                        )
+                        raw = RawAnswer(answer_text=text, citations=[])
                         ts = day_start + timedelta(
                             hours=random.randint(9, 21), minutes=random.randint(0, 59)
                         )

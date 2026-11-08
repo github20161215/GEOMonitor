@@ -15,6 +15,7 @@ import random
 import re
 import subprocess
 import time
+from urllib.parse import urlparse
 
 try:  # 包内运行（python -m desktop.main）
     from .stream_capture import StreamCapture
@@ -29,8 +30,16 @@ DEFAULT_SELECTORS = {
     "send": "button[type=submit]",
     "answer": "main",
     "answer_candidates": [],
-    "cite": "a[href]",
+    "cite": "",
     "stop": "",
+    "share_trigger": (
+        'button:has-text("分享"), [role="button"]:has-text("分享"), '
+        '[aria-label*="分享"]'
+    ),
+    "share_copy": (
+        'button:has-text("复制链接"), [role="menuitem"]:has-text("复制链接"), '
+        'button:has-text("复制分享链接"), [role="menuitem"]:has-text("复制分享链接")'
+    ),
     # 等待参数（与服务端 collector_browser.py 同名同义，0 表示用默认行为）
     "min_wait_secs": 0,
     "stable_secs": 0,
@@ -77,6 +86,7 @@ PLATFORM_SELECTORS = {
             '[data-testid="receive_message"] [class*="md-box-root"]',
             '[data-testid="receive_message"] [data-testid="message_text_content"]',
         ],
+        "cite": '[data-testid="receive_message"] a[href]',
         # 生成中才可见的停止按钮；:visible 让常驻隐藏节点不参与计数
         "stop": '[data-testid="chat_input_local_break_button"]:visible',
         "min_wait_secs": 12,
@@ -100,6 +110,7 @@ PLATFORM_SELECTORS = {
             ".ds-markdown",
             "[class*='ds-assistant-message-main-content']",
         ],
+        "cite": ".ds-assistant-message-main-content a[href], .ds-markdown a[href]",
         "min_wait_secs": 20,
         "stable_secs": 10,
         "min_answer_chars": 300,
@@ -125,6 +136,8 @@ PLATFORM_SELECTORS = {
             '[data-testid="login-submit"]'
         ),
         "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
+        # Kimi 暂无稳定的回答区引用选择器：保持为空，不抓全页；信源仅靠网络流补充
+        "cite": "",
         # 思考区先输出且会短暂稳定：流结束前不能只靠 2.5 秒 DOM 判稳
         "min_wait_secs": 12,
         "stable_secs": 8,
@@ -400,6 +413,7 @@ class LocalCollector:
         self.last_complete = True          # 本轮回答是否确认生成完成（不是等超时截断）
         self.last_stream_answer = ""       # 网络流解析出的正文（DOM 为空时的兜底）
         self.last_stream_links: list[str] = []  # 网络流解析出的引用（补充 DOM）
+        self.last_share_url = ""            # 本轮回答的平台分享/会话链接
         self.last_completion_source = "dom"  # stream | dom | timeout
         self.last_stream_summary: list[dict] = []
         self._captcha_grace_used = False   # 每条提问只给一次人工过码窗口
@@ -1050,6 +1064,7 @@ class LocalCollector:
         self.last_complete = True
         self.last_stream_answer = ""
         self.last_stream_links = []
+        self.last_share_url = ""
         self.last_completion_source = "dom"
         self.last_stream_summary = []
         self._captcha_grace_used = False
@@ -1129,6 +1144,7 @@ class LocalCollector:
                 if added:
                     links = links + added
                     self.log(f"补充网络流引用 {len(added)} 条")
+            self.last_share_url = self._extract_share_url(page, sel, target_url, (cfg.get("code") or ""))
             return answer, links
         except Exception as exc:
             if capture is not None:
@@ -1190,7 +1206,15 @@ class LocalCollector:
                 (summary or {}).get("content_type") or "",
             )
             if parsed.errors:
-                self.log(f"网络流解析告警：{'；'.join(parsed.errors[:2])}")
+                detail = ""
+                if self.last_stream_summary:
+                    last = self.last_stream_summary[-1] or {}
+                    detail = (
+                        f"（{last.get('url') or '?'} · "
+                        f"{last.get('body_bytes') or 0}B · "
+                        f"payloads={parsed.meta.get('payloads', '?')}）"
+                    )
+                self.log(f"网络流解析告警{detail}：{'；'.join(parsed.errors[:2])}")
             if not parsed.ok:
                 return False
             self.last_stream_answer = parsed.text
@@ -1696,9 +1720,6 @@ class LocalCollector:
                 page, cfg, self.selectors_for(cfg), "", PageInitTimeout("千问页面初始化超时"),
                 started, "page_ready",
             )
-            shot = os.path.join(diag, "screenshot.png") if diag else ""
-            if shot and not os.path.isfile(shot):
-                shot = ""
             msg = f"千问页面初始化超时（已导航重试 {max_retries} 次，当前 URL：{final_url or '-'}）"
             if diag:
                 msg += f"；诊断包：{diag}"
@@ -1710,7 +1731,7 @@ class LocalCollector:
                     pass
             self.log(
                 f"[{code}] 千问页面初始化超时；最终 URL：{final_url or '-'}；"
-                f"截图：{shot or '未生成'}；诊断包：{diag or '保存失败'}"
+                f"诊断包：{diag or '保存失败'}"
             )
             raise exc
         info["initial_url"] = initial_url
@@ -2243,7 +2264,7 @@ class LocalCollector:
 
     def _save_failure_bundle(self, page, cfg: dict, sel: dict, query: str,
                              exc: Exception, started: float, phase: str) -> str:
-        """失败现场：截图 + HTML + meta.json + body 文本，便于远程定位。"""
+        """失败现场：HTML + meta.json + body 文本，便于远程定位（不采集截图）。"""
         try:
             code = re.sub(r"[^A-Za-z0-9_-]", "_", cfg.get("code") or "platform") or "platform"
             stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -2289,10 +2310,6 @@ class LocalCollector:
             except Exception as err:  # noqa: BLE001
                 meta["selector_counts"] = {"error": str(err)[:200]}
             try:
-                page.screenshot(path=os.path.join(folder, "screenshot.png"), timeout=10000)
-            except Exception as err:  # noqa: BLE001
-                meta["screenshot_error"] = str(err)[:200]
-            try:
                 with open(os.path.join(folder, "page.html"), "w", encoding="utf-8") as f:
                     f.write(page.content())
             except Exception as err:  # noqa: BLE001
@@ -2327,13 +2344,6 @@ class LocalCollector:
                 pass
         if sel.get("cite_expand"):
             links += self._expand_citations(page)
-        try:
-            links += page.evaluate(
-                """() => Array.from(document.querySelectorAll('a[href]'))
-                    .map(a => a.href).filter(h => h.startsWith('http'))"""
-            )
-        except Exception:  # noqa: BLE001
-            pass
         out, seen = [], set()
         for url in links:
             key = url.split("#")[0]
@@ -2342,6 +2352,150 @@ class LocalCollector:
             seen.add(key)
             out.append(url)
         return out[:200]
+
+    @staticmethod
+    def _valid_share_url(value: str, platform_code: str = "") -> str:
+        value = (value or "").strip()
+        if len(value) > 1000 or not re.match(r"https?://", value, re.I):
+            return ""
+        try:
+            parsed = urlparse(value)
+            if not parsed.hostname:
+                return ""
+            host = (parsed.hostname or "").lower()
+            path = parsed.path or ""
+            if re.search(r"/share/", path, re.I):
+                return value
+            if (platform_code or "").lower() == "doubao" or host.endswith("doubao.com"):
+                if re.search(r"/thread/", path, re.I):
+                    return value
+            return ""
+        except ValueError:
+            return ""
+
+    @staticmethod
+    def _clipboard_text(page, timeout_ms: int = 1500) -> str:
+        """读取剪贴板文本；必须带超时。
+
+        headful Chrome 未授权剪贴板时会弹权限请求，``readText()`` 的 Promise 一直
+        pending；Playwright 的 ``page.evaluate`` 本身没有超时，采集线程会永久卡死。
+        JS 侧用 Promise.race 兜底，拿不到就当空字符串，分享链接退回弹窗/DOM 提取。
+        """
+        try:
+            return str(page.evaluate(
+                """async (timeout) => {
+                    try {
+                        if (!navigator.clipboard || !navigator.clipboard.readText) return "";
+                        const read = Promise.resolve(navigator.clipboard.readText())
+                            .then(v => (typeof v === "string" ? v : ""))
+                            .catch(() => "");
+                        return await Promise.race([
+                            read,
+                            new Promise(resolve => setTimeout(() => resolve(""), timeout)),
+                        ]);
+                    } catch (e) { return ""; }
+                }""",
+                int(timeout_ms),
+            ) or "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _extract_share_url(self, page, sel: dict, target_url: str = "", platform_code: str = "") -> str:
+        """提取本轮回答分享链接；优先复制按钮，其次分享弹窗，最后会话页地址。"""
+        trigger_sel = (sel.get("share_trigger") or "").strip()
+        copy_sel = (sel.get("share_copy") or "").strip()
+        clicked = False
+        # 先授权再读剪贴板：未授权时 headful Chrome 会弹权限框并让 readText 一直挂起。
+        try:
+            origin = urlparse(page.url)
+            if origin.scheme in ("http", "https") and origin.netloc:
+                page.context.grant_permissions(
+                    ["clipboard-read", "clipboard-write"],
+                    origin=f"{origin.scheme}://{origin.netloc}",
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        before = self._clipboard_text(page)
+        if trigger_sel:
+            try:
+                triggers = page.locator(trigger_sel)
+                for i in range(triggers.count() - 1, -1, -1):
+                    item = triggers.nth(i)
+                    if item.is_visible():
+                        item.click(timeout=3000)
+                        clicked = True
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+        if clicked:
+            page.wait_for_timeout(500)
+            if copy_sel:
+                try:
+                    copies = page.locator(copy_sel)
+                    for i in range(copies.count() - 1, -1, -1):
+                        item = copies.nth(i)
+                        if item.is_visible():
+                            item.click(timeout=3000)
+                            page.wait_for_timeout(600)
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+            after = self._clipboard_text(page)
+            candidate = self._valid_share_url(after, platform_code)
+            if candidate and after != before:
+                self._close_share_overlay(page)
+                return candidate
+            try:
+                candidate = self._valid_share_url(page.evaluate(
+                    """() => {
+                        const visible = el => {
+                            const r = el.getBoundingClientRect();
+                            const cs = getComputedStyle(el);
+                            return r.width > 0 && r.height > 0
+                                && cs.display !== 'none' && cs.visibility !== 'hidden';
+                        };
+                        const roots = Array.from(document.querySelectorAll(
+                            '[role="dialog"], [role="menu"], [class*="share"], [class*="modal"], [class*="dialog"]'
+                        )).filter(visible).slice(-10);
+                        const values = [];
+                        for (const root of roots) {
+                            for (const a of root.querySelectorAll('a[href]')) {
+                                if (visible(a)) values.push(a.href);
+                            }
+                            for (const el of root.querySelectorAll('input[value], textarea')) {
+                                if (visible(el) && el.value) values.push(el.value);
+                            }
+                            for (const el of root.querySelectorAll('[data-clipboard-text], [data-url]')) {
+                                const value = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url');
+                                if (value) values.push(value);
+                            }
+                            const text = (root.innerText || '').replace(/\\s+/g, ' ');
+                            values.push(...(text.match(/https?:\\/\\/[^\\s\"'<>]+/g) || []));
+                        }
+                        return values.find(v => /^https?:\\/\\//i.test(v)
+                            && /(share|thread)/i.test(v)) || '';
+                    }"""
+                ), platform_code)
+            except Exception:  # noqa: BLE001
+                candidate = ""
+            self._close_share_overlay(page)
+            if candidate:
+                return candidate
+        try:
+            current = self._valid_share_url(page.url, platform_code)
+            target = self._valid_share_url(target_url, platform_code)
+            if current and current.split("#", 1)[0] != target.split("#", 1)[0]:
+                return current
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    @staticmethod
+    def _close_share_overlay(page) -> None:
+        try:
+            page.keyboard.press("Escape")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _expand_citations(self, page) -> list[str]:
         """展开「共参考 N 篇资料」面板并 hover 来源卡，触发引用链接渲染（千问）。"""
@@ -2364,8 +2518,24 @@ class LocalCollector:
             pass
         try:
             return page.evaluate(
-                """() => Array.from(document.querySelectorAll('a[href]'))
-                    .map(a => a.href).filter(h => h.startsWith('http'))"""
+                """() => {
+                    const visible = el => {
+                        const r = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0
+                            && cs.display !== 'none' && cs.visibility !== 'hidden';
+                    };
+                    const roots = Array.from(document.querySelectorAll(
+                        '[role="dialog"], [class*="reference"], [class*="cite"], [class*="source-panel"], [class*="link-title"]'
+                    )).filter(visible).slice(-20);
+                    const out = [];
+                    for (const root of roots) {
+                        for (const a of root.querySelectorAll('a[href]')) {
+                            if (a.href.startsWith('http')) out.push(a.href);
+                        }
+                    }
+                    return out;
+                }"""
             )
         except Exception:  # noqa: BLE001
             return []

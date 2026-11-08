@@ -7,9 +7,8 @@
   都支持这套协议；不兼容的平台在 `execution_config.mode` 里改写请求体即可。
 - 接口地址 / API Key / 参数全部来自 `brand_platform_configs.execution_config`，
   即后台「设置 → AI 采集设置」里填的内容，不需要改代码。
-- 本适配器只负责"拿到一段原始回答 + 引用"，品牌命中判定统一交给
-  `collector.parse_mentions()`，写库统一交给 `collector.write_answer()`，
-  保证与 demo / 浏览器模拟两条通道口径一致、双源自洽。
+- 本适配器只负责拿到原始回答、引用和分享链接；写库统一交给
+  `collector.write_answer()`（采集链路默认 analyze=False，只存 5 项）。
 
 配置示例（qwen）
 ----------------
@@ -30,6 +29,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 
 from . import models as m
 from .collector import (
@@ -38,7 +38,6 @@ from .collector import (
     Citation,
     PlatformAdapter,
     RawAnswer,
-    parse_mentions,
     register_adapter,
 )
 
@@ -50,6 +49,10 @@ DEFAULT_SYSTEM = (
 )
 
 URL_RE = re.compile(r"https?://[^\s)\]，。；、\"'<>]+")
+_SHARE_KEYS = (
+    "share_url", "share_link", "conversation_url", "conversation_link",
+    "thread_url", "thread_link", "chat_url", "chat_link",
+)
 
 # 读超时默认 180s：推理型模型（kimi-k2.6 / deepseek-reasoner 等）单次生成
 # 常超过 90s，非流式请求会整段无数据直接踩超时（实测 kimi 92s / 3600 字）。
@@ -100,16 +103,15 @@ class HTTPChatAdapter(PlatformAdapter):
     def fetch_answer(self, prompt: m.Prompt, brand: m.Brand, competitors: list[m.Competitor]) -> RawAnswer:
         body = self._build_body(prompt)
         data = self._post(body)
-        text, structured_citations = self._extract(data)
+        text, structured_citations, share_url = self._extract(data)
         if not text:
             raise RuntimeError("接口返回为空，请检查模型名与参数")
 
-        citations = self._citations(text, structured_citations)
-        mentions = parse_mentions(text, brand, competitors)
+        citations = self._citations(text, structured_citations, exclude={share_url})
         return RawAnswer(
             answer_text=text,
-            mentions=mentions,
             citations=citations,
+            share_url=share_url,
         )
 
     # ---- 请求 ----
@@ -212,6 +214,9 @@ class HTTPChatAdapter(PlatformAdapter):
                 raise RuntimeError(f"接口报错: {str(chunk['error'].get('message', ''))[:200]}")
             if chunk.get("usage"):
                 usage = chunk["usage"]
+            share_url = _find_share_url(chunk, self.platform_code)
+            if share_url and not extra.get("_share_url"):
+                extra["_share_url"] = [share_url]
             for key in _CITATION_KEYS:
                 val = chunk.get(key)
                 if isinstance(val, list):
@@ -240,7 +245,7 @@ class HTTPChatAdapter(PlatformAdapter):
         return out
 
     # ---- 响应解析 ----
-    def _extract(self, data: dict) -> tuple[str, list[dict]]:
+    def _extract(self, data: dict) -> tuple[str, list[dict], str]:
         """兼容三种常见返回：OpenAI choices / 通用 output 文本 / 错误体。"""
         if isinstance(data.get("error"), dict):
             raise RuntimeError(f"接口报错: {data['error'].get('message', '')[:200]}")
@@ -281,13 +286,17 @@ class HTTPChatAdapter(PlatformAdapter):
                         title = item.get("title") or item.get("name") or ""
                         if url:
                             structured.append({"url": url, "title": title})
-        return (text or "").strip(), structured
+        text = (text or "").strip()
+        return text, structured, _find_share_url(data, self.platform_code) or _find_share_url_in_text(text, self.platform_code)
 
-    def _citations(self, text: str, structured: list[dict]) -> list[Citation]:
+    def _citations(self, text: str, structured: list[dict], exclude: set[str] | None = None) -> list[Citation]:
+        excluded = {x for x in (exclude or set()) if x}
         seen: set[str] = set()
         out: list[Citation] = []
         for item in structured:
             url = item.get("url", "")
+            if url in excluded:
+                continue
             domain = _domain(url)
             if not domain or domain in seen:
                 continue
@@ -296,6 +305,8 @@ class HTTPChatAdapter(PlatformAdapter):
             if len(out) >= MAX_CITATIONS:
                 return out
         for url in URL_RE.findall(text):
+            if url in excluded:
+                continue
             domain = _domain(url)
             if not domain or domain in seen:
                 continue
@@ -310,6 +321,63 @@ def _domain(url: str) -> str:
     m = re.match(r"https?://([^/]+)", url or "")
     host = m.group(1).lower() if m else ""
     return host[4:] if host.startswith("www.") else host
+
+
+def _is_share_url(url: str, platform_code: str = "") -> bool:
+    """只接受公开分享链接：通用 /share/；豆包额外接受 /thread/。私有会话地址拒绝。"""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    if not parsed.hostname or parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if re.search(r"/share/", path, re.I):
+        return True
+    if (platform_code or "").lower() == "doubao" or host.endswith("doubao.com"):
+        return bool(re.search(r"/thread/", path, re.I))
+    return False
+
+
+def _find_share_url(value, platform_code: str = "") -> str:
+    """从 OpenAI 兼容接口的响应 JSON 中提取公开分享链接（/share/；豆包 /thread/）。"""
+    if isinstance(value, dict):
+        for key in _SHARE_KEYS:
+            candidate = value.get(key)
+            if isinstance(candidate, str):
+                candidate = candidate.strip()
+                if _is_share_url(candidate, platform_code):
+                    return candidate[:1000]
+            elif isinstance(candidate, dict):
+                for url_key in ("url", "link", "href"):
+                    nested = candidate.get(url_key)
+                    if isinstance(nested, str) and _is_share_url(nested, platform_code):
+                        return nested.strip()[:1000]
+        for key, child in value.items():
+            low = str(key or "").lower()
+            if any(token in low for token in ("share", "conversation", "thread", "chat")):
+                found = _find_share_url(child, platform_code)
+                if found:
+                    return found
+        for child in value.values():
+            found = _find_share_url(child, platform_code)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = _find_share_url(child, platform_code)
+            if found:
+                return found
+    return ""
+
+
+def _find_share_url_in_text(text: str, platform_code: str = "") -> str:
+    """正文中只把公开分享链接（/share/；豆包 /thread/）当分享链接。"""
+    for url in URL_RE.findall(text or ""):
+        if _is_share_url(url, platform_code):
+            return url[:1000]
+    return ""
 
 
 register_adapter(HTTPChatAdapter)
