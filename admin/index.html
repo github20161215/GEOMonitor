@@ -114,6 +114,10 @@
     /* 固定列宽 + 单行省略（如概览「引用文章排行」，避免长标题挤变形） */
     .tbl-ellip table { table-layout: fixed; }
     .tbl-ellip th, .tbl-ellip td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rec-query-cell { display: flex; align-items: flex-start; gap: 2px; width: 260px; max-width: 260px; min-width: 0; }
+    .rec-query-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rec-head-avg { margin-bottom: 2px; color: var(--blue); font-size: 10px; font-weight: 700; line-height: 1.2; }
+    .rec-head-label { line-height: 1.2; }
     .tag { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #f1f5f9; color: #475569; margin-right: 4px; }
     .tag.blue { background: var(--blue-soft); color: var(--blue); }
     .tag.green { background: #e9f9ef; color: var(--green); }
@@ -2220,14 +2224,21 @@ async function renderRecords() {
   const rateCell = (v) => (v == null || v === "")
     ? '<span style="color:#94a3b8">—</span>'
     : `<span style="color:#2563eb;font-weight:600">${Number(v).toFixed(2)}%</span>`;
+  const av = d.averages || {};
+  const avgHead = (value, label, percent = false) => {
+    const shown = value == null ? "—" : `${Number(value).toFixed(2)}${percent ? "%" : ""}`;
+    const title = `当前筛选条件下 ${d.total} 条样本的平均值`;
+    return `<div class="rec-head-avg" title="${title}">${shown}</div><div class="rec-head-label">${label}</div>`;
+  };
   const rows = d.list.map(r => [
     `<span style="font-size:11px;color:#64748b;cursor:pointer;font-family:ui-monospace,monospace" title="点击复制问答 ID" onclick="copyRecordId('${r.id}')">${esc(r.id)}</span>`,
-    (r.share_url
-      ? `<span class="tag" style="background:#f5f3ff;color:#7c3aed;border:1px solid #ddd6fe;margin-right:6px" title="手动登记的分享链接">分享</span>`
-      : "") +
-    (r.prompt_id
-      ? `<span style="cursor:pointer;color:#2563eb;text-decoration:underline;text-underline-offset:2px" title="查看该提问在内容管理里的关联文章" onclick="goQueryArticles('${r.prompt_id}')">${r.query_str ? esc(r.query_str) : '<span style="color:#94a3b8">待采集正文…</span>'}</span>`
-      : (r.query_str ? esc(r.query_str) : '<span style="color:#94a3b8">待采集正文…</span>')),
+    `<div class="rec-query-cell">${
+      r.share_url
+        ? `<span class="tag" style="flex:none;background:#f5f3ff;color:#7c3aed;border:1px solid #ddd6fe;margin-right:2px" title="手动登记的分享链接">分享</span>`
+        : ""
+    }<span class="rec-query-text"${r.query_str ? ` title="${esc(r.query_str)}"` : ""}${r.prompt_id
+      ? ` style="cursor:pointer;color:#2563eb;text-decoration:underline;text-underline-offset:2px" onclick="goQueryArticles('${r.prompt_id}')"`
+      : ""}>${r.query_str ? esc(r.query_str) : '<span style="color:#94a3b8">待采集正文…</span>'}</span></div>`,
     recPlatTag(r.platform_code) + (stubAnswerInfo(r)
       ? `<span class="tag" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;margin-left:6px" title="${stubAnswerInfo(r).truncated ? "采集器未确认生成完成，正文可能被截断；下次连接分享会自动补采" : "回答正文过短，疑似只抓到搜索引导文案（采集时 AI 还在思考阶段），建议删除后重新补采"}">⚠ ${stubAnswerInfo(r).truncated ? "截断" : "不全"}</span>`
       : ""),
@@ -2275,7 +2286,14 @@ async function renderRecords() {
           style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
         ${(f.prompt_id || f.platform || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
       </div>
-      ${table(["ID", "提问", "平台", "提及", "排名", "正面情况", "准确", "采集时间", "操作"], rows, "暂无数据", null, true)}
+      ${table([
+        "ID", "提问", "平台",
+        avgHead(av.mention_rate, "提及", true),
+        avgHead(av.avg_rank, "排名"),
+        avgHead(av.positive_rate, "正面情况", true),
+        avgHead(av.accuracy_rate, "准确", true),
+        "采集时间", "操作",
+      ], rows, "暂无数据", null, true)}
       <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
         <span style="font-size:12px;color:#64748b;margin-right:auto">第 ${page} / ${total} 页 · 共 ${d.total} 条 · 每页 ${PS} 条</span>
         <button class="btn" ${page <= 1 ? "disabled" : ""} onclick="gotoRecordsPage(${page - 1})">上一页</button>

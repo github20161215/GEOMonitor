@@ -1648,6 +1648,7 @@ def records(
         except ValueError:
             pass
     total = q.count()
+    averages = metrics.record_filter_averages(q, sample_count=total)
     items = (
         q.order_by(m.AnswerRecord.collected_at.desc())
         .offset((page - 1) * page_size)
@@ -1661,7 +1662,13 @@ def records(
             row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all()
         ]
         result.append(data)
-    return {"list": result, "total": total, "page": page, "page_size": page_size}
+    return {
+        "list": result,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "averages": averages,
+    }
 
 
 @router.get("/records/{answer_id}")

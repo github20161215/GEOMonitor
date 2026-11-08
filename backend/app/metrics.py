@@ -244,6 +244,34 @@ def brand_metrics(db: Session, brand_id: str, **f) -> Metric:
     return mention_stats(db, brand_id, **f)
 
 
+def record_filter_averages(q: Query, sample_count: int | None = None) -> dict:
+    """回答记录列表表头平均值：所有分母均为当前筛选后的总样本数。"""
+    total = int(sample_count if sample_count is not None else q.count())
+    if total <= 0:
+        return {
+            "sample_count": 0,
+            "mention_rate": 0.0,
+            "avg_rank": 0.0,
+            "positive_rate": 0.0,
+            "accuracy_rate": 0.0,
+        }
+
+    mention_sum, rank_sum, positive_sum, accuracy_sum = q.with_entities(
+        func.coalesce(func.sum(case((m.AnswerRecord.mentioned.is_(True), 1), else_=0)), 0),
+        func.coalesce(func.sum(func.coalesce(m.AnswerRecord.rank, 0)), 0),
+        func.coalesce(func.sum(func.coalesce(m.AnswerRecord.positive_rate, 0)), 0),
+        func.coalesce(func.sum(func.coalesce(m.AnswerRecord.accuracy_rate, 0)), 0),
+    ).one()
+
+    return {
+        "sample_count": total,
+        "mention_rate": round(float(mention_sum or 0) / total * 100, 2),
+        "avg_rank": round(float(rank_sum or 0) / total, 2),
+        "positive_rate": round(float(positive_sum or 0) / total, 2),
+        "accuracy_rate": round(float(accuracy_sum or 0) / total, 2),
+    }
+
+
 def consistency_audit(db: Session, brand_id: str) -> dict:
     """核对两个数据源是否自洽，并对不一致给出结论。
 
