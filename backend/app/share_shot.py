@@ -35,6 +35,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
     text_len = 0
     page_text = ""
     page_links: list[str] = []
+    source_toggle_clicked = False
     started = time.time()
     try:
         from playwright.sync_api import sync_playwright
@@ -73,6 +74,33 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                     page.wait_for_timeout(400)
                 except Exception:  # noqa: BLE001 滚动失败不影响截图
                     pass
+                # DeepSeek 等分享页用“N 个网页 / N 篇资料”折叠信源；先点击展开，
+                # 否则 DOM 往往只暴露回答正文中直接引用的少量链接。
+                try:
+                    source_toggle_clicked = bool(page.evaluate(
+                        """() => {
+                          const re = /(?:\\d+\\s*(?:个网页|篇资料|个来源|条来源|网页))/i;
+                          const nodes = [...document.querySelectorAll(
+                            'button,a,span,[role="button"]'
+                          )].filter(e => {
+                            const text = (e.textContent || '').trim();
+                            return e.children.length === 0 && re.test(text) &&
+                              !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+                          });
+                          const el = nodes[nodes.length - 1];
+                          if (!el) return false;
+                          el.click();
+                          return true;
+                        }"""
+                    ))
+                    if source_toggle_clicked:
+                        page.wait_for_timeout(2800)
+                        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                        page.wait_for_timeout(700)
+                        page.evaluate("window.scrollTo(0, 0)")
+                        page.wait_for_timeout(400)
+                except Exception:  # noqa: BLE001
+                    source_toggle_clicked = False
                 # 内层滚动容器 SPA（豆包/千问等分享页）：full_page 对内层滚动不生效，
                 # 截出来只有 1000 高视口。先找出滚动容器，把视口撑到内容高度，
                 # 再逐容器滚到底（触发懒加载）回顶，然后整页截图。
@@ -115,11 +143,13 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
             tmp_path.unlink(missing_ok=True)
             return {"ok": False, "bytes": 0, "text_len": text_len,
                     "reason": f"截图无效（{size}B / 正文采样 {text_len} 字，疑似拦截页或空白页）",
-                    "text": page_text, "links": page_links}
+                    "text": page_text, "links": page_links,
+                    "source_toggle_clicked": source_toggle_clicked}
         os.replace(tmp_path, out_path)
         return {"ok": True, "bytes": size, "text_len": text_len, "reason": "",
                 "elapsed_ms": int((time.time() - started) * 1000),
-                "text": page_text, "links": page_links}
+                "text": page_text, "links": page_links,
+                "source_toggle_clicked": source_toggle_clicked}
     except Exception as exc:  # noqa: BLE001 尽力而为：失败时保持原缩略图状态
         try:
             tmp_path.unlink(missing_ok=True)
@@ -128,4 +158,5 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
         log.warning("share screenshot failed %s: %s", url, exc)
         return {"ok": False, "bytes": 0, "text_len": text_len,
                 "reason": f"{type(exc).__name__}: {exc}",
-                "text": page_text, "links": page_links}
+                "text": page_text, "links": page_links,
+                "source_toggle_clicked": source_toggle_clicked}

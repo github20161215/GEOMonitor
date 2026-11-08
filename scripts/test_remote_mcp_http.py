@@ -106,6 +106,8 @@ def main() -> None:
             if "keep-citations" in url
             else [f"https://source.example/article/{i}" for i in range(1, 13)]
         )
+        if "deepseek.com" in url and "keep-citations" not in url:
+            links.append("https://fe-static.deepseek.com/should-not-be-citation.js")
         return {
             "ok": True, "bytes": 4000, "text_len": 120,
             "text": "用户提问：测试问题\nAI回答：这是分享页采集到的有效正文。" * 3,

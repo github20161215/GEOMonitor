@@ -1364,6 +1364,8 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             if not brand:
                 raise HTTPException(404, "记录所属品牌不存在")
             platform_code = payload.platform_code.strip() or (rec.platform_code or "")
+            if platform_code in ("", "manual", "share"):
+                platform_code = platform_from_url(url) or platform_code
         else:
             url = (payload.share_url or "").strip()
             prompt_id = (payload.prompt_id or "").strip()
@@ -1413,6 +1415,13 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         citations = []
         seen = set()
         share_host = (urlparse(url).hostname or "").lower()
+        platform_roots = {
+            "deepseek": ("deepseek.com",),
+            "doubao": ("doubao.com", "bytedance.com", "zijieapi.com", "byteimg.com", "volccdn.com"),
+            "kimi": ("kimi.com", "moonshot.cn"),
+            "qwen": ("qianwen.com", "qianwen.my.cn", "aliyuncs.com", "alicdn.com"),
+            "yuanbao": ("yuanbao.tencent.com", "tencent.com", "qq.com"),
+        }.get(platform_code, ())
         for link in shot.get("links") or []:
             link = str(link or "").strip()
             try:
@@ -1422,7 +1431,11 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             if parsed.scheme not in ("http", "https"):
                 continue
             host = (parsed.hostname or "").lower()
-            if not host or host == share_host or link == url:
+            is_platform_host = (
+                host == share_host
+                or any(host == root or host.endswith("." + root) for root in platform_roots)
+            )
+            if not host or is_platform_host or link == url:
                 continue
             key = link.split("#", 1)[0]
             if key in seen:
@@ -1489,6 +1502,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             "citations_replaced": citations_replaced,
             "is_complete": bool(rec.is_complete),
             "screenshot_ok": screenshot_ok,
+            "source_toggle_clicked": bool(shot.get("source_toggle_clicked")),
             "screenshot_error": "" if screenshot_ok else (shot.get("reason") or ""),
         }
 
