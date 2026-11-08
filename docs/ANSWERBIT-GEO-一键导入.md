@@ -3,7 +3,7 @@
 > **怎么用**：把本文件拖进 AI 助手对话框，说一句「按这个文件安装」，助手会按第 1–4 步落盘并验证。
 > **适用**：DeepSeek Harness（DSH）桌面端 · Windows（macOS / Linux 只需换掉路径分隔符）
 > **版本**：2026-11-07 · 远程版（Streamable HTTP）
-> **安装内容**：1 个技能（`answerbit-geo`）+ 1 个远程 MCP 服务（`answerbit-geo`，40 个工具）
+> **安装内容**：1 个技能（`answerbit-geo`）+ 1 个远程 MCP 服务（`answerbit-geo`，41 个工具）
 > **替代**：早先的「本地 stdio 版」安装包（不再需要 Python 与仓库脚本；旧模式保留在附录 C）
 
 ---
@@ -103,7 +103,7 @@ curl -i https://geo.zs-sy.com/mcp
 
 验收话术（可直接回给用户）：
 
-> 安装完成：技能 `answerbit-geo` 已落到 `~\.dsh\skills\answerbit-geo\SKILL.md`；远程 MCP `answerbit-geo`（`https://geo.zs-sy.com/mcp`，streamable-http）已注册并连通，40 个工具可用，`ping` 返回管理员「XXX」，可用模块按实际权限返回。
+> 安装完成：技能 `answerbit-geo` 已落到 `~\.dsh\skills\answerbit-geo\SKILL.md`；远程 MCP `answerbit-geo`（`https://geo.zs-sy.com/mcp`，streamable-http）已注册并连通，41 个工具可用，`ping` 返回管理员「XXX」，可用模块按实际权限返回。
 
 ---
 
@@ -157,7 +157,7 @@ user-invocable: true
 # AnswerBit GEO 操作技能
 
 本技能把 DeepSeek Harness 接到 AnswerBit GEO 的**远程 MCP 服务**（Streamable HTTP：
-`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，40 个工具），不需要本机 Python 进程。
+`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，41 个工具），不需要本机 Python 进程。
 MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / 回答记录 / AI判定 / 核验标准 / 商品卡**。
 
 > **工具名**：本技能里的工具名是简写，实际调用要带 MCP 前缀，形如
@@ -267,6 +267,10 @@ MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / �
     同样可直接补填/修改。
   - `positive_rate`（正面情况）和 `accuracy_rate`（准确）：均为 0~100 的百分率，
     数据库类型为 `DOUBLE`，`NULL` 表示未判定；服务端保留两位小数。
+- AI 判定写入：`answerbit_record_judgement_update(answer_id, judgement)` —— 原子写入
+  `mention_rate / positive_rate / accuracy_rate / positive_reason / negative_quotes /
+  accuracy_reason / inaccurate_items`，完整结果保存到 `answer_records.ai_judgement`
+  JSON，并同步更新列表使用的数值字段。
   - 改动前先 `record_get` 拿现值给用户确认。
 - 删除：`answerbit_record_delete(answer_id)` —— **高风险**，会一并删除该回答的
   品牌提及、引用信源与商品卡快照（含本地截图文件）并重算品牌指标；删除前必须向用户说明
@@ -480,7 +484,7 @@ MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / �
 
 ## 附录 D：来源与维护
 
-- 服务端实现：`mcp_server/remote_server.py`（Streamable HTTP + 令牌中间件）、`mcp_server/answerbit_mcp.py`（40 个工具定义）、`mcp_server/Dockerfile`
+- 服务端实现：`mcp_server/remote_server.py`（Streamable HTTP + 令牌中间件）、`mcp_server/answerbit_mcp.py`（41 个工具定义）、`mcp_server/Dockerfile`
 - 部署：`docker-compose.yml` 的 `geomonitor-mcp` 服务（容器内 8091）、`deploy/geo.zs-sy.com.conf` 的 `location = /mcp` 与 `/mcp/`
 - 接口文档：`文档/MCP接入说明.md`、`mcp_server/README.md`
 - 技能源文件：`skills/answerbit-geo/SKILL.md`（与附录 A 一致）

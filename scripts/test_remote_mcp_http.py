@@ -157,7 +157,8 @@ def main() -> None:
                     assert "answerbit_ping" in names
                     assert "answerbit_metric_def_list" in names
                     assert "answerbit_record_share_collect" in names
-                    assert len(names) == 40
+                    assert "answerbit_record_judgement_update" in names
+                    assert len(names) == 41
                     result = await session.call_tool("answerbit_ping", {})
                     text = " ".join(
                         block.text for block in result.content if hasattr(block, "text")
@@ -185,6 +186,28 @@ def main() -> None:
                     })
                     assert updated_record["positive_rate"] == 82.56
                     assert updated_record["accuracy_rate"] == 87.56
+
+                    judged = await tool_json("answerbit_record_judgement_update", {
+                        "answer_id": "answer-test",
+                        "judgement": {
+                            "mention_rate": 1,
+                            "positive_rate": 100,
+                            "accuracy_rate": 66.6,
+                            "positive_reason": "the brand is recommended first",
+                            "negative_quotes": ["slow support"],
+                            "accuracy_reason": "one claim is unverified",
+                            "inaccurate_items": [{
+                                "quote": "wrong market share",
+                                "reason": "does not match the knowledge base",
+                            }],
+                        },
+                    })
+                    judged_record = judged["record"]
+                    assert judged_record["ai_judgement"]["mention_rate"] == 1
+                    assert judged_record["positive_rate"] == 100.0
+                    assert judged_record["accuracy_rate"] == 66.6
+                    assert judged_record["ai_judgement"]["negative_quotes"] == ["slow support"]
+                    assert judged_record["ai_judgement"]["inaccurate_items"][0]["reason"].startswith("does not match")
 
                     no_share = await session.call_tool(
                         "answerbit_record_share_collect",

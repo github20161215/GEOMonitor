@@ -8,7 +8,7 @@ user-invocable: true
 # AnswerBit GEO 操作技能
 
 本技能把 DeepSeek Harness 接到 AnswerBit GEO 的**远程 MCP 服务**（Streamable HTTP：
-`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，40 个工具），不需要本机 Python 进程。
+`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，41 个工具），不需要本机 Python 进程。
 MCP 工具只能碰六个模块：**风格画像 / 知识库 / 内容管理 / 回答记录 / 核验标准 / 商品卡**。
 
 > **工具名**：本技能里的工具名是简写，实际调用要带 MCP 前缀，形如
@@ -117,6 +117,10 @@ MCP 工具只能碰六个模块：**风格画像 / 知识库 / 内容管理 / �
     同样可直接补填/修改。
   - `positive_rate`（正面情况）和 `accuracy_rate`（准确）：均为 0~100 的百分率，
     数据库类型为 `DOUBLE`，`NULL` 表示未判定；服务端保留两位小数。
+- AI 判定写入：`answerbit_record_judgement_update(answer_id, judgement)` —— 原子写入
+  `mention_rate / positive_rate / accuracy_rate / positive_reason / negative_quotes /
+  accuracy_reason / inaccurate_items`，完整结果保存到 `answer_records.ai_judgement`
+  JSON，并同步更新列表使用的数值字段。
   - 改动前先 `record_get` 拿现值给用户确认。
 - 删除：`answerbit_record_delete(answer_id)` —— **高风险**，会一并删除该回答的
   引用信源与商品卡快照（含本地截图文件）；删除前必须向用户说明

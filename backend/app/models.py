@@ -374,6 +374,8 @@ class AnswerRecord(Base):
     # 新口径：行级百分率，0~100；NULL = 未判定。MySQL 使用 DOUBLE，SQLite 使用 FLOAT。
     positive_rate = Column(Float().with_variant(MYSQL_DOUBLE(), "mysql"), nullable=True)
     accuracy_rate = Column(Float().with_variant(MYSQL_DOUBLE(), "mysql"), nullable=True)
+    # AI 判定的完整结构化依据：理由、负面原话、准确原因为错误摘录。
+    ai_judgement = Column(JSON, nullable=True)
     mentioned = Column(Boolean, default=False)
     score = Column(Float, default=0)
     sample_count = Column(Integer, default=1)

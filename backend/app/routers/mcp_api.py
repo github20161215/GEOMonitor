@@ -1206,6 +1206,10 @@ class ShareCollectIn(BaseModel):
     platform_code: str = ""
 
 
+class RecordJudgementIn(BaseModel):
+    judgement: Any
+
+
 @mcp_router.put("/records/{answer_id}")
 def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Depends(mcp_auth)):
     """更新一条回答记录（整条数据的所有字段均可操作，不按归属限制）。
@@ -1318,6 +1322,97 @@ def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Dep
             .filter(m.Citation.answer_id == rec.id).all()
         ]
         return d
+
+
+@mcp_router.put("/records/{answer_id}/judgement")
+def update_record_judgement(answer_id: str, payload: RecordJudgementIn,
+                            ctx: McpContext = Depends(mcp_auth)):
+    """原子写入一条回答的 AI 判定结果及完整依据。"""
+    ctx.ensure("records")
+    with _traced(ctx, "record_judgement_update", "records", "judgement",
+                 {"id": answer_id}) as box:
+        rec = ctx.db.get(m.AnswerRecord, answer_id)
+        if not rec:
+            raise HTTPException(404, "回答记录不存在")
+        data = payload.judgement
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                raise HTTPException(422, "judgement 必须是 JSON 对象")
+        if not isinstance(data, dict):
+            raise HTTPException(422, "judgement 必须是 JSON 对象")
+
+        def rate_value(key: str):
+            value = data.get(key)
+            if value is None:
+                return None
+            try:
+                rate = round(float(value), 2)
+            except (TypeError, ValueError):
+                raise HTTPException(422, f"{key} 必须是 0~100 的数字")
+            if rate < 0 or rate > 100:
+                raise HTTPException(422, f"{key} 必须在 0~100 之间")
+            return rate
+
+        judgement = dict(rec.ai_judgement or {})
+        if "mention_rate" in data or "mentioned" in data:
+            raw_mention = data.get("mention_rate", data.get("mentioned"))
+            try:
+                mention = float(raw_mention)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "mention_rate 必须是 0 或 1")
+            if mention not in (0, 1):
+                raise HTTPException(422, "mention_rate 必须是 0 或 1")
+            rec.mentioned = bool(int(mention))
+            judgement["mention_rate"] = int(mention)
+
+        if "positive_rate" in data:
+            rec.positive_rate = rate_value("positive_rate")
+            judgement["positive_rate"] = rec.positive_rate
+        if "accuracy_rate" in data:
+            rec.accuracy_rate = rate_value("accuracy_rate")
+            judgement["accuracy_rate"] = rec.accuracy_rate
+
+        if "positive_reason" in data:
+            judgement["positive_reason"] = str(data.get("positive_reason") or "")[:20000]
+        if "negative_quotes" in data:
+            value = data.get("negative_quotes")
+            if value is None:
+                value = []
+            elif isinstance(value, str):
+                value = [value]
+            if not isinstance(value, list):
+                raise HTTPException(422, "negative_quotes 必须是数组")
+            judgement["negative_quotes"] = [
+                str(x).strip()[:5000] for x in value if str(x).strip()
+            ]
+        if "accuracy_reason" in data:
+            judgement["accuracy_reason"] = str(data.get("accuracy_reason") or "")[:20000]
+        if "inaccurate_items" in data:
+            value = data.get("inaccurate_items")
+            if value is None:
+                value = []
+            if not isinstance(value, list):
+                raise HTTPException(422, "inaccurate_items 必须是数组")
+            items = []
+            for item in value:
+                if isinstance(item, str):
+                    if item.strip():
+                        items.append({"quote": item.strip()[:5000], "reason": ""})
+                elif isinstance(item, dict):
+                    quote = str(item.get("quote") or "").strip()
+                    reason = str(item.get("reason") or "").strip()
+                    if quote or reason:
+                        items.append({"quote": quote[:5000], "reason": reason[:5000]})
+            judgement["inaccurate_items"] = items
+
+        judgement["judged_at"] = now_cn().isoformat()
+        rec.ai_judgement = judgement
+        ctx.db.commit()
+        box["count"] = 1
+        d = _record_row(rec)
+        return {"ok": True, "record": d}
 
 
 @mcp_router.post("/records/share-collect")

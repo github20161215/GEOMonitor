@@ -88,6 +88,20 @@ def test_ui() -> None:
                 "share_url": "https://www.doubao.com/thread/test",
                 "citations": [{"domain": "a.example"}, {"domain": "b.example"}],
                 "answer_text": "测试回答",
+                "positive_rate": 100,
+                "accuracy_rate": 66.6,
+                "ai_judgement": {
+                    "mention_rate": 1,
+                    "positive_rate": 100,
+                    "accuracy_rate": 66.6,
+                    "positive_reason": "回答推荐本品牌",
+                    "negative_quotes": ["客服响应较慢"],
+                    "accuracy_reason": "核心信息正确",
+                    "inaccurate_items": [{
+                        "quote": "错误的市场数据",
+                        "reason": "与知识库不一致",
+                    }],
+                },
                 "collected_at": "2026-11-08T16:00:00",
             }], "total": 1})
         elif path == "/api/prompts":
@@ -113,6 +127,13 @@ def test_ui() -> None:
             page.goto(base + "/admin/#/records", wait_until="networkidle")
             assert page.get_by_role("button", name="AI 详情（2）（4字）").count() == 1
             assert page.locator("th", has_text="引用").count() == 0
+            page.get_by_role("button", name="预览").click()
+            assert page.get_by_text("AI判定依据").is_visible()
+            assert page.get_by_text("回答推荐本品牌").is_visible()
+            assert page.get_by_text("客服响应较慢").is_visible()
+            assert page.get_by_text("错误的市场数据").is_visible()
+            assert page.get_by_text("与知识库不一致").is_visible()
+            page.locator("#prClose").click()
             page.get_by_role("button", name="分享链接添加").click()
             page.locator("#sa_url").fill("https://www.doubao.com/thread/test")
             assert page.locator("#sa_platform").input_value() == "doubao"

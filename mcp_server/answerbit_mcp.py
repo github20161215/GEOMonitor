@@ -494,6 +494,24 @@ def answerbit_record_update(
 
 
 @mcp.tool()
+def answerbit_record_judgement_update(answer_id: str, judgement: Any) -> dict:
+    """原子写入一条回答的 AI 判定结果和完整依据。
+
+    judgement 支持 JSON 对象或 JSON 字符串，推荐字段：
+    - mention_rate: 0 或 1
+    - positive_rate / accuracy_rate: 0~100 的百分率；accuracy_rate 可为 null
+    - positive_reason: 正面情况判定理由
+    - negative_quotes: 负面信息原话数组
+    - accuracy_reason: 准确判定理由
+    - inaccurate_items: [{"quote":"不准确原话","reason":"错误原因"}]
+    """
+    data = _json_arg(judgement)
+    if not isinstance(data, dict):
+        raise ValueError("judgement 必须是 JSON 对象或 JSON 字符串")
+    return _request("PUT", f"/records/{answer_id}/judgement", body={"judgement": data})
+
+
+@mcp.tool()
 def answerbit_record_delete(answer_id: str) -> dict:
     """删除一条回答记录（有回答记录权限的令牌即可操作；删除前必须与用户确认）。
 

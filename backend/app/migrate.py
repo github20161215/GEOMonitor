@@ -119,6 +119,7 @@ COLUMNS: list[tuple[str, str, str]] = [
     # ---- 正面情况 / 准确改为行级百分率（0~100；NULL = 未判定）----
     ("answer_records", "positive_rate", "DOUBLE NULL"),
     ("answer_records", "accuracy_rate", "DOUBLE NULL"),
+    ("answer_records", "ai_judgement", "JSON NULL"),
     # 旧提及级准确性字段保留兼容，并同步升级为 DOUBLE
     ("answer_mentions", "accuracy_rate", "DOUBLE NULL"),
     # ---- 提问类别 + 正面率按记录得分（2026-11-06：档位制/字数加权分类标准）----

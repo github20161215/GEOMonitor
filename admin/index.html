@@ -2700,6 +2700,50 @@ function previewRecord(id) {
         </div>
       </div>
     </div>`;
+  const aj = (r.ai_judgement && typeof r.ai_judgement === "object") ? r.ai_judgement : {};
+  const fmtRate = (v) => (v == null || v === "") ? "未判定" : `${Number(v).toFixed(2)}%`;
+  const quoteBlocks = (rows, emptyText) => {
+    const items = Array.isArray(rows) ? rows.filter(Boolean) : [];
+    if (!items.length) return `<div style="font-size:12px;color:#94a3b8">${esc(emptyText)}</div>`;
+    return `<div style="display:flex;flex-direction:column;gap:7px;max-height:190px;overflow:auto">${items.map((x, i) => `
+      <div style="font-size:12px;line-height:1.7;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:7px 9px">
+        <b>${i + 1}.</b> ${esc(typeof x === "string" ? x : (x.quote || ""))}
+      </div>`).join("")}</div>`;
+  };
+  const inaccurateBlocks = Array.isArray(aj.inaccurate_items) ? aj.inaccurate_items : [];
+  const judgementSec = `
+    <div style="border:1px solid #dbeafe;background:#f8fbff;border-radius:12px;padding:14px;margin:0 0 12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+        <b style="font-size:14px;color:#1e3a8a">AI判定依据</b>
+        <span class="hint">${aj.mention_rate == null ? "" : (Number(aj.mention_rate) ? "本品牌：已提及" : "本品牌：未提及")}${aj.judged_at ? ` · ${esc(String(aj.judged_at).slice(0, 16).replace("T", " "))}` : ""}</span>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div style="border:1px solid #bbf7d0;background:#f7fef9;border-radius:10px;padding:12px;min-width:0">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <b style="color:#166534">正面情况</b>
+            <span style="font-size:15px;font-weight:800;color:#15803d">${fmtRate(r.positive_rate ?? aj.positive_rate)}</span>
+          </div>
+          <div style="font-size:12px;font-weight:700;color:#475569;margin-bottom:4px">判定理由</div>
+          <div style="font-size:12px;line-height:1.75;color:#334155;white-space:pre-wrap;max-height:150px;overflow:auto">${esc(aj.positive_reason || "暂无判定理由")}</div>
+          <div style="font-size:12px;font-weight:700;color:#475569;margin:11px 0 6px">负面信息原话</div>
+          ${quoteBlocks(aj.negative_quotes, "暂无负面信息原话")}
+        </div>
+        <div style="border:1px solid #bfdbfe;background:#f7fbff;border-radius:10px;padding:12px;min-width:0">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <b style="color:#1d4ed8">准确</b>
+            <span style="font-size:15px;font-weight:800;color:#2563eb">${fmtRate(r.accuracy_rate ?? aj.accuracy_rate)}</span>
+          </div>
+          <div style="font-size:12px;font-weight:700;color:#475569;margin-bottom:4px">判定理由</div>
+          <div style="font-size:12px;line-height:1.75;color:#334155;white-space:pre-wrap;max-height:150px;overflow:auto">${esc(aj.accuracy_reason || "暂无判定理由")}</div>
+          <div style="font-size:12px;font-weight:700;color:#475569;margin:11px 0 6px">不准确信息</div>
+          ${inaccurateBlocks.length ? `<div style="display:flex;flex-direction:column;gap:7px;max-height:190px;overflow:auto">${inaccurateBlocks.map((x, i) => `
+            <div style="font-size:12px;line-height:1.7;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:7px 9px">
+              <b>${i + 1}. 原话：</b>${esc(x.quote || "")}
+              ${x.reason ? `<div style="color:#b45309;margin-top:3px"><b>原因：</b>${esc(x.reason)}</div>` : ""}
+            </div>`).join("")}</div>` : '<div style="font-size:12px;color:#94a3b8">无不准确信息</div>'}
+        </div>
+      </div>
+    </div>`;
   const mask = document.createElement("div");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
@@ -2715,6 +2759,7 @@ function previewRecord(id) {
       <div style="overflow:auto;padding-right:4px;flex:1;min-height:0">
       ${addShareSec}
       ${shareSec}
+      ${judgementSec}
       <div style="display:flex;justify-content:flex-end;margin-top:4px">
         <button class="btn primary" style="padding:5px 14px;font-size:12px" onclick="openAnswerDetail('${r.id}')">查看 AI 回答与信源 →</button>
       </div>

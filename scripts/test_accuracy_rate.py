@@ -23,6 +23,7 @@ def main() -> None:
         Base.metadata.create_all(engine)
         for column in ("positive_rate", "accuracy_rate"):
             assert column in m.AnswerRecord.__table__.columns
+        assert "ai_judgement" in m.AnswerRecord.__table__.columns
         assert ("answer_records", "positive_rate", "DOUBLE NULL") in COLUMNS
         assert ("answer_records", "accuracy_rate", "DOUBLE NULL") in COLUMNS
         assert "accuracy_evidence" not in m.AnswerMention.__table__.columns
