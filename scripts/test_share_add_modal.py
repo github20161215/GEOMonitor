@@ -87,6 +87,7 @@ def test_ui() -> None:
                 "id": "r1", "prompt_id": None, "query_str": "", "platform_code": "doubao",
                 "share_url": "https://www.doubao.com/thread/test",
                 "citations": [{"domain": "a.example"}, {"domain": "b.example"}],
+                "answer_text": "测试回答",
                 "collected_at": "2026-11-08T16:00:00",
             }], "total": 1})
         elif path == "/api/prompts":
@@ -110,7 +111,7 @@ def test_ui() -> None:
             page = ctx.new_page()
             page.route("**/api/**", handle)
             page.goto(base + "/admin/#/records", wait_until="networkidle")
-            assert page.get_by_role("button", name="AI 详情（2）").count() == 1
+            assert page.get_by_role("button", name="AI 详情（2）（4字）").count() == 1
             assert page.locator("th", has_text="引用").count() == 0
             page.get_by_role("button", name="分享链接添加").click()
             page.locator("#sa_url").fill("https://www.doubao.com/thread/test")

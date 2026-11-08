@@ -2233,7 +2233,7 @@ async function renderRecords() {
       : ""),
     rateCell(r.positive_rate), rateCell(r.accuracy_rate),
     esc(r.collected_at?.slice(0, 10)),
-    rowBtn("关联提问", `editRecordPrompt('${r.id}')`), rowBtn("预览", `previewRecord('${r.id}')`), rowBtn(`AI 详情（${(r.citations || []).length}）`, `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
+    rowBtn("关联提问", `editRecordPrompt('${r.id}')`), rowBtn("预览", `previewRecord('${r.id}')`), rowBtn(`AI 详情（${(r.citations || []).length}）（${(r.answer_text || "").trim().length}字）`, `openAnswerDetail('${r.id}')`), ME.is_super ? rowBtn("删除", `delRecord('${r.id}')`, "danger") : "",
   ]);
   document.getElementById("app").innerHTML = `
     ${viewHead("大模型回答记录", "逐条追溯 AI 如何描述品牌，以及引用了哪些信源",
