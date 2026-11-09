@@ -31,6 +31,7 @@ import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
+from urllib.parse import urlparse, urlunparse
 from app.timeutil import now_cn
 
 from sqlalchemy import func
@@ -43,10 +44,89 @@ from .database import SessionLocal
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("collector")
 
-# 每条回答最多带几条引用（对齐快照里 citations 每记录 2 条左右的量级）
-MAX_CITATIONS = 3
+# 每条回答最多带几条引用（安全上限；分享页常有一二十条，不能截成 3 条）
+MAX_CITATIONS = 200
+# 演示适配器只用于本地演示，引用数量保持与历史行为一致（1-3 条）
+MAX_DEMO_CITATIONS = 3
 # 解析器版本（9.28）：解析逻辑升级时递增，配合原始物料落盘可离线重解析
 PARSER_VERSION = "1"
+
+# AI 平台自身域名：分享页/回答里的平台链接不算引用信源
+PLATFORM_HOST_ROOTS = {
+    "deepseek": ("deepseek.com",),
+    "doubao": ("doubao.com", "bytedance.com", "zijieapi.com", "byteimg.com", "volccdn.com"),
+    "kimi": ("kimi.com", "moonshot.cn"),
+    "qwen": ("qianwen.com", "qianwen.my.cn", "qwen.ai", "tongyi.com",
+             "mmstat.com", "aliapp.org", "aliyun.com", "aliyuncs.com", "alicdn.com"),
+    "yuanbao": ("yuanbao.tencent.com", "tencent.com", "qq.com"),
+}
+_TRACKING_PARAMS = {"gclid", "fbclid", "msclkid"}
+_ASSET_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp",
+    ".css", ".js", ".mjs", ".map",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".mp4", ".m4v", ".webm", ".mov", ".mp3", ".wav", ".ogg",
+)
+
+
+def _bare_host(host: str) -> str:
+    host = (host or "").strip().lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def is_platform_host(host: str, *, own_host: str = "", platform_code: str = "") -> bool:
+    """域名是否属于采集平台自身（含子域名）。"""
+    host = _bare_host(host)
+    if not host:
+        return True
+    if own_host and host == _bare_host(own_host):
+        return True
+    for root in PLATFORM_HOST_ROOTS.get((platform_code or "").lower(), ()):
+        root = _bare_host(root)
+        if host == root or host.endswith("." + root):
+            return True
+    return False
+
+
+def normalize_citation_url(url: str, *, own_host: str = "",
+                           platform_code: str = "") -> tuple[str, str]:
+    """规范化信源 URL，返回 ``(去重键, 域名)``；不是可用信源时返回 ``("", "")``。
+
+    - scheme/host 小写，去掉 fragment；
+    - 去掉 ``utm_*`` 等跟踪参数，保留 path 与其余 query；
+    - 同一域名的不同文章是不同信源，按完整 URL 去重；
+    - 排除平台自身域名和图片/脚本/样式等静态资源。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return "", ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return "", ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return "", ""
+    host = _bare_host(parsed.hostname or "")
+    if (not host or "." not in host or any(ch.isspace() for ch in host)
+            or is_platform_host(host, own_host=own_host, platform_code=platform_code)):
+        return "", ""
+    path = parsed.path or "/"
+    if path.lower().endswith(_ASSET_SUFFIXES):
+        return "", ""
+    kept = []
+    for part in (parsed.query or "").split("&"):
+        if not part:
+            continue
+        key = part.split("=", 1)[0].lower()
+        if key.startswith("utm_") or key in _TRACKING_PARAMS:
+            continue
+        kept.append(part)
+    netloc = (parsed.netloc or "").lower()
+    normalized = urlunparse(
+        (scheme, netloc, path, parsed.params, "&".join(kept), "")
+    )
+    return normalized, host
 
 # --------------------------------------------------------------------------
 # 数据结构
@@ -150,7 +230,8 @@ class DemoAdapter(PlatformAdapter):
 
     def _fake_citations(self) -> list[Citation]:
         domains = ["www.mengniu.com.cn", "zhihu.com", "baijiahao.baidu.com", "sohu.com", "163.com"]
-        picks = self._rnd.sample(domains, self._rnd.randint(1, MAX_CITATIONS))
+        k = self._rnd.randint(1, min(MAX_DEMO_CITATIONS, len(domains)))
+        picks = self._rnd.sample(domains, k)
         return [
             Citation(
                 domain=d,

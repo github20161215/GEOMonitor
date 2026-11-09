@@ -24,6 +24,28 @@ except ImportError:  # 直接运行（python desktop/main.py）
     from stream_capture import StreamCapture
     from stream_parsers import parse_stream
 
+def merge_citation_links(dom_links, stream_links, limit: int = 200) -> list[str]:
+    """合并 DOM 与网络流信源，按完整 URL（去 fragment）去重。
+
+    不能只在 DOM 少于 3 条时才用网络流：分享页常在 DOM 只渲染 3 张卡片，
+    网络流里却有几十条引用。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for url in list(dom_links or []) + list(stream_links or []):
+        url = (url or "").strip()
+        if not url.startswith("http"):
+            continue
+        key = url.split("#", 1)[0].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(url)
+        if len(out) >= limit:
+            break
+    return out
+
+
 DEFAULT_SELECTORS = {
     "new_chat": "",
     "input": "textarea",
@@ -87,6 +109,7 @@ PLATFORM_SELECTORS = {
             '[data-testid="receive_message"] [data-testid="message_text_content"]',
         ],
         "cite": '[data-testid="receive_message"] a[href]',
+        "cite_expand": True,
         # 生成中才可见的停止按钮；:visible 让常驻隐藏节点不参与计数
         "stop": '[data-testid="chat_input_local_break_button"]:visible',
         "min_wait_secs": 12,
@@ -111,6 +134,7 @@ PLATFORM_SELECTORS = {
             "[class*='ds-assistant-message-main-content']",
         ],
         "cite": ".ds-assistant-message-main-content a[href], .ds-markdown a[href]",
+        "cite_expand": True,
         "min_wait_secs": 20,
         "stable_secs": 10,
         "min_answer_chars": 300,
@@ -138,6 +162,8 @@ PLATFORM_SELECTORS = {
         "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
         # Kimi 暂无稳定的回答区引用选择器：保持为空，不抓全页；信源仅靠网络流补充
         "cite": "",
+        # 有来源面板时允许通用展开；找不到入口会直接跳过，不会退回全页链接
+        "cite_expand": True,
         # 思考区先输出且会短暂稳定：流结束前不能只靠 2.5 秒 DOM 判稳
         "min_wait_secs": 12,
         "stable_secs": 8,
@@ -279,10 +305,139 @@ QUOTA_TEXT_HINTS = (
 VISIBLE_IFRAMES_JS = """
 () => Array.from(document.querySelectorAll('iframe')).filter(el => {
   const r = el.getBoundingClientRect();
-  const cs = getComputedStyle(el);
-  return r.width > 60 && r.height > 60
-    && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || 1) > 0.1;
+  if (r.width <= 60 || r.height <= 60) return false;
+  // 祖级 display:none / visibility:hidden / opacity:0 也要算隐藏
+  let n = el;
+  while (n && n !== document.documentElement) {
+    const cs = getComputedStyle(n);
+    if (cs.display === 'none' || cs.visibility === 'hidden'
+        || Number(cs.opacity || 1) < 0.05) return false;
+    n = n.parentElement;
+  }
+  return true;
 }).map(el => el.src || '')
+"""
+# 通用来源面板展开：只在当前回答附近找“N 篇资料 / N 个网页 / 参考来源 / 查看全部”，
+# 不点外链，不点整页导航。
+SOURCE_TOGGLE_JS = """
+() => {
+  const visible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0
+      && cs.display !== 'none' && cs.visibility !== 'hidden'
+      && Number(cs.opacity || 1) > 0.1;
+  };
+  const answerSelectors = [
+    '.ds-assistant-message-main-content',
+    '.answer-common-card',
+    '[class*="assistant-message"]',
+    '[class*="agent-dialogue__content"]',
+    '[class*="markdown"]'
+  ];
+  const answers = [...document.querySelectorAll(answerSelectors.join(','))]
+    .filter(visible);
+  const answer = answers.pop();
+  if (!answer) return false;
+  // 从父节点找消息容器，DeepSeek 的“N 个网页”可能在主内容外的 footer 里
+  const scope = (answer.parentElement
+    && answer.parentElement.closest(
+      '[class*="message"], [class*="conv"], [class*="dialogue"], [class*="answer"], article'
+    )) || answer.closest(
+      '[class*="message"], [class*="conv"], [class*="dialogue"], [class*="answer"], article'
+    ) || answer.parentElement || answer;
+  const re = /(?:\\d+\\s*(?:篇资料|个网页|个来源|条来源|个资料|篇来源)|参考来源|参考资料|查看全部|全部来源|查看来源|view\\s*all\\s*sources?|view\\s*all|sources?)/i;
+  const nodes = [...scope.querySelectorAll(
+    'button, [role="button"], span, a, div'
+  )].filter(el => {
+    if (!visible(el)) return false;
+    if (el.tagName === 'A' && /^https?:/i.test(el.href || '')) return false;
+    const text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!text || text.length > 40 || !re.test(text)) return false;
+    return el.children.length === 0
+      || el.tagName === 'BUTTON'
+      || el.getAttribute('role') === 'button';
+  });
+  const preferred = nodes.filter(el =>
+    el.tagName === 'BUTTON' || el.getAttribute('role') === 'button');
+  const el = (preferred.length ? preferred : nodes).pop();
+  if (!el) return false;
+  el.click();
+  return true;
+}
+"""
+
+SOURCE_PANEL_LINKS_JS = """
+() => {
+  const visible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0
+      && cs.display !== 'none' && cs.visibility !== 'hidden'
+      && Number(cs.opacity || 1) > 0.1;
+  };
+  const roots = [...document.querySelectorAll(
+    '[role="dialog"], [class*="source-panel"], [class*="source-list"], '
+    + '[class*="source-card"], [class*="source-item"], '
+    + '[class*="reference"], [class*="cite"], [class*="link-title"]'
+  )].filter(visible);
+  if (!roots.length) return [];
+  const out = [];
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('a[href], [data-url], [data-href]')) {
+      if (el.tagName === 'A' && !visible(el)) continue;
+      const url = el.href || el.getAttribute('data-url')
+        || el.getAttribute('data-href') || '';
+      if (/^https?:\\/\\//i.test(url)) out.push(url);
+    }
+  }
+  return [...new Set(out)];
+}
+"""
+
+SOURCE_PANEL_SCROLL_JS = """
+() => {
+  const visible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0
+      && cs.display !== 'none' && cs.visibility !== 'hidden';
+  };
+  const roots = [...document.querySelectorAll(
+    '[role="dialog"], [class*="source-panel"], [class*="source-list"], '
+    + '[class*="reference"], [class*="cite"]'
+  )].filter(visible);
+  for (const root of roots) {
+    const scrollables = [root, ...root.querySelectorAll('*')]
+      .filter(el => el.scrollHeight > el.clientHeight + 20)
+      .slice(0, 8);
+    for (const el of scrollables) el.scrollTop = el.scrollHeight;
+  }
+}
+"""
+
+# DeepSeek 新页面会把一条回答拆成多个 .ds-markdown 区块；从当前区块向上
+# 找所属 assistant message，合并其中的全部区块，避免只拿到中间片段。
+DEEPSEEK_MERGE_BLOCKS_JS = """
+el => {
+  let root = el.closest('.ds-assistant-message-main-content, [class*="ds-assistant-message"], [class*="assistant-message"]');
+  if (!root) root = el.parentElement;
+  if (!root) return el.innerText || el.textContent || '';
+  const blocks = [...root.querySelectorAll('.ds-markdown')].filter(b => {
+    let p = b.parentElement;
+    while (p && p !== root) {
+      if (p.classList && p.classList.contains('ds-markdown')) return false;
+      p = p.parentElement;
+    }
+    return true;
+  });
+  if (blocks.length <= 1) return el.innerText || el.textContent || '';
+  return blocks.map(b => (b.innerText || b.textContent || '').trim())
+    .filter(Boolean).join('\\n');
+}
 """
 VISIBLE_TEXT_JS = """
 (keywords) => {
@@ -413,6 +568,9 @@ class LocalCollector:
         self.last_complete = True          # 本轮回答是否确认生成完成（不是等超时截断）
         self.last_stream_answer = ""       # 网络流解析出的正文（DOM 为空时的兜底）
         self.last_stream_links: list[str] = []  # 网络流解析出的引用（补充 DOM）
+        self.last_stream_complete = False  # 网络流解析结果是否确认生成完成
+        self.last_stream_ok = False        # 网络流是否解析出可用正文
+        self.last_stream_content_filtered = False  # 平台内容过滤/撤回
         self.last_share_url = ""            # 本轮回答的平台分享/会话链接
         self.last_completion_source = "dom"  # stream | dom | timeout
         self.last_stream_summary: list[dict] = []
@@ -1064,9 +1222,15 @@ class LocalCollector:
         self.last_complete = True
         self.last_stream_answer = ""
         self.last_stream_links = []
+        self.last_stream_complete = False
+        self.last_stream_ok = False
+        self.last_stream_content_filtered = False
         self.last_share_url = ""
         self.last_completion_source = "dom"
         self.last_stream_summary = []
+        self._current_platform = (cfg.get("code") or "").strip()
+        self._current_query = text
+        self._stream_diag_saved = False
         self._captcha_grace_used = False
         target_url = cfg.get("chat_url") or ""
         ready_timeout = int(cfg.get("ready_timeout") or 20)
@@ -1130,20 +1294,23 @@ class LocalCollector:
                               capture=capture)
             self._check_captcha(page, "抓取回答时", sel)
 
-            answer = self._extract_answer(page, sel, text, snap, capture=capture)
+            answer = self._extract_answer(
+                page, sel, text, snap, capture=capture,
+                platform_code=(cfg.get("code") or ""),
+            )
             if not answer:
                 raise RuntimeError(
                     "未抓到本轮新回答正文（页面改版或选择器失效）；"
                     "已保留当前页面快照，不会回退读取上一轮回答"
                 )
             links = self._harvest_links(page, sel)
-            # DOM 引用很少时用网络流引用补齐（引用卡片未渲染/选择器失效的平台）
-            if self.last_stream_links and len(links) < 3:
-                existing = {x.lower() for x in links}
-                added = [u for u in self.last_stream_links if u.lower() not in existing]
-                if added:
-                    links = links + added
-                    self.log(f"补充网络流引用 {len(added)} 条")
+            # 网络流信源与 DOM 信源按完整 URL 合并，不能二选一：
+            # 分享页 DOM 常只渲染 3 张引用卡片，网络流里却可能有几十条。
+            if self.last_stream_links:
+                merged = merge_citation_links(links, self.last_stream_links)
+                if len(merged) > len(links):
+                    self.log(f"合并网络流引用 {len(merged) - len(links)} 条")
+                links = merged
             self.last_share_url = self._extract_share_url(page, sel, target_url, (cfg.get("code") or ""))
             return answer, links
         except Exception as exc:
@@ -1215,21 +1382,78 @@ class LocalCollector:
                         f"payloads={parsed.meta.get('payloads', '?')}）"
                     )
                 self.log(f"网络流解析告警{detail}：{'；'.join(parsed.errors[:2])}")
+            # 正文解析失败时也要保留已解析出的信源：DeepSeek 的答案 fragment
+            # 可能解析不出来，但 search_results 里的引用是完整的。
+            if parsed.citations:
+                self.last_stream_links = list(dict.fromkeys(
+                    url for url in parsed.citations
+                    if isinstance(url, str) and url.startswith("http")
+                ))
+            self.last_stream_ok = bool(parsed.ok)
+            self.last_stream_complete = bool(parsed.complete)
+            self.last_stream_content_filtered = bool(parsed.meta.get("content_filtered"))
             if not parsed.ok:
+                self._save_stream_diagnostic(body, summary, parsed)
                 return False
             self.last_stream_answer = parsed.text
-            self.last_stream_links = list(dict.fromkeys(
-                url for url in parsed.citations
-                if isinstance(url, str) and url.startswith("http")
-            ))
             self.log(
                 f"网络流解析成功：正文 {len(parsed.text)} 字 · 思考 "
                 f"{len(parsed.thinking)} 字 · 引用 {len(parsed.citations)} 条"
+                + (" · 平台内容过滤，已保留过滤前正文"
+                   if self.last_stream_content_filtered else "")
             )
             return True
         except Exception as exc:  # noqa: BLE001
             self.log(f"网络流解析失败（回退 DOM）：{str(exc)[:160]}")
             return False
+
+    def _save_stream_diagnostic(self, body, summary, parsed) -> None:
+        """解析失败时保存原始 SSE，便于后续核对协议。
+
+        不保存请求头/Cookie；URL query 里的 token/key/auth/session 做脱敏；
+        单文件最多 2MB，避免诊断包过大。
+        """
+        try:
+            if getattr(self, "_stream_diag_saved", False):
+                return
+            raw = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body or "")
+            if not raw.strip():
+                return
+            raw = raw[:2_000_000]
+            raw = re.sub(
+                r"(?i)([?&](?:token|access_token|api_key|key|auth|session|sign)=)[^&\"'\s]+",
+                r"\1***",
+                raw,
+            )
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            platform = re.sub(
+                r"[^a-zA-Z0-9_-]+", "",
+                getattr(self, "_current_platform", "") or "unknown",
+            ) or "unknown"
+            folder = os.path.join(
+                self.failures_root, f"{stamp}-{platform}-stream")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "stream.txt"), "w",
+                      encoding="utf-8") as f:
+                f.write(raw)
+            meta = {
+                "time": stamp,
+                "platform": platform,
+                "query": (getattr(self, "_current_query", "") or "")[:500],
+                "url": (summary or {}).get("url") or "",
+                "content_type": (summary or {}).get("content_type") or "",
+                "bytes": len(body) if isinstance(body, bytes) else len(raw),
+                "errors": parsed.errors[:10],
+                "payloads": parsed.meta.get("payloads"),
+                "content_filtered": bool(parsed.meta.get("content_filtered")),
+            }
+            with open(os.path.join(folder, "meta.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+            self._stream_diag_saved = True
+            self.log(f"网络流原始数据已保存：{folder}")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"保存网络流原始数据失败：{str(exc)[:120]}")
 
     # ---- 页面交互 ----
     def _new_chat(self, page, sel: dict) -> bool:
@@ -1456,21 +1680,23 @@ class LocalCollector:
             low = (src or "").lower()
             if any(h in low for h in CAPTCHA_URL_HINTS):
                 return "可见的验证弹窗"
-        seen = set()
+        # 只扫描可见 frame 内的可见文本：千问验证码 iframe 自动解除后仍留在 DOM，
+        # 直接读 frame.inner_text("body") 会把隐藏的“请拖动下方滑块”当成风控。
         for frame in page.frames:
             try:
-                url = frame.url or ""
+                if frame.parent_frame is not None:
+                    el = frame.frame_element()
+                    if not el.is_visible():
+                        continue
+                hits = frame.evaluate(
+                    VISIBLE_TEXT_JS, list(CAPTCHA_KEYWORDS)) or []
             except Exception:  # noqa: BLE001
                 continue
-            if url in seen:
-                continue
-            seen.add(url)
-            try:
-                body = frame.inner_text("body", timeout=1500)
-            except Exception:  # noqa: BLE001
-                continue
-            hit = next((kw for kw in CAPTCHA_KEYWORDS if kw in body), None)
-            if hit:
+            if hits:
+                text = str(hits[0])[:240]
+                hit = next(
+                    (kw for kw in CAPTCHA_KEYWORDS if kw in text), text[:60]
+                )
                 return f"「{hit}」"
         return ""
 
@@ -2002,6 +2228,7 @@ class LocalCollector:
         answer_start_deadline = started + answer_start_timeout
         seen = False
         seen_net = False
+        terminal_consumed = False
         last_len, stable_since = -1, time.time()
         tick = 0
         last_wait_log = 0
@@ -2019,7 +2246,8 @@ class LocalCollector:
                     state = {}
                 if state.get("started"):
                     seen_net = True
-                if state.get("terminal"):
+                if state.get("terminal") and not terminal_consumed:
+                    terminal_consumed = True
                     # 流结束前再确认一次风控/登录/额度，避免把验证码页当完成
                     self._check_login(page, sel)
                     self._check_captcha(page, "抓取回答时", sel)
@@ -2031,13 +2259,18 @@ class LocalCollector:
                         settle = 0.0
                     if settle:
                         time.sleep(min(settle, 3.0))  # 等 DOM 把最后一帧渲染出来
-                    self.last_completion_source = "stream"
-                    self.last_complete = True
-                    self.log(
-                        "网络层判定生成结束"
-                        + ("，流正文已解析" if self.last_stream_answer else "，正文从 DOM 提取")
-                    )
-                    return
+                    # 只有解析出正文且流本身确认完成，才按网络流完成；
+                    # 解析失败/只有片段时继续 DOM 判稳，不能提前提取局部 DOM。
+                    if self.last_stream_answer and self.last_stream_complete:
+                        self.last_completion_source = "stream"
+                        self.last_complete = True
+                        self.log(
+                            "网络层判定生成结束，流正文已解析"
+                            + ("（平台内容过滤，已保留过滤前正文）"
+                               if self.last_stream_content_filtered else "")
+                        )
+                        return
+                    self.log("网络层已结束但未确认正文完整，继续等待 DOM 判稳")
             if not seen:
                 if seen_net or self._stop_generating(page, sel, snap) or self._activity_seen(page, sel, snap):
                     seen = True
@@ -2135,8 +2368,22 @@ class LocalCollector:
             kept.append(line)
         return "\n".join(kept).strip()
 
+    def _answer_node_text(self, scope, target: str, idx: int,
+                          platform_code: str = "") -> str:
+        """读取回答节点文本；DeepSeek 的 markdown 区块合并成整条回答。"""
+        raw = self._node_text(scope, target, idx, timeout=6000)
+        if platform_code == "deepseek" and "markdown" in (target or "").lower():
+            try:
+                merged = scope.locator(target).nth(idx).evaluate(
+                    DEEPSEEK_MERGE_BLOCKS_JS)
+                if isinstance(merged, str) and len(merged.strip()) > len(raw.strip()):
+                    return merged
+            except Exception:  # noqa: BLE001
+                pass
+        return raw
+
     def _extract_answer(self, page, sel: dict, query: str = "", snap: dict | None = None,
-                        capture=None) -> str:
+                        capture=None, platform_code: str = "") -> str:
         """提取本轮新回答；有快照时绝不回退读上一轮内容。
 
         DOM 仍是正文首选（渲染后的纯文本、引用展示与下游解析口径一致）；
@@ -2174,7 +2421,7 @@ class LocalCollector:
                 for idx in indices:
                     if self._is_user_node(scope, target, idx):
                         continue
-                    raw = self._node_text(scope, target, idx, timeout=6000)
+                    raw = self._answer_node_text(scope, target, idx, platform_code)
                     cleaned = self._clean_answer(raw, query)
                     if len(cleaned) < 20 or self._is_echo(cleaned, query):
                         continue
@@ -2200,7 +2447,7 @@ class LocalCollector:
                 for idx in range(max(before, total - 1), total):
                     if self._is_user_node(scope, target, idx):
                         continue
-                    raw = self._node_text(scope, target, idx, timeout=6000)
+                    raw = self._answer_node_text(scope, target, idx, platform_code)
                     cleaned = self._clean_answer(raw, query)
                     if len(cleaned) < 20 or self._is_echo(cleaned, query):
                         continue
@@ -2228,10 +2475,18 @@ class LocalCollector:
         if not raw:
             return dom
         stream = self._clean_answer(raw, query)
-        if len(stream) >= 20 and len(stream) >= max(200, len(dom) * 2):
+        complete = bool(getattr(self, "last_stream_complete", False))
+        # 流已确认完整时，只要比 DOM 长就用流；流未确认完整时仍要求至少 2 倍，
+        # 避免把带思考/引用标记的半截流正文覆盖正常 DOM。
+        prefer = len(stream) >= 20 and (
+            len(stream) >= max(200, len(dom) * 2)
+            or (complete and len(stream) >= max(200, len(dom)))
+        )
+        if prefer:
+            reason = "已确认完整" if complete else "远长于 DOM"
             self.log(
-                f"网络流正文（{len(stream)} 字）远长于 DOM（{len(dom)} 字），"
-                "改用网络流正文"
+                f"网络流正文（{len(stream)} 字，{reason}）"
+                f"优先于 DOM（{len(dom)} 字）"
             )
             return stream
         return dom
@@ -2498,44 +2753,96 @@ class LocalCollector:
             pass
 
     def _expand_citations(self, page) -> list[str]:
-        """展开「共参考 N 篇资料」面板并 hover 来源卡，触发引用链接渲染（千问）。"""
+        """通用展开“N 篇资料 / N 个网页 / 来源”面板，只从面板提取链接。
+
+        只点当前回答附近的入口，不点外链，不回退全页 a[href]；最多 200 条。
+        """
         try:
-            trig = page.locator('span.cursor-pointer:has-text("篇资料")')
-            if trig.count():
-                trig.last.click(timeout=3000)
-                page.wait_for_timeout(1500)
+            clicked = bool(page.evaluate(SOURCE_TOGGLE_JS))
         except Exception:  # noqa: BLE001
-            pass
-        try:
-            cards = page.locator('[class*="link-title"]')
-            for i in range(min(cards.count(), 6)):
-                try:
-                    cards.nth(i).hover(timeout=1500)
-                    page.wait_for_timeout(300)
-                except Exception:  # noqa: BLE001
-                    break
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            return page.evaluate(
-                """() => {
-                    const visible = el => {
-                        const r = el.getBoundingClientRect();
-                        const cs = getComputedStyle(el);
-                        return r.width > 0 && r.height > 0
-                            && cs.display !== 'none' && cs.visibility !== 'hidden';
-                    };
-                    const roots = Array.from(document.querySelectorAll(
-                        '[role="dialog"], [class*="reference"], [class*="cite"], [class*="source-panel"], [class*="link-title"]'
-                    )).filter(visible).slice(-20);
-                    const out = [];
-                    for (const root of roots) {
-                        for (const a of root.querySelectorAll('a[href]')) {
-                            if (a.href.startsWith('http')) out.push(a.href);
-                        }
-                    }
-                    return out;
-                }"""
-            )
-        except Exception:  # noqa: BLE001
+            clicked = False
+        if not clicked:
             return []
+        page.wait_for_timeout(1800)
+        out: list[str] = []
+        seen: set[str] = set()
+        stale = 0
+        for _ in range(3):
+            try:
+                links = page.evaluate(SOURCE_PANEL_LINKS_JS) or []
+            except Exception:  # noqa: BLE001
+                links = []
+            new = 0
+            for url in links:
+                if not isinstance(url, str) or not url.startswith("http"):
+                    continue
+                key = url.split("#", 1)[0]
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(url)
+                new += 1
+                if len(out) >= 200:
+                    break
+            if len(out) >= 200:
+                break
+            if not new:
+                stale += 1
+                if stale >= 2:
+                    break
+            else:
+                stale = 0
+            self._hover_source_items(page)
+            try:
+                page.evaluate(SOURCE_PANEL_SCROLL_JS)
+            except Exception:  # noqa: BLE001
+                pass
+            page.wait_for_timeout(900)
+        self._close_source_panel(page)
+        return out[:200]
+
+    @staticmethod
+    def _hover_source_items(page) -> None:
+        """逐项 hover 来源卡，触发懒渲染；最多 30 个/轮。"""
+        selectors = (
+            '[role="dialog"] [class*="link-title"], '
+            '[class*="source-panel"] [class*="link"], '
+            '[class*="source-list"] [class*="item"], '
+            '[class*="reference"] [class*="link-title"], '
+            '[class*="reference-item"], [class*="source-item"]'
+        )
+        try:
+            items = page.locator(selectors)
+            total = min(items.count(), 30)
+            for i in range(total):
+                try:
+                    item = items.nth(i)
+                    if item.is_visible():
+                        item.hover(timeout=600)
+                        page.wait_for_timeout(80)
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _close_source_panel(page) -> None:
+        """尽力关闭来源面板，避免遮挡下一条操作。"""
+        try:
+            page.keyboard.press("Escape")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            close = page.locator(
+                '[role="dialog"] button[aria-label*="关闭"], '
+                '[role="dialog"] [class*="close"]'
+            )
+            for i in range(min(close.count(), 3)):
+                try:
+                    if close.nth(i).is_visible():
+                        close.nth(i).click(timeout=1000)
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass

@@ -1519,33 +1519,16 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         citations = []
         seen = set()
         share_host = (urlparse(url).hostname or "").lower()
-        platform_roots = {
-            "deepseek": ("deepseek.com",),
-            "doubao": ("doubao.com", "bytedance.com", "zijieapi.com", "byteimg.com", "volccdn.com"),
-            "kimi": ("kimi.com", "moonshot.cn"),
-            "qwen": ("qianwen.com", "qianwen.my.cn", "aliyuncs.com", "alicdn.com"),
-            "yuanbao": ("yuanbao.tencent.com", "tencent.com", "qq.com"),
-        }.get(platform_code, ())
         for link in shot.get("links") or []:
-            link = str(link or "").strip()
-            try:
-                parsed = urlparse(link)
-            except ValueError:
-                continue
-            if parsed.scheme not in ("http", "https"):
-                continue
-            host = (parsed.hostname or "").lower()
-            is_platform_host = (
-                host == share_host
-                or any(host == root or host.endswith("." + root) for root in platform_roots)
-            )
-            if not host or is_platform_host or link == url:
-                continue
-            key = link.split("#", 1)[0]
-            if key in seen:
+            raw_link = str(link or "").strip()
+            key, host = collector.normalize_citation_url(
+                raw_link, own_host=share_host, platform_code=platform_code)
+            # 分享页自身 URL 不进入 citations（own_host 已过滤同域，这里再显式兜底）
+            if not key or raw_link == url or key in seen:
                 continue
             seen.add(key)
-            citations.append(collector.Citation(domain=host[:200], url=link[:1000], title=host[:500]))
+            citations.append(collector.Citation(
+                domain=host[:200], url=key[:1000], title=host[:500]))
             # 分享页采集保留全部去重信源；全局 MAX_CITATIONS 仅用于普通采集通道。
             if len(citations) >= 200:
                 break

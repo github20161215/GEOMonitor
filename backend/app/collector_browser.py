@@ -54,6 +54,7 @@ from .collector import (
     Citation,
     PlatformAdapter,
     RawAnswer,
+    normalize_citation_url,
     register_adapter,
 )
 
@@ -64,6 +65,114 @@ DATA_DIR = os.environ.get("GEO_DATA_DIR") or os.path.join(
 )
 # 失败诊断包放 backend/data/diagnostics，与 Docker 挂载的 ./data:/app/backend/data 一致
 DIAG_DIR = os.environ.get("GEO_DIAG_DIR") or os.path.join(DATA_DIR, "diagnostics")
+
+# 通用来源面板展开：只在当前回答附近找“N 篇资料 / N 个网页 / 参考来源 / 查看全部”，
+# 不点外链，不点整页导航。
+SOURCE_TOGGLE_JS = """
+() => {
+  const visible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0
+      && cs.display !== 'none' && cs.visibility !== 'hidden'
+      && Number(cs.opacity || 1) > 0.1;
+  };
+  const answerSelectors = [
+    '.ds-assistant-message-main-content',
+    '.answer-common-card',
+    '[class*="assistant-message"]',
+    '[class*="agent-dialogue__content"]',
+    '[class*="markdown"]'
+  ];
+  const answers = [...document.querySelectorAll(answerSelectors.join(','))]
+    .filter(visible);
+  const answer = answers.pop();
+  if (!answer) return false;
+  // 从父节点找消息容器，DeepSeek 的“N 个网页”可能在主内容外的 footer 里
+  const scope = (answer.parentElement
+    && answer.parentElement.closest(
+      '[class*="message"], [class*="conv"], [class*="dialogue"], [class*="answer"], article'
+    )) || answer.closest(
+      '[class*="message"], [class*="conv"], [class*="dialogue"], [class*="answer"], article'
+    ) || answer.parentElement || answer;
+  const re = /(?:\\d+\\s*(?:篇资料|个网页|个来源|条来源|个资料|篇来源)|参考来源|参考资料|查看全部|全部来源|查看来源|view\\s*all\\s*sources?|view\\s*all|sources?)/i;
+  const nodes = [...scope.querySelectorAll(
+    'button, [role="button"], span, a, div'
+  )].filter(el => {
+    if (!visible(el)) return false;
+    if (el.tagName === 'A' && /^https?:/i.test(el.href || '')) return false;
+    const text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!text || text.length > 40 || !re.test(text)) return false;
+    return el.children.length === 0
+      || el.tagName === 'BUTTON'
+      || el.getAttribute('role') === 'button';
+  });
+  const preferred = nodes.filter(el =>
+    el.tagName === 'BUTTON' || el.getAttribute('role') === 'button');
+  const el = (preferred.length ? preferred : nodes).pop();
+  if (!el) return false;
+  el.click();
+  return true;
+}
+"""
+
+SOURCE_PANEL_LINKS_JS = """
+() => {
+  const visible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0
+      && cs.display !== 'none' && cs.visibility !== 'hidden'
+      && Number(cs.opacity || 1) > 0.1;
+  };
+  const roots = [...document.querySelectorAll(
+    '[role="dialog"], [class*="source-panel"], [class*="source-list"], '
+    + '[class*="source-card"], [class*="source-item"], '
+    + '[class*="reference"], [class*="cite"], [class*="link-title"]'
+  )].filter(visible);
+  if (!roots.length) return [];
+  const out = [];
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('a[href], [data-url], [data-href]')) {
+      if (el.tagName === 'A' && !visible(el)) continue;
+      const url = el.href || el.getAttribute('data-url')
+        || el.getAttribute('data-href') || '';
+      if (!/^https?:\\/\\//i.test(url)) continue;
+      out.push({
+        href: url,
+        text: (el.innerText || el.textContent || '')
+          .replace(/\\s+/g, ' ').trim()
+      });
+    }
+  }
+  const seen = new Set();
+  return out.filter(x => seen.has(x.href) ? false : (seen.add(x.href), true));
+}
+"""
+
+SOURCE_PANEL_SCROLL_JS = """
+() => {
+  const visible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0
+      && cs.display !== 'none' && cs.visibility !== 'hidden';
+  };
+  const roots = [...document.querySelectorAll(
+    '[role="dialog"], [class*="source-panel"], [class*="source-list"], '
+    + '[class*="reference"], [class*="cite"]'
+  )].filter(visible);
+  for (const root of roots) {
+    const scrollables = [root, ...root.querySelectorAll('*')]
+      .filter(el => el.scrollHeight > el.clientHeight + 20)
+      .slice(0, 8);
+    for (const el of scrollables) el.scrollTop = el.scrollHeight;
+  }
+}
+"""
 
 DEFAULT_SELECTORS = {
     "new_chat": "",
@@ -119,6 +228,7 @@ PLATFORM_SELECTORS = {
             '[data-testid="receive_message"] [data-testid="message_text_content"]',
         ],
         "cite": '[data-testid="receive_message"] a[href]',
+        "cite_expand": True,
         # 生成中才可见的「停止」按钮；:visible 让常驻隐藏节点不参与计数
         "stop": '[data-testid="chat_input_local_break_button"]:visible',
         "min_wait_secs": 12,
@@ -142,6 +252,7 @@ PLATFORM_SELECTORS = {
             "[class*='ds-assistant-message-main-content']",
         ],
         "cite": ".ds-assistant-message-main-content a[href], .ds-markdown a[href]",
+        "cite_expand": True,
         "min_wait_secs": 20,
         "stable_secs": 10,
         "min_answer_chars": 300,
@@ -170,6 +281,8 @@ PLATFORM_SELECTORS = {
         "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
         # Kimi 暂无稳定的回答区引用选择器：保持为空，不抓全页；信源仅靠网络流补充
         "cite": "",
+        # 有来源面板时允许通用展开；找不到入口会直接跳过，不会退回全页链接
+        "cite_expand": True,
         "min_wait_secs": 12,
         "stable_secs": 8,
         "min_answer_chars": 300,
@@ -545,10 +658,38 @@ class BrowserAdapter(PlatformAdapter):
     _VISIBLE_IFRAMES_JS = """
     () => Array.from(document.querySelectorAll('iframe')).filter(el => {
       const r = el.getBoundingClientRect();
-      const cs = getComputedStyle(el);
-      return r.width > 60 && r.height > 60
-        && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || 1) > 0.1;
+      if (r.width <= 60 || r.height <= 60) return false;
+      // 祖级 display:none / visibility:hidden / opacity:0 也要算隐藏
+      let n = el;
+      while (n && n !== document.documentElement) {
+        const cs = getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden'
+            || Number(cs.opacity || 1) < 0.05) return false;
+        n = n.parentElement;
+      }
+      return true;
     }).map(el => el.src || '')
+    """
+    _VISIBLE_TEXT_JS = """
+    (keywords) => {
+      const out = [];
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode()) && out.length < 6) {
+        const text = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+        if (!text || !keywords.some(k => text.includes(k))) continue;
+        const el = node.parentElement;
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        if (rect.width > 0 && rect.height > 0
+            && cs.display !== 'none' && cs.visibility !== 'hidden'
+            && Number(cs.opacity || 1) > 0.05) {
+          out.push(text.slice(0, 240));
+        }
+      }
+      return out;
+    }
     """
 
     def _answer_scopes(self, page) -> list:
@@ -583,17 +724,22 @@ class BrowserAdapter(PlatformAdapter):
                     f"{where}触发了平台风控（检测到可见的验证弹窗），本次未采集。"
                     "建议：① 勾选「无头运行」关闭改用有头模式；② 降低采集频率；③ 稍后重试"
                 )
-        seen = set()
         for frame in page.frames:
-            if frame.url in seen:
-                continue
-            seen.add(frame.url)
             try:
-                body = frame.inner_text("body", timeout=2000)
+                if frame.parent_frame is not None:
+                    el = frame.frame_element()
+                    if not el.is_visible():
+                        continue
+                hits = frame.evaluate(
+                    self._VISIBLE_TEXT_JS, list(self._CAPTCHA_KEYWORDS)) or []
             except Exception:  # noqa: BLE001
                 continue
-            hit = next((kw for kw in self._CAPTCHA_KEYWORDS if kw in body), None)
-            if hit:
+            if hits:
+                text = str(hits[0])[:240]
+                hit = next(
+                    (kw for kw in self._CAPTCHA_KEYWORDS if kw in text),
+                    text[:60],
+                )
                 raise RuntimeError(
                     f"{where}触发了平台风控（检测到「{hit}」验证弹窗），本次未采集。"
                     "建议：① 去掉「无头运行」勾选改用有头模式；② 降低采集频率；③ 稍后重试"
@@ -1046,51 +1192,103 @@ class BrowserAdapter(PlatformAdapter):
         return links
 
     def _expand_citations(self, page) -> list[dict]:
-        """展开引用面板并只从引用/来源面板里取链接，不再抓全页导航链接。"""
+        """通用展开“N 篇资料 / N 个网页 / 来源”面板，只从面板取链接。
+
+        只点当前回答附近的入口，不点外链，不回退全页 a[href]；最多 200 条。
+        """
         try:
-            trig = page.locator('span.cursor-pointer:has-text("篇资料")')
-            if trig.count():
-                trig.last.click(timeout=3000)
-                page.wait_for_timeout(1500)
+            clicked = bool(page.evaluate(SOURCE_TOGGLE_JS))
         except Exception:  # noqa: BLE001
-            log.info("未找到引用展开入口，跳过面板展开")
-        try:
-            cards = page.locator('[class*="link-title"]')
-            for i in range(min(cards.count(), 6)):
-                try:
-                    cards.nth(i).hover(timeout=1500)
-                    page.wait_for_timeout(300)
-                except Exception:  # noqa: BLE001
+            clicked = False
+        if not clicked:
+            log.info("未找到来源面板展开入口，跳过面板展开")
+            return []
+        page.wait_for_timeout(1800)
+        out: list[dict] = []
+        seen: set[str] = set()
+        stale = 0
+        for _ in range(3):
+            try:
+                items = page.evaluate(SOURCE_PANEL_LINKS_JS) or []
+            except Exception:  # noqa: BLE001
+                items = []
+            new = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                href = item.get("href") or ""
+                if not isinstance(href, str) or not href.startswith("http"):
+                    continue
+                key = href.split("#", 1)[0]
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({"href": href, "text": item.get("text") or ""})
+                new += 1
+                if len(out) >= 200:
                     break
+            if len(out) >= 200:
+                break
+            if not new:
+                stale += 1
+                if stale >= 2:
+                    break
+            else:
+                stale = 0
+            self._hover_source_items(page)
+            try:
+                page.evaluate(SOURCE_PANEL_SCROLL_JS)
+            except Exception:  # noqa: BLE001
+                pass
+            page.wait_for_timeout(900)
+        self._close_source_panel(page)
+        return out[:200]
+
+    @staticmethod
+    def _hover_source_items(page) -> None:
+        """逐项 hover 来源卡，触发懒渲染；最多 30 个/轮。"""
+        selectors = (
+            '[role="dialog"] [class*="link-title"], '
+            '[class*="source-panel"] [class*="link"], '
+            '[class*="source-list"] [class*="item"], '
+            '[class*="reference"] [class*="link-title"], '
+            '[class*="reference-item"], [class*="source-item"]'
+        )
+        try:
+            items = page.locator(selectors)
+            total = min(items.count(), 30)
+            for i in range(total):
+                try:
+                    item = items.nth(i)
+                    if item.is_visible():
+                        item.hover(timeout=600)
+                        page.wait_for_timeout(80)
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _close_source_panel(page) -> None:
+        """尽力关闭来源面板，避免遮挡下一条操作。"""
+        try:
+            page.keyboard.press("Escape")
         except Exception:  # noqa: BLE001
             pass
         try:
-            return page.evaluate(
-                """() => {
-                    const visible = el => {
-                        const r = el.getBoundingClientRect();
-                        const cs = getComputedStyle(el);
-                        return r.width > 0 && r.height > 0
-                            && cs.display !== 'none' && cs.visibility !== 'hidden';
-                    };
-                    const roots = Array.from(document.querySelectorAll(
-                        '[role="dialog"], [class*="reference"], [class*="cite"], [class*="source-panel"], [class*="link-title"]'
-                    )).filter(visible).slice(-20);
-                    const out = [];
-                    for (const root of roots) {
-                        for (const a of root.querySelectorAll('a[href]')) {
-                            if (!a.href.startsWith('http')) continue;
-                            out.push({
-                                href: a.href,
-                                text: (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim(),
-                            });
-                        }
-                    }
-                    return out.filter(x => !/qianwen\.com|tongyi\.com|mmstat\.com|aliapp\.org|\.aliyun\.com/.test(x.href));
-                }"""
+            close = page.locator(
+                '[role="dialog"] button[aria-label*="关闭"], '
+                '[role="dialog"] [class*="close"]'
             )
+            for i in range(min(close.count(), 3)):
+                try:
+                    if close.nth(i).is_visible():
+                        close.nth(i).click(timeout=1000)
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
         except Exception:  # noqa: BLE001
-            return []
+            pass
 
     @staticmethod
     def _clean_link_text(text: str) -> str:
@@ -1110,11 +1308,7 @@ class BrowserAdapter(PlatformAdapter):
 
     def _citations(self, links) -> list[Citation]:
         # 平台自身域名（chat_url 的 host）不算引用信源
-        own = set()
-        m = re.match(r"https?://([^/]+)", self.cfg.get("chat_url") or "")
-        if m:
-            h = m.group(1).lower()
-            own.add(h[4:] if h.startswith("www.") else h)
+        own = (urlparse(self.cfg.get("chat_url") or "").hostname or "").lower()
         seen: set[str] = set()
         out: list[Citation] = []
         for it in links or []:
@@ -1124,16 +1318,14 @@ class BrowserAdapter(PlatformAdapter):
                 text = it.get("text") or ""
             else:
                 url, text = it or "", ""
-            if not url.startswith("http"):
+            key, host = normalize_citation_url(
+                url, own_host=own, platform_code=self.platform_code)
+            if not key or key in seen:
                 continue
-            host = url.split("/")[2].lower()
-            host = host[4:] if host.startswith("www.") else host
-            if host in seen or host in own:
-                continue
-            seen.add(host)
+            seen.add(key)
             # 标题优先用链接可见文本（真实文章名/应用名），取不到才回退域名
             title = self._clean_link_text(text) or host
-            out.append(Citation(domain=host, url=url, title=title))
+            out.append(Citation(domain=host, url=key, title=title))
             if len(out) >= MAX_CITATIONS:
                 break
         return out

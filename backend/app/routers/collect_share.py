@@ -681,25 +681,22 @@ class DesktopPromptResult(BaseModel):
     platforms: list[DesktopPlatformResult] = []
 
 
-def _citations_from_links(links: list[str], chat_url: str) -> list:
-    """把本机回传的外链归一成 Citation；平台自身域名不算引用信源。"""
+def _citations_from_links(links: list[str], chat_url: str,
+                          platform_code: str = "") -> list:
+    """把本机回传的外链归一成 Citation；平台自身域名不算引用信源。
+
+    按完整 URL 去重，同域名下的不同文章全部保留；最多 200 条。
+    """
     own = (urlparse(chat_url or "").hostname or "").lower()
-    own = own[4:] if own.startswith("www.") else own
     seen: set[str] = set()
     out = []
-    for url in (links or [])[:200]:
-        url = (url or "").strip()
-        if not url.startswith("http"):
+    for url in (links or [])[:400]:
+        key, host = collector.normalize_citation_url(
+            url, own_host=own, platform_code=platform_code)
+        if not key or key in seen:
             continue
-        try:
-            host = (urlparse(url).hostname or "").lower()
-        except ValueError:
-            continue
-        host = host[4:] if host.startswith("www.") else host
-        if not host or host == own or host in seen:
-            continue
-        seen.add(host)
-        out.append(collector.Citation(domain=host, url=url, title=host))
+        seen.add(key)
+        out.append(collector.Citation(domain=host, url=key, title=host))
         if len(out) >= collector.MAX_CITATIONS:
             break
     return out
@@ -767,7 +764,8 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
                 db.query(m.ProductCard).filter(
                     m.ProductCard.answer_id == old.id).delete()
                 db.delete(old)
-            cites = _citations_from_links(pr.links, cfg_by_code[code].get("chat_url") or "")
+            cites = _citations_from_links(
+                pr.links, cfg_by_code[code].get("chat_url") or "", code)
             raw = collector.RawAnswer(
                 answer_text=text, citations=cites,
                 share_url=(pr.share_url or "").strip()[:1000],
@@ -942,7 +940,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.25",
+        "version": "0.1.26",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

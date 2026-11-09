@@ -106,6 +106,8 @@ def main() -> None:
             if "keep-citations" in url
             else [f"https://source.example/article/{i}" for i in range(1, 13)]
         )
+        # 分享页自身 URL 不应进入 citations（即使它出现在页面 <a href> 里）
+        links.append(url)
         if "deepseek.com" in url and "keep-citations" not in url:
             links.append("https://fe-static.deepseek.com/should-not-be-citation.js")
         return {

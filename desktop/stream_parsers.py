@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import copy
 import gzip
 import json
 import re
@@ -258,8 +259,12 @@ def _apply_op(state: dict, op: dict, prefix: str = "") -> None:
     value = op.get("v")
     if not kind:
         # 首帧快照：{"v": {"response": {...}}}
-        if isinstance(value, dict) and "response" in value:
+        if isinstance(value, dict) and "response" in value and not parts:
             _set_path(state, ["response"], value["response"])
+            return
+        # BATCH 内的子操作常省略 o（{"p":"fragments","v":[...]}），按 SET 处理
+        if parts:
+            _set_path(state, parts, value)
         return
     if kind == "SET":
         _set_path(state, parts, value)
@@ -270,6 +275,221 @@ def _apply_op(state: dict, op: dict, prefix: str = "") -> None:
             if isinstance(sub, dict):
                 _apply_op(state, sub, prefix=full)
     # SET/APPEND/BATCH 之外的操作忽略
+
+
+_DEEPSEEK_ANSWER_TYPES = ("RESPONSE", "ANSWER")
+_DEEPSEEK_THINK_TYPES = ("THINK",)
+# 真实 SSE 里穿插的状态裸 token，不是正文
+_DEEPSEEK_STATUS_TOKENS = {
+    "SEARCHING", "THINKING", "FINISHED", "WIP", "TYPING", "PENDING",
+    "DONE", "CONTENT_FILTER",
+}
+
+
+def _deepseek_last_fragment(state: dict) -> tuple[dict, list[str]]:
+    """当前正在写入的 fragment（DeepSeek 用 ``-1`` 表示最后一个）。"""
+    for path in (["response", "fragments", "-1"], ["fragments", "-1"]):
+        frag = _get_path(state, path)
+        if isinstance(frag, dict):
+            return frag, path
+    return {}, []
+
+
+def _normalize_deepseek_event(state: dict, event: dict):
+    """把真实 SSE 的简写事件归一成 ``p/o/v`` 补丁。
+
+    2026-11-09 实测 DeepSeek ``/api/v0/chat/completion``：
+    - 正文增量是裸 ``{"v":"字"}``，没有 ``p``/``o``；
+    - 片段内状态是 ``{"v":[{"p":"status",...},{"p":"content",...}]}``；
+    - 路径事件可能省略 ``o``（默认 SET）。
+    旧实现只处理显式 ``p/o``，导致真实流解析为空、只能退回被截断的 DOM。
+    """
+    p = event.get("p")
+    o = event.get("o")
+    value = event.get("v")
+    if p or o:
+        if not o:
+            return {**event, "o": "SET"}
+        return event
+    if isinstance(value, dict):
+        return event  # 首帧快照 {"v":{"response":{...}}}
+    frag, path = _deepseek_last_fragment(state)
+    if isinstance(value, str):
+        if not frag or not path:
+            return None
+        token = value.strip().upper()
+        if token in _DEEPSEEK_STATUS_TOKENS:
+            return None  # 裸状态 token 不是正文
+        ftype = str(frag.get("type") or "").upper()
+        if ftype in _DEEPSEEK_ANSWER_TYPES or ftype in _DEEPSEEK_THINK_TYPES:
+            return {"p": "/".join(path + ["content"]), "o": "APPEND", "v": value}
+        return None
+    if isinstance(value, list) and frag and path:
+        # 片段内相对补丁：{"v":[{"p":"status"...},{"p":"content"...}]}
+        return {"p": "/".join(path), "o": "BATCH", "v": value}
+    return event
+
+
+def _deepseek_merge_text(old: str, new: str) -> str:
+    """合并 DeepSeek 片段内容：兼容增量 delta 与累计全文快照。"""
+    old = old or ""
+    new = new or ""
+    if not old:
+        return new
+    if not new or new == old:
+        return old
+    if new.startswith(old):
+        return new  # 累计快照
+    if old.startswith(new) or old.endswith(new):
+        return old  # 重复前缀/后缀
+    return old + new
+
+
+class _DeepSeekTracker:
+    """在补丁被 SET 覆盖前保留所有 fragment 内容。
+
+    DeepSeek 的内容过滤/撤回会用 ``TEMPLATE_RESPONSE`` 覆盖原 fragments：
+    ``{"p":"fragments","v":[{"type":"TEMPLATE_RESPONSE","content":"..."}]}``。
+    如果只看最终 state，原回答会丢失，模板文案还会被当成正文。
+    这里按 fragment 类型分别记录，``TEMPLATE_RESPONSE`` 只作为过滤信号。
+    """
+
+    def __init__(self) -> None:
+        self.records: dict[tuple[str, str], dict] = {}
+        self.order: list[tuple[str, str]] = []
+        self.status = ""
+        self.content_filtered = False
+
+    def _record(self, frag: dict, path: list[str], text, mode: str) -> None:
+        ftype = str(frag.get("type") or "").upper()
+        if not ftype:
+            return
+        if "TEMPLATE_RESPONSE" in ftype:
+            self.content_filtered = True
+        if not isinstance(text, str):
+            text = ""
+        fid = frag.get("id")
+        key = f"id:{fid}" if fid is not None else "/".join(path)
+        rkey = (key, ftype)
+        if rkey not in self.records:
+            self.records[rkey] = {"text": "", "order": len(self.order)}
+            self.order.append(rkey)
+        if text:
+            rec = self.records[rkey]
+            rec["text"] = _deepseek_merge_text(rec["text"], text)
+
+    def _observe_snapshot(self, node, path: list[str]) -> None:
+        if isinstance(node, dict):
+            if "type" in node and any("fragment" in p.lower() for p in path):
+                self._record(node, path, node.get("content"), "SET")
+            status = node.get("status")
+            if isinstance(status, str) and path in ([], ["response"]):
+                self.status = status.upper()
+                if "FILTER" in self.status:
+                    self.content_filtered = True
+            for key, value in node.items():
+                if key in ("content", "status"):
+                    continue
+                self._observe_snapshot(value, path + [str(key)])
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                self._observe_snapshot(item, path + [str(i)])
+
+    def observe(self, state: dict, event: dict, prefix: str = "") -> None:
+        if not isinstance(event, dict):
+            return
+        p = str(event.get("p") or "").strip("/")
+        full = "/".join(x for x in (prefix.strip("/"), p) if x)
+        parts = [x for x in full.split("/") if x]
+        kind = str(event.get("o") or "").upper()
+        value = event.get("v")
+        if not kind:
+            if isinstance(value, dict) and not parts:
+                if isinstance(value.get("response"), dict):
+                    self._observe_snapshot(value["response"], ["response"])
+                else:
+                    self._observe_snapshot(value, parts)
+                return
+            # 省略 o 的子操作按 SET 处理（真实 DeepSeek BATCH 子项）
+            kind = "SET"
+        if kind == "BATCH":
+            # BATCH 内可能先建 fragment 再 APPEND content；用临时 state 让后续
+            # 子操作能看到前面子操作的结果，避免漏掉同一批里的正文增量。
+            scratch = copy.deepcopy(state)
+            for sub in value if isinstance(value, list) else []:
+                if isinstance(sub, dict):
+                    # 子操作也要深拷贝：_apply_op(scratch) 会修改 fragment dict，
+                    # 不能把原事件里的对象提前改掉，否则真实 apply 时增量会翻倍。
+                    sub = copy.deepcopy(sub)
+                    self.observe(scratch, sub, prefix=full)
+                    _apply_op(scratch, sub, prefix=full)
+            return
+        if parts and parts[-1].lower() == "status" and isinstance(value, str):
+            self.status = value.upper()
+            if "FILTER" in self.status:
+                self.content_filtered = True
+            return
+        if parts and parts[-1].lower() == "content":
+            frag = _get_path(state, parts[:-1])
+            if isinstance(frag, dict):
+                self._record(frag, parts[:-1], value, kind)
+            return
+        if any("fragment" in x.lower() for x in parts):
+            if isinstance(value, list):
+                base = 0
+                if kind == "APPEND":
+                    existing = _get_path(state, parts)
+                    base = len(existing) if isinstance(existing, list) else 0
+                for i, item in enumerate(value):
+                    if isinstance(item, dict) and item.get("type"):
+                        self._record(item, parts + [str(base + i)],
+                                     item.get("content"), kind)
+            elif isinstance(value, dict) and value.get("type"):
+                self._record(value, parts, value.get("content"), kind)
+            return
+        self._observe_snapshot(value, parts)
+
+    def _joined(self, types: tuple[str, ...]) -> str:
+        parts = [
+            self.records[key]["text"]
+            for key in self.order
+            if key[1] in types and self.records[key]["text"]
+        ]
+        return _accumulate(parts).strip()
+
+    def answer_text(self) -> str:
+        return self._joined(_DEEPSEEK_ANSWER_TYPES)
+
+    def thinking_text(self) -> str:
+        return self._joined(_DEEPSEEK_THINK_TYPES)
+
+
+def _deepseek_final_fragments(state: dict) -> tuple[list[str], list[str], bool]:
+    """从最终 state 提取正文/思考 fragment；TEMPLATE_RESPONSE 只返回过滤标记。"""
+    resp = state.get("response")
+    if not isinstance(resp, dict):
+        resp = state
+    fragments = resp.get("fragments")
+    if not isinstance(fragments, list):
+        fragments = state.get("fragments")
+    answer_parts: list[str] = []
+    think_parts: list[str] = []
+    template = False
+    for frag in fragments if isinstance(fragments, list) else []:
+        if not isinstance(frag, dict):
+            continue
+        ftype = str(frag.get("type") or "").upper()
+        content = frag.get("content")
+        if not isinstance(content, str) or not content:
+            continue
+        if "TEMPLATE_RESPONSE" in ftype:
+            template = True
+            continue
+        if "THINK" in ftype:
+            think_parts.append(content)
+        elif ftype in _DEEPSEEK_ANSWER_TYPES:
+            answer_parts.append(content)
+    return answer_parts, think_parts, template
 
 
 def _dig(data, path: str, default=None):
@@ -296,6 +516,7 @@ def parse_deepseek(body) -> StreamParse:
         out.errors.append("empty body")
         return out
     state: dict = {}
+    tracker = _DeepSeekTracker()
     seen_payloads = 0
     for payload in _sse_payloads(raw):
         payload = payload.strip()
@@ -310,49 +531,70 @@ def parse_deepseek(body) -> StreamParse:
             continue
         seen_payloads += 1
         if isinstance(event, dict):
-            if event.get("p") or event.get("o"):
-                _apply_op(state, event)
-            elif isinstance(event.get("v"), dict):
-                _apply_op(state, event)
+            # 把真实 SSE 的裸增量/省略 o 的路径事件归一成标准补丁。
+            normalized = _normalize_deepseek_event(state, event)
+            if normalized is not None:
+                # 先记录 fragment 再应用补丁：TEMPLATE_RESPONSE 覆盖前的正文要留住
+                tracker.observe(state, normalized)
+                if (normalized.get("p") or normalized.get("o")
+                        or isinstance(normalized.get("v"), dict)):
+                    _apply_op(state, normalized)
             # 裸 token（{"v": "SEARCHING"}）不进入正文
             code = event.get("code")
             if code not in (None, 0) or event.get("biz_code") not in (None, 0):
                 out.errors.append(str(event.get("msg") or event.get("biz_msg") or code)[:200])
     out.meta["payloads"] = seen_payloads
 
-    resp = state.get("response") or {}
+    resp = state.get("response")
     if not isinstance(resp, dict):
-        out.errors.append("response is not an object")
-        return out
+        resp = state
 
-    fragments = resp.get("fragments")
-    answer_parts: list[str] = []
-    think_parts: list[str] = []
-    if isinstance(fragments, list):
-        for frag in fragments:
-            if not isinstance(frag, dict):
-                continue
-            ftype = str(frag.get("type") or "").upper()
-            content = frag.get("content")
-            if not isinstance(content, str) or not content:
-                continue
-            if "THINK" in ftype:
-                think_parts.append(content)
-            elif ftype in ("RESPONSE", "ANSWER"):
-                answer_parts.append(content)
-    text = "".join(answer_parts).strip()
+    final_answer, final_think, final_template = _deepseek_final_fragments(state)
+    final_answer_text = "".join(final_answer).strip()
+    final_think_text = "".join(final_think).strip()
+    # 过滤前的 tracker 正文与最终 state 正文取更完整的一份
+    text = tracker.answer_text()
+    if len(final_answer_text) > len(text):
+        text = final_answer_text
     if not text and isinstance(resp.get("content"), str):
         text = resp["content"].strip()
+    thinking = tracker.thinking_text()
+    if len(final_think_text) > len(thinking):
+        thinking = final_think_text
     out.text = text
-    out.thinking = "".join(think_parts).strip()
+    out.thinking = thinking
+
+    filtered = bool(
+        tracker.content_filtered or final_template
+        or "FILTER" in str(tracker.status)
+    )
+    if filtered:
+        out.meta["content_filtered"] = True
+        if text:
+            out.errors.append("content filtered; recovered pre-filter fragments")
+        else:
+            out.errors.append("content filtered; no answer fragment before filter")
 
     finish = resp.get("finish_reason")
-    status = str(resp.get("status") or "").upper()
+    status = str(
+        resp.get("status") or state.get("status") or tracker.status or ""
+    ).upper()
     out.finish_reason = str(finish or status or "")
-    out.complete = bool(finish) or status in ("FINISHED", "COMPLETED", "DONE")
+    out.complete = (
+        bool(finish)
+        or status in ("FINISHED", "COMPLETED", "DONE", "CONTENT_FILTER")
+        or filtered
+    )
 
-    results = resp.get("search_results")
-    if isinstance(results, list):
+    # 引用来源：顶层 search_results + 各 fragment 的 results
+    # 真实流把搜索结果挂在 SEARCH fragment 下，顶层通常没有 search_results。
+    result_groups = [resp.get("search_results"), state.get("search_results")]
+    for frag in resp.get("fragments") or state.get("fragments") or []:
+        if isinstance(frag, dict):
+            result_groups.append(frag.get("results"))
+    for results in result_groups:
+        if not isinstance(results, list):
+            continue
         for item in results:
             if not isinstance(item, dict):
                 continue

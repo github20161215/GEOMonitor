@@ -38,6 +38,7 @@ from .collector import (
     Citation,
     PlatformAdapter,
     RawAnswer,
+    normalize_citation_url,
     register_adapter,
 )
 
@@ -290,29 +291,34 @@ class HTTPChatAdapter(PlatformAdapter):
         return text, structured, _find_share_url(data, self.platform_code) or _find_share_url_in_text(text, self.platform_code)
 
     def _citations(self, text: str, structured: list[dict], exclude: set[str] | None = None) -> list[Citation]:
+        own = (urlparse(self.cfg.get("chat_url") or "").hostname or "").lower()
         excluded = {x for x in (exclude or set()) if x}
+        excluded_keys: set[str] = set()
+        for x in excluded:
+            key, _ = normalize_citation_url(
+                x, own_host=own, platform_code=self.platform_code)
+            if key:
+                excluded_keys.add(key)
         seen: set[str] = set()
         out: list[Citation] = []
+
+        def _add(url: str, title: str = "") -> bool:
+            """加入一条信源；达到总数上限时返回 True。"""
+            if not url or url in excluded:
+                return False
+            key, host = normalize_citation_url(
+                url, own_host=own, platform_code=self.platform_code)
+            if not key or key in excluded_keys or key in seen:
+                return False
+            seen.add(key)
+            out.append(Citation(domain=host, url=key, title=title or host))
+            return len(out) >= MAX_CITATIONS
+
         for item in structured:
-            url = item.get("url", "")
-            if url in excluded:
-                continue
-            domain = _domain(url)
-            if not domain or domain in seen:
-                continue
-            seen.add(domain)
-            out.append(Citation(domain=domain, url=url, title=item.get("title") or domain))
-            if len(out) >= MAX_CITATIONS:
+            if _add(item.get("url", ""), item.get("title") or ""):
                 return out
         for url in URL_RE.findall(text):
-            if url in excluded:
-                continue
-            domain = _domain(url)
-            if not domain or domain in seen:
-                continue
-            seen.add(domain)
-            out.append(Citation(domain=domain, url=url, title=domain))
-            if len(out) >= MAX_CITATIONS:
+            if _add(url):
                 break
         return out
 

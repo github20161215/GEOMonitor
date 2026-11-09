@@ -104,6 +104,135 @@ def main() -> None:
     broken = parse_stream("deepseek", b"data: {not json}\n\n")
     assert broken.text == "" and broken.errors
 
+    # ---- DeepSeek 内容过滤/撤回：TEMPLATE_RESPONSE 不能当正文 ----
+    # 过滤事件会用 TEMPLATE_RESPONSE 覆盖 fragments；过滤前的 RESPONSE 必须保留。
+    filtered = parse_deepseek(sse([
+        {"v": {"response": {"fragments": []}}},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"type": "RESPONSE", "content": "过滤前的完整回答"}]},
+        {"p": "response/fragments/0/content", "o": "APPEND", "v": "第二段。"},
+        {"p": "response/status", "o": "SET", "v": "CONTENT_FILTER"},
+        {"p": "response/fragments", "o": "SET",
+         "v": [{"id": 3, "type": "TEMPLATE_RESPONSE",
+                "content": "Sorry, that's beyond my current scope."}]},
+    ]))
+    assert filtered.text == "过滤前的完整回答第二段。", repr(filtered.text)
+    assert filtered.meta.get("content_filtered") is True
+    assert filtered.complete is True
+    assert "Sorry" not in filtered.text
+    assert any("content filtered" in e for e in filtered.errors), filtered.errors
+
+    # 模板作为独立 fragment 追加时，也不能拼进正文。
+    templated = parse_deepseek(sse([
+        {"v": {"response": {"fragments": []}}},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"type": "RESPONSE", "content": "正常回答。"}]},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"type": "TEMPLATE_RESPONSE", "content": "Sorry..."}]},
+        {"p": "response/finish_reason", "o": "SET", "v": "stop"},
+    ]))
+    assert templated.text == "正常回答。", repr(templated.text)
+    assert templated.meta.get("content_filtered") is True
+
+    # 过滤发生在任何正文之前：返回空文本，交给 DOM 兜底，不能返回模板文案。
+    empty_filtered = parse_deepseek(sse([
+        {"v": {"response": {"fragments": []}}},
+        {"p": "response/fragments", "o": "SET",
+         "v": [{"type": "TEMPLATE_RESPONSE", "content": "Sorry..."}]},
+    ]))
+    assert empty_filtered.text == ""
+    assert empty_filtered.meta.get("content_filtered") is True
+
+    # 顶层 fragments/status 路径（不带 response/ 前缀）也要兼容。
+    top_level = parse_deepseek(sse([
+        {"p": "fragments", "o": "APPEND",
+         "v": [{"type": "RESPONSE", "content": "路径兼容"}]},
+        {"p": "status", "o": "SET", "v": "CONTENT_FILTER"},
+    ]))
+    assert top_level.text == "路径兼容", repr(top_level.text)
+    assert top_level.meta.get("content_filtered") is True
+
+    # 累计快照型内容不能被重复拼接。
+    cumulative = parse_deepseek(sse([
+        {"v": {"response": {"fragments": []}}},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"type": "RESPONSE", "content": "完整"}]},
+        {"p": "response/fragments/0/content", "o": "SET", "v": "完整回答"},
+    ]))
+    assert cumulative.text == "完整回答", repr(cumulative.text)
+
+    # BATCH 里同时下发 CONTENT_FILTER + TEMPLATE_RESPONSE，也要保留过滤前正文。
+    batch_filtered = parse_deepseek(sse([
+        {"v": {"response": {"fragments": []}}},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"type": "RESPONSE", "content": "批处理前正文"}]},
+        {"o": "BATCH", "v": [
+            {"p": "response/status", "o": "SET", "v": "CONTENT_FILTER"},
+            {"p": "response/fragments", "o": "SET",
+             "v": [{"type": "TEMPLATE_RESPONSE", "content": "Sorry..."}]},
+        ]},
+    ]))
+    assert batch_filtered.text == "批处理前正文", repr(batch_filtered.text)
+    assert batch_filtered.meta.get("content_filtered") is True
+
+    # 同一 BATCH 内先建 fragment 再 APPEND content，正文增量不能漏。
+    batch_append = parse_deepseek(sse([
+        {"v": {"response": {"fragments": []}}},
+        {"o": "BATCH", "v": [
+            {"p": "response/fragments", "o": "APPEND",
+             "v": [{"type": "RESPONSE", "content": "批处理正文"}]},
+            {"p": "response/fragments/0/content", "o": "APPEND", "v": "，增量"},
+        ]},
+    ]))
+    assert batch_append.text == "批处理正文，增量", repr(batch_append.text)
+
+    # ---- 2026-11-09 真实 DeepSeek SSE：裸增量 {"v":"字"} + 省略 o 的路径 ----
+    real_shape = parse_deepseek(sse([
+        {"v": {"response": {"status": "WIP", "fragments": [
+            {"id": 2, "type": "SEARCH", "status": "WIP", "content": None},
+        ]}}},
+        {"p": "response/fragments/-1", "o": "BATCH", "v": [
+            {"p": "queries", "v": []},
+            {"p": "results", "v": [
+                {"url": "https://example.com/s1", "title": "来源一"},
+                {"url": "https://example.com/s2", "title": "来源二"},
+            ]},
+        ]},
+        {"v": [{"p": "status", "v": "FINISHED"},
+               {"p": "content", "v": "搜索到 2 个网页"}]},
+        {"p": "response/has_pending_fragment", "v": True},
+        {"p": "response", "o": "BATCH", "v": [{"p": "fragments", "v": [
+            {"id": 2, "type": "SEARCH", "status": "FINISHED",
+             "content": "搜索到 2 个网页",
+             "results": [{"url": "https://example.com/s1"},
+                         {"url": "https://example.com/s2"}]},
+            {"id": 3, "type": "RESPONSE", "content": "数据中心"},
+        ]}]},
+        {"p": "response/fragments/-1/content", "o": "APPEND", "v": "交换机"},
+        {"v": "市场"},
+        {"v": "的主流厂商。"},
+        {"v": "SEARCHING"},
+        {"p": "response/status", "o": "SET", "v": "FINISHED"},
+    ]))
+    assert real_shape.text == "数据中心交换机市场的主流厂商。", repr(real_shape.text)
+    assert real_shape.complete is True
+    assert not real_shape.errors, real_shape.errors
+    assert "https://example.com/s1" in real_shape.citations, real_shape.citations
+    assert "https://example.com/s2" in real_shape.citations, real_shape.citations
+    assert "搜索到" not in real_shape.text, repr(real_shape.text)
+
+    # 裸增量只追加到当前 RESPONSE；搜索状态不能混入正文。
+    assert parse_deepseek(sse([
+        {"v": {"response": {"fragments": [
+            {"id": 1, "type": "SEARCH", "status": "WIP", "content": None},
+        ]}}},
+        {"p": "response/fragments", "o": "APPEND",
+         "v": [{"id": 2, "type": "RESPONSE", "content": "开头"}]},
+        {"v": "第一段"},
+        {"v": "，第二段"},
+        {"p": "response/finish_reason", "o": "SET", "v": "stop"},
+    ])).text == "开头第一段，第二段"
+
     # 通用兜底：常见 content/delta 字段
     generic = parse_generic(sse([
         {"content": "第一段"},
