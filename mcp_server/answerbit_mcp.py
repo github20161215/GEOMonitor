@@ -541,9 +541,12 @@ def answerbit_record_share_collect(
 ) -> dict:
     """从公开分享链接采集问答正文、信源并截分享页整页图。
 
-    模式一：只传 answer_id，处理后台已创建的分享记录。
-      - 记录没有 share_url 时立即终止，不新建、不修改、不截图；
+    模式一：传 answer_id，处理后台已创建的分享记录。
+      - 只传 answer_id：使用记录已有分享链接；没有时立即终止，不新建、不修改、不截图；
+      - 同时传 answer_id + share_url：用传入的新链接采集，成功后自动修正记录的
+        分享链接和平台；新链接无效返回 422，采集失败不修改原记录；
       - 可附带 prompt_id，确认并修正该记录归属的真实提问。
+      - 返回 share_url_updated / previous_share_url 标识是否发生链接修正。
     模式二：传 prompt_id + share_url，新建回答记录。
       - 相同品牌和分享链接已存在时，自动更新已有记录，避免重复。
     分享页成功提取正文后会标记 is_complete=true；信源收集全部可识别链接，不使用普通采集的 3 条上限。

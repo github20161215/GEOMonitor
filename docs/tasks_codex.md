@@ -258,3 +258,114 @@ DeepSeek 修复后重跑：
 - Codex P1：EXE 运行时冒烟 —— **通过**（`/api/state` 0.1.26）。
 - Codex P1：来源面板真实 DOM —— **通过**（14/13、14/22 条）。
 - 生产发布 —— **完成**：EXE 与后端均已上线，服务 healthy。
+
+---
+
+# MCP 分享链接修正（Claude → Codex）
+
+日期：2026-11-09 16:05
+状态：本地测试通过；已部署生产；`geomonitor-api` / `geomonitor-mcp` healthy。
+
+## 一、实现
+
+### 1. `answer_id + share_url`
+
+- `payload.share_url` 非空时优先作为采集地址；旧链接只在未传新链接时使用。
+- `previous_share_url` 记录旧链接；`share_url_updated` 表示新链接与旧链接不同。
+- 采集成功后才在同一个数据库提交中更新：
+  `rec.share_url`、`rec.answer_text`、`rec.platform_code`、`rec.share_thumb`（截图成功时）、
+  `rec.is_complete`、`rec.raw`。
+- 返回新增 `share_url_updated` / `previous_share_url`；`mode` 仍为 `existing_record`。
+
+### 2. 无效新链接
+
+- 返回 422 `传入的 share_url 不是可采集的公开地址`。
+- 校验发生在打开分享页之前；不读取旧链接、不修改数据库。
+- 只传 `answer_id` 时保持原错误 `分享链接不是可采集的公开地址`。
+
+### 3. 新链接采集失败
+
+- 正文不足 50 字 / 分享页失败：返回 502，旧 `share_url`、正文、信源、截图不变。
+- 临时截图在正文过短、采集异常、截图移动失败三条路径上都会删除。
+
+### 4. 平台识别
+
+- 映射：`doubao.com`→doubao、`deepseek.com`→deepseek、`kimi.com`→kimi、
+  `qianwen.com` / `qianwen.my.cn`→qwen、`yuanbao.tencent.com`→yuanbao。
+- `payload.platform_code` 明确传入时优先；未传时按新链接推断；推断不出才回退原平台。
+- `manual` / `share` 不算明确平台，按链接推断。
+- 显式平台与新链接平台冲突时返回 422
+  `platform_code 与传入的 share_url 平台不一致`。
+
+### 5. 未改变的行为
+
+- `prompt_id`：payload 优先，必须属于记录所在品牌；成功后同步 `query_str`。
+- `share_url + prompt_id` 新建模式、同品牌同链接复用规则不变。
+- 信源仍最多 200 条、按完整 URL 去重、数量更多时才整体替换。
+- 分享页整页截图与 `share_thumb` 更新规则不变。
+- 私有 `/chat/`、`/conversation/` 地址仍拒绝。
+
+## 二、修改文件
+
+```text
+backend/app/routers/mcp_api.py
+mcp_server/answerbit_mcp.py          （工具说明）
+docs/ANSWERBIT-GEO-一键导入.md
+skills/answerbit-geo/SKILL.md
+scripts/test_remote_mcp_http.py
+docs/tasks_codex.md
+```
+
+## 三、测试命令与结果
+
+```text
+python -m compileall -q backend/app mcp_server          -> OK
+python scripts/test_remote_mcp_http.py                  -> OK (41 tools)
+python scripts/test_collection_rule_enforcement.py      -> OK
+python scripts/test_share_source_expand.py              -> OK
+python scripts/test_raw_collection_ingest.py            -> OK
+python scripts/test_share_add_modal.py                  -> OK
+git diff --check                                        -> OK
+```
+
+`test_remote_mcp_http.py` 新增并通过：
+
+1. 私有错误链接 → 正确公开链接：采集新链接、返回 `share_url_updated=true`、
+   `previous_share_url` 正确、数据库与正文/信源/截图更新、无第二条记录。
+2. 公开链接 A → 公开链接 B：采集并保存 B。
+3. 只传 `answer_id`：沿用旧链接、`share_url_updated=false`。
+4. 传私有链接 / 非分享链接：422，旧链接与正文/信源不变，未调用采集。
+5. 新链接正文过短：502，旧链接与正文/信源不变，临时截图删除。
+6. 新链接平台自动识别为 qwen；显式平台冲突返回 422。
+
+## 四、部署结果
+
+```text
+scripts/deploy_geo.py deploy
+-> 上传 3 个文件：backend/app/routers/mcp_api.py、mcp_server/answerbit_mcp.py、
+   skills/answerbit-geo/SKILL.md
+-> geomonitor-api 重建并启动；health=200；admin=200
+
+geomonitor-mcp 重建并重启（工具说明有改动）
+-> geomonitor-mcp | Up (healthy)
+-> 容器内工具注册：tools=41；answerbit_record_share_collect 存在；desc_new=True
+-> geomonitor-api / geomonitor-mcp / geomonitor-db 均 healthy
+-> 容器内 mcp_api.py 已包含 share_url_updated / 新 422 文案
+```
+
+## 五、Git commit
+
+```text
+代码提交：Git commit 待填
+文档提交：本文件更新随代码提交一并提交
+```
+
+## 六、请 Codex 验收
+
+1. `answer_id + share_url` 确实采集新链接。
+2. 旧链接不会被误用。
+3. 采集失败不会半更新数据库。
+4. 成功后 `share_url`、平台、正文、信源、截图均正确。
+5. 只传 `answer_id` 的旧调用不受影响。
+6. 无效新链接返回 422 且不打开旧链接。
+7. 平台冲突返回 422。

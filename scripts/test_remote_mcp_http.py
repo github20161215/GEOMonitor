@@ -82,13 +82,55 @@ def main() -> None:
             query_str="MCP accuracy rate test", answer_text="keep citations",
             share_url="https://chat.deepseek.com/share/keep-citations",
         )
+        answer_wrong_private = m.AnswerRecord(
+            id="answer-wrong-private", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP share correction", answer_text="old private answer",
+            share_url="https://chat.deepseek.com/a/chat/s/wrong",
+        )
+        answer_wrong_public = m.AnswerRecord(
+            id="answer-wrong-public", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP share correction", answer_text="old public answer",
+            share_url="https://chat.deepseek.com/share/wrong-public",
+        )
+        answer_invalid_link = m.AnswerRecord(
+            id="answer-invalid-link", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP share correction", answer_text="old invalid-target answer",
+            share_url="https://chat.deepseek.com/share/valid-old",
+        )
+        answer_short_link = m.AnswerRecord(
+            id="answer-short-link", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP share correction", answer_text="old short answer",
+            share_url="https://chat.deepseek.com/share/keep-old-short",
+        )
+        answer_platform_infer = m.AnswerRecord(
+            id="answer-platform-infer", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP share correction", answer_text="old platform answer",
+            share_url="https://chat.deepseek.com/share/old-infer",
+        )
+        answer_only_id = m.AnswerRecord(
+            id="answer-only-id", brand_id="brand-test",
+            prompt_id="prompt-test", platform_code="manual",
+            query_str="MCP share correction", answer_text="only id answer",
+            share_url="https://chat.deepseek.com/share/only-id",
+        )
         db.add_all([admin, token, brand, prompt, answer, answer_without_share,
-                    answer_keep_citations])
+                    answer_keep_citations, answer_wrong_private, answer_wrong_public,
+                    answer_invalid_link, answer_short_link, answer_platform_infer,
+                    answer_only_id])
         db.add_all([
             m.Citation(answer_id="answer-keep-citations", domain="old-a.example",
                        url="https://old-a.example/1", title="old-a"),
             m.Citation(answer_id="answer-keep-citations", domain="old-b.example",
                        url="https://old-b.example/2", title="old-b"),
+            m.Citation(answer_id="answer-invalid-link", domain="invalid-old.example",
+                       url="https://invalid-old.example/1", title="invalid-old"),
+            m.Citation(answer_id="answer-short-link", domain="short-old.example",
+                       url="https://short-old.example/1", title="short-old"),
         ])
         db.commit()
 
@@ -97,10 +139,17 @@ def main() -> None:
     from mcp_server.remote_server import app as remote_mcp_app  # noqa: E402
 
     mcp_api_module.SHOT_DIR = Path(shot_root)
+    captured_urls: list[str] = []
 
     def fake_share_capture(url: str, out_path: Path):
+        captured_urls.append(url)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"x" * 4000)
+        if "short-fail" in url:
+            return {
+                "ok": True, "bytes": 4000, "text_len": 10,
+                "text": "太短", "links": [], "reason": "", "elapsed_ms": 10,
+            }
         links = (
             ["https://source.example/keep-only"]
             if "keep-citations" in url
@@ -176,6 +225,27 @@ def main() -> None:
                         assert not response.isError, payload
                         return json.loads(payload)
 
+                    async def tool_error(name: str, arguments: dict) -> str:
+                        response = await session.call_tool(name, arguments)
+                        payload = " ".join(
+                            block.text for block in response.content if hasattr(block, "text")
+                        )
+                        assert response.isError, payload
+                        return payload
+
+                    def fetch_record(answer_id: str) -> dict:
+                        with SessionLocal() as db:
+                            rec = db.get(m.AnswerRecord, answer_id)
+                            assert rec is not None
+                            return {
+                                "share_url": rec.share_url,
+                                "answer_text": rec.answer_text,
+                                "platform_code": rec.platform_code,
+                                "share_thumb": rec.share_thumb,
+                                "citation_count": db.query(m.Citation)
+                                .filter(m.Citation.answer_id == answer_id).count(),
+                            }
+
                     before = await tool_json("answerbit_record_get", {
                         "answer_id": "answer-test",
                     })
@@ -244,6 +314,122 @@ def main() -> None:
                     assert kept["stored_citation_count"] == 2
                     assert kept["citations_replaced"] is False
                     assert len(kept["record"]["citations"]) == 2
+
+                    # 测试 1：私有错误链接 → 正确公开链接
+                    captures_before_fix = len(captured_urls)
+                    fixed_private = await tool_json("answerbit_record_share_collect", {
+                        "answer_id": "answer-wrong-private",
+                        "share_url": "https://chat.deepseek.com/share/correct",
+                    })
+                    assert fixed_private["mode"] == "existing_record"
+                    assert fixed_private["share_url_updated"] is True
+                    assert fixed_private["previous_share_url"] == \
+                        "https://chat.deepseek.com/a/chat/s/wrong"
+                    assert fixed_private["record"]["share_url"] == \
+                        "https://chat.deepseek.com/share/correct"
+                    assert captured_urls[-1] == "https://chat.deepseek.com/share/correct"
+                    assert len(captured_urls) == captures_before_fix + 1
+                    assert fixed_private["answer_chars"] > 50
+                    assert fixed_private["citation_count"] == 12
+                    assert fixed_private["screenshot_ok"] is True
+                    assert fixed_private["record"]["share_thumb"].endswith("/share-shot.png")
+                    fixed_private_db = fetch_record("answer-wrong-private")
+                    assert fixed_private_db["share_url"] == \
+                        "https://chat.deepseek.com/share/correct"
+                    assert "这是分享页采集到的有效正文" in fixed_private_db["answer_text"]
+                    assert fixed_private_db["platform_code"] == "deepseek"
+                    assert fixed_private_db["citation_count"] == 12
+                    with SessionLocal() as db:
+                        same_url = db.query(m.AnswerRecord).filter(
+                            m.AnswerRecord.brand_id == "brand-test",
+                            m.AnswerRecord.share_url ==
+                            "https://chat.deepseek.com/share/correct",
+                        ).count()
+                    assert same_url == 1
+
+                    # 测试 2：公开链接 A → 另一个公开链接 B
+                    fixed_public = await tool_json("answerbit_record_share_collect", {
+                        "answer_id": "answer-wrong-public",
+                        "share_url": "https://chat.deepseek.com/share/correct-public",
+                    })
+                    assert fixed_public["share_url_updated"] is True
+                    assert fixed_public["previous_share_url"] == \
+                        "https://chat.deepseek.com/share/wrong-public"
+                    assert captured_urls[-1] == \
+                        "https://chat.deepseek.com/share/correct-public"
+                    assert fixed_public["record"]["share_url"] == \
+                        "https://chat.deepseek.com/share/correct-public"
+                    assert fetch_record("answer-wrong-public")["share_url"] == \
+                        "https://chat.deepseek.com/share/correct-public"
+
+                    # 测试 3：只传 answer_id，沿用旧链接且不标记修正
+                    only_id = await tool_json("answerbit_record_share_collect", {
+                        "answer_id": "answer-only-id",
+                    })
+                    assert only_id["share_url_updated"] is False
+                    assert only_id["previous_share_url"] == ""
+                    assert only_id["record"]["share_url"] == \
+                        "https://chat.deepseek.com/share/only-id"
+                    assert captured_urls[-1] == "https://chat.deepseek.com/share/only-id"
+                    assert fetch_record("answer-only-id")["share_url"] == \
+                        "https://chat.deepseek.com/share/only-id"
+
+                    # 测试 4：无效新链接，422 且不打开旧链接、不修改记录
+                    captures_before_invalid = len(captured_urls)
+                    for bad_url in (
+                        "https://chat.deepseek.com/a/chat/s/private",
+                        "https://example.com/not-a-share",
+                    ):
+                        invalid_err = await tool_error(
+                            "answerbit_record_share_collect", {
+                                "answer_id": "answer-invalid-link",
+                                "share_url": bad_url,
+                            })
+                        assert "传入的 share_url 不是可采集的公开地址" in invalid_err
+                    assert len(captured_urls) == captures_before_invalid
+                    invalid_db = fetch_record("answer-invalid-link")
+                    assert invalid_db["share_url"] == \
+                        "https://chat.deepseek.com/share/valid-old"
+                    assert invalid_db["answer_text"] == "old invalid-target answer"
+                    assert invalid_db["citation_count"] == 1
+
+                    # 测试 5：新链接正文过短，502 且数据库不变、临时截图删除
+                    short_err = await tool_error("answerbit_record_share_collect", {
+                        "answer_id": "answer-short-link",
+                        "share_url": "https://chat.deepseek.com/share/short-fail",
+                    })
+                    assert "分享页采集失败" in short_err
+                    assert captured_urls[-1] == \
+                        "https://chat.deepseek.com/share/short-fail"
+                    short_db = fetch_record("answer-short-link")
+                    assert short_db["share_url"] == \
+                        "https://chat.deepseek.com/share/keep-old-short"
+                    assert short_db["answer_text"] == "old short answer"
+                    assert short_db["citation_count"] == 1
+                    assert not list(Path(shot_root).glob("share_collect_*.png"))
+
+                    # 测试 6：按新链接识别平台；显式平台冲突返回 422
+                    inferred = await tool_json("answerbit_record_share_collect", {
+                        "answer_id": "answer-platform-infer",
+                        "share_url": "https://qianwen.my.cn/share/chat/qwen-correct",
+                    })
+                    assert inferred["share_url_updated"] is True
+                    assert inferred["record"]["share_url"] == \
+                        "https://qianwen.my.cn/share/chat/qwen-correct"
+                    inferred_db = fetch_record("answer-platform-infer")
+                    assert inferred_db["platform_code"] == "qwen"
+                    conflict_err = await tool_error(
+                        "answerbit_record_share_collect", {
+                            "answer_id": "answer-platform-infer",
+                            "share_url":
+                                "https://qianwen.my.cn/share/chat/qwen-conflict",
+                            "platform_code": "doubao",
+                        })
+                    assert "platform_code 与传入的 share_url 平台不一致" in conflict_err
+                    conflict_db = fetch_record("answer-platform-infer")
+                    assert conflict_db["share_url"] == \
+                        "https://qianwen.my.cn/share/chat/qwen-correct"
+                    assert conflict_db["platform_code"] == "qwen"
 
                     created = await tool_json("answerbit_record_share_collect", {
                         "prompt_id": "prompt-test",

@@ -1430,6 +1430,8 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
 
     - answer_id 模式：处理后台已创建的占位记录；记录没有分享链接时立即终止。
       可附带 prompt_id，把记录确认归属到正确提问。
+    - answer_id + share_url：用传入的新链接采集，成功后原子修正记录的分享链接和平台；
+      新链接无效时返回 422，采集失败时数据库保持原状。
     - share_url + prompt_id 模式：新建记录；相同品牌和分享链接已存在时复用原记录。
     """
     ctx.ensure("records")
@@ -1444,7 +1446,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         ):
             if host == token or host.endswith("." + token):
                 return code
-        return "share"
+        return ""
 
     with _traced(ctx, "record_share_collect", "records", "share_collect",
                  {"answer_id": payload.answer_id, "prompt_id": payload.prompt_id,
@@ -1452,13 +1454,20 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         rec = None
         prompt = None
         mode = "existing_record" if payload.answer_id else "new_record"
+        requested_url = (payload.share_url or "").strip()
+        previous_share_url = ""
+        share_url_updated = False
         if payload.answer_id:
             rec = ctx.db.get(m.AnswerRecord, payload.answer_id)
             if not rec:
                 raise HTTPException(404, "回答记录不存在")
-            url = (rec.share_url or "").strip()
+            old_share_url = (rec.share_url or "").strip()
+            # 同时传 answer_id + share_url：新链接优先；旧链接只在未传新链接时使用。
+            url = requested_url or old_share_url
             if not url:
                 raise HTTPException(400, "share_url_missing：该回答记录没有分享链接，已终止")
+            share_url_updated = bool(requested_url and requested_url != old_share_url)
+            previous_share_url = old_share_url if share_url_updated else ""
             prompt_id = payload.prompt_id or (rec.prompt_id or "")
             if prompt_id:
                 prompt = ctx.db.get(m.Prompt, prompt_id)
@@ -1467,11 +1476,8 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             brand = ctx.db.get(m.Brand, rec.brand_id)
             if not brand:
                 raise HTTPException(404, "记录所属品牌不存在")
-            platform_code = payload.platform_code.strip() or (rec.platform_code or "")
-            if platform_code in ("", "manual", "share"):
-                platform_code = platform_from_url(url) or platform_code
         else:
-            url = (payload.share_url or "").strip()
+            url = requested_url
             prompt_id = (payload.prompt_id or "").strip()
             if not url:
                 raise HTTPException(422, "answer_id 和 share_url 至少提供一个")
@@ -1489,11 +1495,30 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             ).order_by(m.AnswerRecord.collected_at.desc()).first()
             if rec:
                 mode = "existing_share_url"
-            platform_code = payload.platform_code.strip() or platform_from_url(url)
 
+        inferred_platform = platform_from_url(url)
+        explicit_platform = payload.platform_code.strip()
+        if explicit_platform in ("manual", "share"):
+            explicit_platform = ""
         from ..collector_http import _is_share_url
-        if not _is_share_url(url, platform_code):
+        if not _is_share_url(url, explicit_platform or inferred_platform):
+            if payload.answer_id and requested_url:
+                raise HTTPException(422, "传入的 share_url 不是可采集的公开地址")
             raise HTTPException(422, "分享链接不是可采集的公开地址")
+        if explicit_platform and inferred_platform and explicit_platform != inferred_platform:
+            raise HTTPException(422, "platform_code 与传入的 share_url 平台不一致")
+        if explicit_platform:
+            platform_code = explicit_platform
+        elif payload.answer_id and not requested_url:
+            # 只传 answer_id：保持原行为，仅在原平台为空/占位时才按旧链接推断。
+            platform_code = rec.platform_code or ""
+            if platform_code in ("", "manual", "share"):
+                platform_code = inferred_platform or platform_code
+        elif payload.answer_id:
+            # 传了新链接：能识别就用新平台；识别不了才回退原平台。
+            platform_code = inferred_platform or (rec.platform_code or "") or "share"
+        else:
+            platform_code = inferred_platform or "share"
 
         lock_key = rec.id if rec else f"share:{brand.id}:{url}"
         lock = lock_for(lock_key)
@@ -1503,6 +1528,9 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         tmp_shot = SHOT_DIR / tmp_name
         try:
             shot = share_shot_capture(url, tmp_shot)
+        except Exception:
+            tmp_shot.unlink(missing_ok=True)
+            raise
         finally:
             lock.release()
 
@@ -1565,7 +1593,11 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         if screenshot_ok:
             final_shot = SHOT_DIR / f"{rec.id}.png"
             final_shot.parent.mkdir(parents=True, exist_ok=True)
-            tmp_shot.replace(final_shot)
+            try:
+                tmp_shot.replace(final_shot)
+            except Exception:
+                tmp_shot.unlink(missing_ok=True)
+                raise
             rec.share_thumb = f"{SHOT_URL_PREFIX}{rec.id}/share-shot.png"
         else:
             tmp_shot.unlink(missing_ok=True)
@@ -1580,6 +1612,8 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         return {
             "ok": True,
             "mode": mode,
+            "share_url_updated": share_url_updated,
+            "previous_share_url": previous_share_url,
             "record": d,
             "answer_chars": len(text),
             "citation_count": len(citations),
