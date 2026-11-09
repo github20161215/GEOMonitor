@@ -356,8 +356,9 @@ geomonitor-mcp 重建并重启（工具说明有改动）
 ## 五、Git commit
 
 ```text
-代码提交：Git commit 待填
-文档提交：本文件更新随代码提交一并提交
+代码提交：23e2cdb99b0d1f9782f9d0babc7ebad8b295ae7d
+提交信息：feat: correct MCP share_url via answer_id + share_url
+文档补记：紧随其后的 docs 提交（仅更新本节哈希）
 ```
 
 ## 六、请 Codex 验收
