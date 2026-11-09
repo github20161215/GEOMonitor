@@ -1,8 +1,8 @@
 # 分配采集分享链接高成功率改造（Claude → Codex）
 
 日期：2026-11-09 17:45
-状态：本地实现、合成回归、0.1.28 构建与冒烟完成；**生产部署等待用户明确授权**；
-真实平台量化验收未完成（用户提醒重复提问有封号风险，已停止）。
+状态：0.1.28 已上线；本地/合成回归通过；已有元宝会话只读验证通过（`network_api`）；
+真实 10 条/平台量化验收未完成（用户提醒重复提问有封号风险，已停止重复提问）。
 
 ## 一、总结论
 
@@ -12,15 +12,16 @@
 - 分享入口限定在当前 assistant 消息容器内，不再点全页最后一个“分享”。
 - 网络分享接口优先，弹窗/剪贴板/DOM 逐级兜底，最多 3 次尝试、18 秒上限。
 - 抓取结果写入 `answer_records.raw.share_capture`，后台新增平台统计。
-- 0.1.28 已构建并通过 `/api/state` 冒烟。
+- 0.1.28 已构建、通过 `/api/state` 冒烟并部署生产。
+- 已有元宝会话只读验证通过：`network_api` 命中，
+  `https://yb.tencent.com/s/wJzVCW4Aqaia`，未发送新问题。
 
 **未完成：**
 
 - 真实平台 10 条/平台、自动成功率 ≥95%、最终可处理率 ≥99% 的量化验收。
 - DeepSeek / 千问 / 豆包 / Kimi 的真实分享接口抓包。按任务要求没有猜测 API，
   它们目前仍走 DOM/剪贴板适配器。
-- 生产 0.1.28 EXE 上传与后端部署（安全策略要求用户逐次明确批准）。
-- 部署后用生产服务补采元宝/DeepSeek 一条。
+- 部署后的完整写库补采（元宝/DeepSeek 各一条）未执行；已有会话验证只读、不写库。
 
 ## 二、实现
 
@@ -148,12 +149,31 @@ agent-chat__share-bar
   meta.json（after_click 可见面板）
 ```
 
-### 3. 最终修复的真实验证状态
+### 3. 已有会话只读验证（2026-11-09 17:42，未提问）
 
-- 复制按钮兜底修复**尚未**在真实页面复验。
-- 已用真实保存的 DOM 结构建立合成回归（`/share-bar` 用例），
-  验证复制按钮可被点击、剪贴板 URL 可被提取。
-- 真实 10 条/平台成功率未测，不能宣称达到 ≥95%。
+用户选择“复用已有会话”，从最近会话列表打开 `0Rvksbo4xwe`，不发送任何问题：
+
+```text
+最终 URL：https://yuanbao.tencent.com/chat/naQivTmsDa/0Rvksbo4xwe
+回答字数：1653
+分享链接：https://yb.tencent.com/s/wJzVCW4Aqaia
+share_capture：
+  status=success
+  source=network_api
+  attempt=1
+  adapter=yuanbao
+  share_id=wJzVCW4Aqaia
+  duration_ms=3846
+```
+
+这验证了：
+
+- 当前回答定位正确（不再误标来源卡）；
+- 元宝 `/api/share/general_share` 网络接口 + `shareId` builder 可用；
+- 分享栏/复制路径在真实页面可用；
+- 未发送新问题，账号风险受控。
+
+仍待完成：每个平台 10 条、自动成功率 ≥95% 的量化验收。
 
 ## 四、测试
 
@@ -222,17 +242,28 @@ sha256 `ae5046f1…`），因此本次升级为 0.1.28，避免同版本号覆�
 
 ## 六、生产部署状态
 
-**未完成。** 0.1.28 EXE 上传/后端部署被安全策略拦住，需要用户明确批准
-“把 0.1.28 上传到生产并部署后端”。
-
-当前生产仍是：
+已完成（用户明确批准后执行）：
 
 ```text
-EXE: 0.1.27（ae5046f1…，90,814,262 bytes）
-后端代码版本字符串: 0.1.27
+EXE: 0.1.28 · 89,815,609 bytes
+sha256: 653bd19d73bbe3a2fea5bf49a61dd4a253c1aa29fda923d00cecad1450ae0a5e
+
+生产 EXE：/geomonitor/data/downloads/AnswerBitCollector.exe（同哈希）
+旧 0.1.27 备份：
+/geomonitor/data/downloads/AnswerBitCollector.exe.bak.20261109-0.1.27-prev-ae5046f1
+
+后端：deploy 上传 11 个文件（Dockerfile、admin/index.html、backend 代码、shared/*），
+geomonitor-api 重建并重启；health=200；admin=200
+容器内 shared.share_capture / shared.share_url 可导入；
+/geomonitor/backend/app/routers/collect_share.py version=0.1.28；
+OpenAPI 含 /api/admin/share-capture-stats；
+geomonitor-api / geomonitor-mcp / geomonitor-db 均 healthy。
 ```
 
-本轮没有执行部署后的真实补采，也没有再发送任何平台提问。
+说明：生产原本已经是另一个 0.1.27 构建，因此本次升级为 0.1.28。
+MCP 容器本轮未重建（mcp_server 无改动）。
+部署后没有再用生产分享链接做完整写库采集；已有元宝会话验证是本地采集器
+只读点击分享/复制，不写生产库、不发新问题。
 
 ## 七、未完成与需要用户决策
 
@@ -241,12 +272,13 @@ EXE: 0.1.27（ae5046f1…，90,814,262 bytes）
 2. **真实分享接口抓包**：DeepSeek / 千问 / 豆包 / Kimi；未抓包前不写 API 猜测。
 3. **公开可访问性校验**：当前只校验 URL 形态；未在未登录浏览器验证分享页正文，
    避免额外打开页面/增加风控。
-4. **生产部署**：等待用户逐次批准。
+4. **生产部署**：0.1.28 已完成；部署后的完整写库补采未执行。
 5. **桌面小组件人工补填**：后台预览已有补填+抓取；桌面小组件尚未加逐条补填表单。
 
 ## 八、请 Codex 验收
 
 - 统一规则/抓取器/元宝分享栏结构/元宝 network API builder。
 - 范围限定、重试、失败原因、`raw.share_capture`、后台统计。
-- 本地测试与 0.1.28 构建。
-- **真实成功率与生产部署：未完成，等待用户授权与安全验证方案。**
+- 本地测试与 0.1.28 构建/部署。
+- 已有元宝会话只读验证：**通过**（`network_api`，未发新问题）。
+- **真实成功率量化（10 条/平台 ≥95%）：未完成，需安全验证方案。**
