@@ -327,6 +327,7 @@ def main() -> None:
                         "https://chat.deepseek.com/a/chat/s/wrong"
                     assert fixed_private["record"]["share_url"] == \
                         "https://chat.deepseek.com/share/correct"
+                    assert fixed_private["record"]["platform_code"] == "deepseek"
                     assert captured_urls[-1] == "https://chat.deepseek.com/share/correct"
                     assert len(captured_urls) == captures_before_fix + 1
                     assert fixed_private["answer_chars"] > 50
@@ -416,6 +417,7 @@ def main() -> None:
                     assert inferred["share_url_updated"] is True
                     assert inferred["record"]["share_url"] == \
                         "https://qianwen.my.cn/share/chat/qwen-correct"
+                    assert inferred["record"]["platform_code"] == "qwen"
                     inferred_db = fetch_record("answer-platform-infer")
                     assert inferred_db["platform_code"] == "qwen"
                     conflict_err = await tool_error(
