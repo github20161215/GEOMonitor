@@ -1443,6 +1443,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             ("doubao", "doubao.com"), ("deepseek", "deepseek.com"),
             ("kimi", "kimi.com"), ("qwen", "qianwen.com"),
             ("qwen", "qianwen.my.cn"), ("yuanbao", "yuanbao.tencent.com"),
+            ("yuanbao", "yb.tencent.com"),
         ):
             if host == token or host.endswith("." + token):
                 return code
@@ -1501,12 +1502,12 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
         if explicit_platform in ("manual", "share"):
             explicit_platform = ""
         from ..collector_http import _is_share_url
+        if explicit_platform and inferred_platform and explicit_platform != inferred_platform:
+            raise HTTPException(422, "platform_code 与传入的 share_url 平台不一致")
         if not _is_share_url(url, explicit_platform or inferred_platform):
             if payload.answer_id and requested_url:
                 raise HTTPException(422, "传入的 share_url 不是可采集的公开地址")
             raise HTTPException(422, "分享链接不是可采集的公开地址")
-        if explicit_platform and inferred_platform and explicit_platform != inferred_platform:
-            raise HTTPException(422, "platform_code 与传入的 share_url 平台不一致")
         if explicit_platform:
             platform_code = explicit_platform
         elif payload.answer_id and not requested_url:
@@ -1562,8 +1563,19 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
                 break
 
         citations_replaced = False
+        share_capture_meta = {
+            "status": "success",
+            "source": "manual",
+            "attempt": 1,
+            "adapter": platform_code or "share",
+            "share_id": "",
+            "errors": [],
+        }
         if rec is None:
-            raw = collector.RawAnswer(answer_text=text, citations=citations, share_url=url)
+            raw = collector.RawAnswer(
+                answer_text=text, citations=citations, share_url=url,
+                share_capture=share_capture_meta,
+            )
             rec = collector.write_answer(
                 ctx.db, brand, prompt, raw, platform_code or "share",
                 surface="mcp", extra={"run_id": f"mcp-share-{uuid.uuid4().hex[:12]}"},
@@ -1579,7 +1591,11 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             if prompt is not None:
                 rec.prompt_id = prompt.id
                 rec.query_str = prompt.query_str
-            rec.raw = dict(rec.raw or {}) | {"fetched_from_share": True, "collect_mode": "mcp"}
+            rec.raw = dict(rec.raw or {}) | {
+                "fetched_from_share": True,
+                "collect_mode": "mcp",
+                "share_capture": share_capture_meta,
+            }
             # 信源只做增量升级：只有新提取数量更多时才整体替换，避免少量结果覆盖原列表。
             if len(citations) > stored_citation_count:
                 ctx.db.query(m.Citation).filter(m.Citation.answer_id == rec.id).delete()

@@ -14,6 +14,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import time
 from urllib.parse import urlparse
 
@@ -23,6 +24,20 @@ try:  # 包内运行（python -m desktop.main）
 except ImportError:  # 直接运行（python desktop/main.py）
     from stream_capture import StreamCapture
     from stream_parsers import parse_stream
+
+try:
+    from shared.share_capture import ShareUrlCapturer
+    from shared.share_url import (
+        first_share_url_from_text,
+        normalize_share_url,
+    )
+except ImportError:  # 直接运行/打包时把仓库根目录加入路径
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from shared.share_capture import ShareUrlCapturer
+    from shared.share_url import (
+        first_share_url_from_text,
+        normalize_share_url,
+    )
 
 def merge_citation_links(dom_links, stream_links, limit: int = 200) -> list[str]:
     """合并 DOM 与网络流信源，按完整 URL（去 fragment）去重。
@@ -181,6 +196,15 @@ PLATFORM_SELECTORS = {
         "input": '[contenteditable="true"], textarea',
         # 新版 UI 的发送键是 aria-label="发送" 的 div；旧版是 #yuanbao-send-btn，两者都保留
         "send": 'div[aria-label="发送"], #yuanbao-send-btn',
+        # 2026-11-09 实测：回答工具栏和分享弹窗都用 aria-label，按钮本身是 div
+        "share_trigger": (
+            'div[aria-label="分享"], [aria-label*="分享"], '
+            'button:has-text("分享")'
+        ),
+        "share_copy": (
+            'div[aria-label*="复制链接"], [role="button"][aria-label*="复制链接"], '
+            'button:has-text("复制链接"), [role="menuitem"]:has-text("复制链接")'
+        ),
         "login_indicator": ".agent-dialogue__tool__login, .hyc-login__dialog",
         "dismiss_overlay": (
             'button[data-testid="unified-guide-cta"], '
@@ -353,9 +377,10 @@ SOURCE_TOGGLE_JS = """
   )].filter(el => {
     if (!visible(el)) return false;
     if (el.tagName === 'A' && /^https?:/i.test(el.href || '')) return false;
-    const text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const aria = el.getAttribute('aria-label') || '';
+    const text = ((el.textContent || '') + ' ' + aria).replace(/\\s+/g, ' ').trim();
     if (!text || text.length > 40 || !re.test(text)) return false;
-    return el.children.length === 0
+    return el.children.length === 0 || re.test(aria)
       || el.tagName === 'BUTTON'
       || el.getAttribute('role') === 'button';
   });
@@ -572,6 +597,7 @@ class LocalCollector:
         self.last_stream_ok = False        # 网络流是否解析出可用正文
         self.last_stream_content_filtered = False  # 平台内容过滤/撤回
         self.last_share_url = ""            # 本轮回答的平台分享/会话链接
+        self.last_share_capture: dict = {}  # 分享链接抓取元数据（status/source/attempt/errors）
         self.last_completion_source = "dom"  # stream | dom | timeout
         self.last_stream_summary: list[dict] = []
         self._captcha_grace_used = False   # 每条提问只给一次人工过码窗口
@@ -1226,6 +1252,7 @@ class LocalCollector:
         self.last_stream_ok = False
         self.last_stream_content_filtered = False
         self.last_share_url = ""
+        self.last_share_capture = {}
         self.last_completion_source = "dom"
         self.last_stream_summary = []
         self._current_platform = (cfg.get("code") or "").strip()
@@ -2610,23 +2637,12 @@ class LocalCollector:
 
     @staticmethod
     def _valid_share_url(value: str, platform_code: str = "") -> str:
-        value = (value or "").strip()
-        if len(value) > 1000 or not re.match(r"https?://", value, re.I):
-            return ""
-        try:
-            parsed = urlparse(value)
-            if not parsed.hostname:
-                return ""
-            host = (parsed.hostname or "").lower()
-            path = parsed.path or ""
-            if re.search(r"/share/", path, re.I):
-                return value
-            if (platform_code or "").lower() == "doubao" or host.endswith("doubao.com"):
-                if re.search(r"/thread/", path, re.I):
-                    return value
-            return ""
-        except ValueError:
-            return ""
+        return normalize_share_url(value, platform_code)
+
+    @staticmethod
+    def _share_url_from_text(text: str, platform_code: str = "") -> str:
+        """从剪贴板等混合文本中提取第一条合法公开分享 URL。"""
+        return first_share_url_from_text(text, platform_code)
 
     @staticmethod
     def _clipboard_text(page, timeout_ms: int = 1500) -> str:
@@ -2656,94 +2672,22 @@ class LocalCollector:
             return ""
 
     def _extract_share_url(self, page, sel: dict, target_url: str = "", platform_code: str = "") -> str:
-        """提取本轮回答分享链接；优先复制按钮，其次分享弹窗，最后会话页地址。"""
-        trigger_sel = (sel.get("share_trigger") or "").strip()
-        copy_sel = (sel.get("share_copy") or "").strip()
-        clicked = False
-        # 先授权再读剪贴板：未授权时 headful Chrome 会弹权限框并让 readText 一直挂起。
-        try:
-            origin = urlparse(page.url)
-            if origin.scheme in ("http", "https") and origin.netloc:
-                page.context.grant_permissions(
-                    ["clipboard-read", "clipboard-write"],
-                    origin=f"{origin.scheme}://{origin.netloc}",
-                )
-        except Exception:  # noqa: BLE001
-            pass
-        before = self._clipboard_text(page)
-        if trigger_sel:
-            try:
-                triggers = page.locator(trigger_sel)
-                for i in range(triggers.count() - 1, -1, -1):
-                    item = triggers.nth(i)
-                    if item.is_visible():
-                        item.click(timeout=3000)
-                        clicked = True
-                        break
-            except Exception:  # noqa: BLE001
-                pass
-        if clicked:
-            page.wait_for_timeout(500)
-            if copy_sel:
-                try:
-                    copies = page.locator(copy_sel)
-                    for i in range(copies.count() - 1, -1, -1):
-                        item = copies.nth(i)
-                        if item.is_visible():
-                            item.click(timeout=3000)
-                            page.wait_for_timeout(600)
-                            break
-                except Exception:  # noqa: BLE001
-                    pass
-            after = self._clipboard_text(page)
-            candidate = self._valid_share_url(after, platform_code)
-            if candidate and after != before:
-                self._close_share_overlay(page)
-                return candidate
-            try:
-                candidate = self._valid_share_url(page.evaluate(
-                    """() => {
-                        const visible = el => {
-                            const r = el.getBoundingClientRect();
-                            const cs = getComputedStyle(el);
-                            return r.width > 0 && r.height > 0
-                                && cs.display !== 'none' && cs.visibility !== 'hidden';
-                        };
-                        const roots = Array.from(document.querySelectorAll(
-                            '[role="dialog"], [role="menu"], [class*="share"], [class*="modal"], [class*="dialog"]'
-                        )).filter(visible).slice(-10);
-                        const values = [];
-                        for (const root of roots) {
-                            for (const a of root.querySelectorAll('a[href]')) {
-                                if (visible(a)) values.push(a.href);
-                            }
-                            for (const el of root.querySelectorAll('input[value], textarea')) {
-                                if (visible(el) && el.value) values.push(el.value);
-                            }
-                            for (const el of root.querySelectorAll('[data-clipboard-text], [data-url]')) {
-                                const value = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url');
-                                if (value) values.push(value);
-                            }
-                            const text = (root.innerText || '').replace(/\\s+/g, ' ');
-                            values.push(...(text.match(/https?:\\/\\/[^\\s\"'<>]+/g) || []));
-                        }
-                        return values.find(v => /^https?:\\/\\//i.test(v)
-                            && /(share|thread)/i.test(v)) || '';
-                    }"""
-                ), platform_code)
-            except Exception:  # noqa: BLE001
-                candidate = ""
-            self._close_share_overlay(page)
-            if candidate:
-                return candidate
-        try:
-            current = self._valid_share_url(page.url, platform_code)
-            target = self._valid_share_url(target_url, platform_code)
-            if current and current.split("#", 1)[0] != target.split("#", 1)[0]:
-                return current
-        except Exception:  # noqa: BLE001
-            pass
-        return ""
+        """统一分享链接抓取：网络接口优先，其次弹窗/剪贴板，最后公开会话地址。
+
+        分享操作限定在本轮最后一条 assistant 回答容器内；失败时返回空字符串，
+        不影响正文和信源入库，元数据写入 last_share_capture 供服务端统计。
+        """
+        capturer = ShareUrlCapturer(
+            page, platform_code, sel, target_url,
+            log=self.log,
+            captcha_check=lambda: self._captcha_hit(page),
+            clipboard_read=lambda: self._clipboard_text(page),
+        )
+        result = capturer.capture()
+        self.last_share_capture = result.to_meta()
+        if result.errors:
+            self.log("分享链接抓取：" + "；".join(result.errors[:3]))
+        return result.url
 
     @staticmethod
     def _close_share_overlay(page) -> None:

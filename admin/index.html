@@ -6591,6 +6591,7 @@ const RUN_FAIL_LABELS = {
 async function renderCollectRuns(page) {
   state.runPage = page || state.runPage || 1;
   const d = await adminApi(`/collection-runs?brand_id=${BRAND_ID}&page=${state.runPage}&page_size=15`);
+  const sc = await adminApi(`/share-capture-stats?brand_id=${BRAND_ID}&days=7`).catch(() => null);
   const list = d.list || [];
   const total = d.total || 0;
   const sums = d.sums || {};
@@ -6601,6 +6602,25 @@ async function renderCollectRuns(page) {
   const totalPages = Math.max(1, Math.ceil(total / (d.page_size || 15)));
   if (state.runPage > totalPages) state.runPage = totalPages;
   const rate = (planned - skipped) > 0 ? (success / (planned - skipped) * 100).toFixed(1) + "%" : "—";
+  const scRate = v => (v === null || v === undefined) ? "—" : `${v}%`;
+  const scOverall = sc && sc.overall ? sc.overall : null;
+  const scRows = ((sc && sc.platforms) || []).map(p => [
+    `<b>${esc(p.platform)}</b>`,
+    p.records,
+    p.network_hits,
+    p.dom_fallbacks + p.clipboard_fallbacks + p.page_url_fallbacks,
+    p.manual_success,
+    scRate(p.auto_success_rate),
+    scRate(p.final_rate),
+    (p.failure_reasons || []).slice(0, 3)
+      .map(x => `${esc(x.reason)}×${x.count}`).join("、") || "—",
+  ]);
+  const shareCard = scOverall ? `
+    <div class="card" style="margin-top:16px">
+      <div class="card-title"><h3>分享链接抓取</h3><span>近 ${sc.days} 天 · 自动 ${scRate(scOverall.auto_success_rate)} · 最终 ${scRate(scOverall.final_rate)}</span></div>
+      ${table(["平台", "记录", "网络命中", "DOM/剪贴板兜底", "人工补填", "自动成功率", "最终可处理率", "失败原因"], scRows,
+        "暂无分享抓取记录——本次升级后的采集才会有统计")}
+    </div>` : "";
   const rows = list.map((x, i) => {
     const ebt = Object.entries(x.errors_by_type || {})
       .map(([k, v]) => `${esc(RUN_FAIL_LABELS[k] || k)}×${v}`)
@@ -6631,6 +6651,7 @@ async function renderCollectRuns(page) {
       <div class="card"><div class="kpi-label">成功入库</div><div class="kpi-value">${success}</div><div class="kpi-foot">即有效回答来源</div></div>
       <div class="card"><div class="kpi-label">失败 / 跳过</div><div class="kpi-value">${failed} / ${skipped}</div><div class="kpi-foot">失败不入库 · 跳过未执行</div></div>
     </div>
+    ${shareCard}
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>批次明细</h3><span>${list.length} 条 · 每行 = 一次采集在该平台的执行结果</span></div>
       ${table(["开始时间", "平台", "通道", "计划", "成功", "失败", "跳过", "引用", "失败类型", "状态", "操作"], rows,

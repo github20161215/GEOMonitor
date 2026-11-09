@@ -441,6 +441,15 @@ def main() -> None:
                     assert created["mode"] == "new_record"
                     assert created["record"]["share_url"] == "https://qianwen.my.cn/share/chat/new123"
 
+                    yuanbao_created = await tool_json("answerbit_record_share_collect", {
+                        "prompt_id": "prompt-test",
+                        "share_url": "https://yb.tencent.com/s/yuanbao-share-test",
+                    })
+                    assert yuanbao_created["mode"] == "new_record"
+                    assert yuanbao_created["record"]["platform_code"] == "yuanbao"
+                    assert yuanbao_created["record"]["share_url"] == \
+                        "https://yb.tencent.com/s/yuanbao-share-test"
+
             return names
 
         names = asyncio.run(exercise())

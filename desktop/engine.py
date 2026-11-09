@@ -644,6 +644,8 @@ class Engine:
                                 "platform": code, "status": "success",
                                 "answer_text": text, "links": links,
                                 "share_url": getattr(self._collector, "last_share_url", ""),
+                                "share_capture": getattr(
+                                    self._collector, "last_share_capture", {}) or {},
                                 "error": "",
                                 # False = 等到总超时按当前内容返回，服务端标记补采
                                 "complete": bool(getattr(self._collector, "last_complete", True)),

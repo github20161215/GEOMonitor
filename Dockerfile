@@ -21,6 +21,9 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors
 COPY backend /app/backend
 COPY frontend /app/frontend
 COPY admin /app/admin
+# 桌面端与服务端共用的公开分享链接/抓取规则
+COPY shared /app/shared
+ENV PYTHONPATH=/app
 
 WORKDIR /app/backend
 EXPOSE 8088

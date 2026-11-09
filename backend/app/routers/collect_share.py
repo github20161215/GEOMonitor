@@ -667,6 +667,8 @@ class DesktopPlatformResult(BaseModel):
     answer_text: str = ""
     links: list[str] = []
     share_url: str = ""
+    # 分享链接抓取元数据：status/source/attempt/adapter/share_id/errors
+    share_capture: dict = {}
     error: str = ""
     # 采集器是否确认「生成完成」；False = 等到总超时按当前内容返回，需要补采
     complete: bool = True
@@ -769,6 +771,7 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
             raw = collector.RawAnswer(
                 answer_text=text, citations=cites,
                 share_url=(pr.share_url or "").strip()[:1000],
+                share_capture=(pr.share_capture or {}),
             )
             rec = collector.write_answer(
                 db, brand, prompt, raw, code, is_complete=is_complete,
@@ -940,7 +943,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.26",
+        "version": "0.1.28",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

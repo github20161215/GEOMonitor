@@ -37,6 +37,29 @@ def main() -> None:
         assert result["ok"] is True, result
         assert result["source_toggle_clicked"] is True
         assert len(set(result["links"])) == 11, result["links"]
+
+        # 元宝：入口是 aria-label 的 div，来源卡使用 data-url 而非 a[href]
+        html.write_text(
+            """<!doctype html><html><body>
+            <div style="height:300px">""" + ("answer body " * 40) + """</div>
+            <div id="source" aria-label="引用2篇资料作为参考"><span>源</span></div>
+            <div id="sources"></div>
+            <script>
+              document.querySelector('#source').addEventListener('click', () => {
+                document.querySelector('#sources').innerHTML =
+                  '<div class="source-card" data-url="https://source-a.example/a">A</div>' +
+                  '<div class="source-card" data-url="https://source-b.example/b">B</div>';
+              });
+            </script></body></html>""",
+            encoding="utf-8",
+        )
+        yuanbao_result = capture(html.as_uri(), shot)
+        assert yuanbao_result["ok"] is True, yuanbao_result
+        assert yuanbao_result["source_toggle_clicked"] is True, yuanbao_result
+        assert set(yuanbao_result["links"]) == {
+            "https://source-a.example/a",
+            "https://source-b.example/b",
+        }, yuanbao_result["links"]
     print("share source expand: OK")
 
 

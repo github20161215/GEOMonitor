@@ -37,6 +37,7 @@ MANIFEST = [
     "frontend",
     "mcp_server",
     "skills",
+    "shared",
     "backend/requirements.txt",
     "Dockerfile",
     "docker-compose.yml",

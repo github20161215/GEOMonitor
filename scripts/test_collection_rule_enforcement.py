@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT))
 
 from app import collector  # noqa: E402
 from app import models as m  # noqa: E402
-from app.collector_browser import BrowserAdapter  # noqa: E402
-from app.collector_http import HTTPChatAdapter, _find_share_url  # noqa: E402
+from app.collector_browser import BrowserAdapter, PLATFORM_SELECTORS  # noqa: E402
+from app.collector_http import HTTPChatAdapter, _find_share_url, _is_share_url  # noqa: E402
 from app.routers.collect_share import DesktopPlatformResult  # noqa: E402
 from desktop.collector import LocalCollector  # noqa: E402
 
@@ -27,7 +27,7 @@ def test_http_share_and_citations() -> None:
         "choices": [{
             "message": {
                 "content": "回答正文 https://source.example/article/1",
-                "share_url": "https://chat.example/share/abc",
+                "share_url": "https://chat.deepseek.com/share/abc",
                 "citations": [{
                     "url": "https://source.example/article/1",
                     "title": "来源",
@@ -37,7 +37,7 @@ def test_http_share_and_citations() -> None:
     })
     assert text.startswith("回答正文")
     assert citations == [{"url": "https://source.example/article/1", "title": "来源"}]
-    assert share_url == "https://chat.example/share/abc"
+    assert share_url == "https://chat.deepseek.com/share/abc"
     # 公开分享链接：通用 /share/；豆包 /thread/；私有会话地址拒绝
     assert _find_share_url({"data": {"conversation_link": "https://chat.example/thread/xyz"}}) == ""
     assert _find_share_url({"data": {"chat_url": "https://chat.example/chat/xyz"}}) == ""
@@ -46,13 +46,28 @@ def test_http_share_and_citations() -> None:
     assert _find_share_url({"data": {"share_url": "https://qianwen.my.cn/share/chat/abc"}}, "qwen") == "https://qianwen.my.cn/share/chat/abc"
     assert _find_share_url({"data": {"share_url": "https://www.doubao.com/thread/xyz"}}, "doubao") == "https://www.doubao.com/thread/xyz"
     assert _find_share_url({"data": {"share_url": "https://chat.deepseek.com/a/chat/s/abc"}}, "deepseek") == ""
+    yuanbao_url = "https://yb.tencent.com/s/FHJh76TEpVn8"
+    assert _is_share_url(yuanbao_url, "yuanbao")
+    # 新规则按域名自动识别平台；不传 platform_code 也能识别元宝公开链接
+    assert _is_share_url(yuanbao_url, "")
+    assert _find_share_url({"data": {"share_url": yuanbao_url}}, "yuanbao") == yuanbao_url
+    assert LocalCollector._share_url_from_text(
+        "数据中心交换机主流厂商分析\r\n" + yuanbao_url + "\r\n", "yuanbao"
+    ) == yuanbao_url
+    assert BrowserAdapter._share_url_from_text(
+        "数据中心交换机主流厂商分析\n" + yuanbao_url, "yuanbao"
+    ) == yuanbao_url
 
 
 def test_browser_share_ui() -> None:
+    yuanbao_url = "https://yb.tencent.com/s/FHJh76TEpVn8"
     html = """
-    <button id="share" aria-label="分享">分享</button>
-    <div id="dialog" role="dialog" style="display:none">
-      <a href="https://chat.example/share/abc">复制链接</a>
+    <div class="conv-item">
+      <div class="markdown">回答正文</div>
+      <button id="share" aria-label="分享">分享</button>
+      <div id="dialog" role="dialog" style="display:none">
+        <a href="https://chat.example/share/abc">复制链接</a>
+      </div>
     </div>
     <script>
       document.querySelector('#share').addEventListener('click', () => {
@@ -80,9 +95,12 @@ def test_browser_share_ui() -> None:
 
     # 豆包公开分享链接是 /thread/；仅 doubao 平台接受
     doubao_html = """
-    <button id="share" aria-label="分享">分享</button>
-    <div id="dialog" role="dialog" style="display:none">
-      <a href="https://www.doubao.com/thread/xyz">复制链接</a>
+    <div data-testid="receive_message">
+      <div class="md-box-root">回答正文</div>
+      <button id="share" aria-label="分享">分享</button>
+      <div id="dialog" role="dialog" style="display:none">
+        <a href="https://www.doubao.com/thread/xyz">复制链接</a>
+      </div>
     </div>
     <script>
       document.querySelector('#share').addEventListener('click', () => {
@@ -107,9 +125,14 @@ def test_browser_share_ui() -> None:
 
     # DeepSeek 私有 /a/chat/s/ 不能被当成分享链接
     private_html = """
-    <button id="share" aria-label="分享">分享</button>
-    <div id="dialog" role="dialog" style="display:none">
-      <a href="https://chat.deepseek.com/a/chat/s/abc">复制链接</a>
+    <div class="ds-assistant-message">
+      <div class="ds-assistant-message-main-content">
+        <div class="ds-markdown">回答正文</div>
+      </div>
+      <button id="share" aria-label="分享">分享</button>
+      <div id="dialog" role="dialog" style="display:none">
+        <a href="https://chat.deepseek.com/a/chat/s/abc">复制链接</a>
+      </div>
     </div>
     <script>
       document.querySelector('#share').addEventListener('click', () => {
@@ -140,6 +163,46 @@ def test_browser_share_ui() -> None:
     assert LocalCollector._valid_share_url("https://www.doubao.com/thread/xyz", "doubao").endswith("/thread/xyz")
     assert BrowserAdapter._valid_share_url("https://chat.example/share/xyz").endswith("/share/xyz")
     assert LocalCollector._valid_share_url("https://chat.example/share/xyz").endswith("/share/xyz")
+    assert BrowserAdapter._valid_share_url(yuanbao_url, "yuanbao") == yuanbao_url
+    assert LocalCollector._valid_share_url(yuanbao_url, "yuanbao") == yuanbao_url
+
+    # 元宝通过 div + aria-label 分享；剪贴板内容为“标题 + 换行 + URL”。
+    yuanbao_html = """
+    <div class="conv-item">
+      <div class="hyc-common-markdown">回答正文</div>
+      <div id="share" aria-label="分享"><span>分享</span></div>
+      <div role="dialog" style="display:none">
+        <div id="copy" aria-label="复制链接"><span>复制链接</span></div>
+      </div>
+    </div>
+    <script>
+      document.querySelector('#share').addEventListener('click', () => {
+        document.querySelector('[role=dialog]').style.display = 'block';
+      });
+    </script>
+    """
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(yuanbao_html)
+        values = iter(["", "标题\n" + yuanbao_url])
+        desktop._clipboard_text = lambda _page, timeout_ms=1500: next(values)
+        desktop_url = desktop._extract_share_url(
+            page, desktop.selectors_for({"code": "yuanbao"}),
+            "https://yuanbao.tencent.com/chat/", "yuanbao",
+        )
+        page.set_content(yuanbao_html)
+        values = iter(["", "标题\n" + yuanbao_url])
+        backend.platform_code = "yuanbao"
+        backend.selectors = {**backend.selectors, **{
+            "share_trigger": PLATFORM_SELECTORS["yuanbao"]["share_trigger"],
+            "share_copy": PLATFORM_SELECTORS["yuanbao"]["share_copy"],
+        }}
+        backend._clipboard_text = lambda _page: next(values)
+        backend_url = backend._extract_share_url(page, "https://yuanbao.tencent.com/chat/")
+        browser.close()
+    assert desktop_url == yuanbao_url
+    assert backend_url == yuanbao_url
 
 
 def test_share_url_is_persisted() -> None:

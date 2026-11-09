@@ -22,6 +22,8 @@ python -m PyInstaller `
   --name AnswerBitCollector `
   --version-file "version_info.txt" `
   --add-data "ui;ui" `
+  --add-data "../shared;shared" `
+  --paths ".." `
   --collect-all playwright `
   --collect-all patchright `
   --hidden-import playwright.sync_api `

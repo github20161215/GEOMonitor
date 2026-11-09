@@ -1742,6 +1742,7 @@ def create_share_record(payload: ShareRecordCreate, db: Session = Depends(get_db
             ("doubao", "doubao.com"), ("deepseek", "deepseek.com"),
             ("kimi", "kimi.com"), ("qwen", "qianwen.com"),
             ("qwen", "qianwen.my.cn"), ("yuanbao", "yuanbao.tencent.com"),
+            ("yuanbao", "yb.tencent.com"),
             ("chatgpt", "chatgpt.com"), ("chatgpt", "openai.com"),
             ("gemini", "gemini.google.com"), ("claude", "claude.ai"),
             ("perplexity", "perplexity.ai"),
@@ -5588,6 +5589,109 @@ def collection_runs(
         "list": out, "total": total, "page": pg, "page_size": ps,
         "sums": {"planned": int(planned), "success": int(success),
                  "failed": int(failed), "skipped": int(skipped)},
+    }
+
+
+@router.get("/share-capture-stats")
+def share_capture_stats(brand_id: str, days: int = 7,
+                        db: Session = Depends(get_db)):
+    """分享链接抓取统计：自动成功率 / 最终可处理率 / 来源与失败原因分布。
+
+    数据来自 answer_records.raw.share_capture，不新增数据库字段。
+    """
+    days = max(1, min(int(days or 7), 90))
+    since = now_cn() - timedelta(days=days)
+    rows = (
+        db.query(m.AnswerRecord.platform_code, m.AnswerRecord.raw)
+        .filter(m.AnswerRecord.brand_id == brand_id,
+                m.AnswerRecord.collected_at >= since)
+        .all()
+    )
+
+    def new_bucket() -> dict:
+        return {
+            "records": 0, "capture_attempts": 0,
+            "auto_success": 0, "manual_success": 0, "manual_records": 0,
+            "network_hits": 0, "clipboard_fallbacks": 0,
+            "dom_fallbacks": 0, "page_url_fallbacks": 0,
+            "status_counts": {}, "failure_reasons": {},
+        }
+
+    def add(bucket: dict, meta: dict) -> None:
+        status = str(meta.get("status") or "missing").strip().lower()
+        source = str(meta.get("source") or "none").strip().lower()
+        bucket["records"] += 1
+        try:
+            bucket["capture_attempts"] += max(1, int(meta.get("attempt") or 1))
+        except (TypeError, ValueError):
+            bucket["capture_attempts"] += 1
+        bucket["status_counts"][status] = bucket["status_counts"].get(status, 0) + 1
+        if source == "manual":
+            bucket["manual_records"] += 1
+        if status == "success":
+            if source == "manual":
+                bucket["manual_success"] += 1
+            else:
+                bucket["auto_success"] += 1
+        if source == "network_api":
+            bucket["network_hits"] += 1
+        elif source == "clipboard":
+            bucket["clipboard_fallbacks"] += 1
+        elif source == "dom":
+            bucket["dom_fallbacks"] += 1
+        elif source == "page_url":
+            bucket["page_url_fallbacks"] += 1
+        for err in (meta.get("errors") or [])[:10]:
+            key = str(err)[:80] or "unknown"
+            bucket["failure_reasons"][key] = \
+                bucket["failure_reasons"].get(key, 0) + 1
+
+    def finalize(bucket: dict) -> dict:
+        auto_den = max(0, bucket["records"] - bucket["manual_records"])
+        final_den = bucket["records"]
+        reasons = sorted(bucket["failure_reasons"].items(),
+                         key=lambda kv: -kv[1])[:10]
+        return {
+            "records": bucket["records"],
+            "capture_attempts": bucket["capture_attempts"],
+            "auto_success": bucket["auto_success"],
+            "manual_success": bucket["manual_success"],
+            "network_hits": bucket["network_hits"],
+            "clipboard_fallbacks": bucket["clipboard_fallbacks"],
+            "dom_fallbacks": bucket["dom_fallbacks"],
+            "page_url_fallbacks": bucket["page_url_fallbacks"],
+            "status_counts": dict(bucket["status_counts"]),
+            "failure_reasons": [{"reason": k, "count": v} for k, v in reasons],
+            "auto_success_rate": (
+                round(bucket["auto_success"] / auto_den * 100, 1)
+                if auto_den else None
+            ),
+            "final_rate": (
+                round((bucket["auto_success"] + bucket["manual_success"])
+                      / final_den * 100, 1)
+                if final_den else None
+            ),
+        }
+
+    overall = new_bucket()
+    by_platform: dict[str, dict] = {}
+    for platform, raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        meta = raw.get("share_capture")
+        if not isinstance(meta, dict):
+            continue
+        add(overall, meta)
+        add(by_platform.setdefault(platform or "unknown", new_bucket()), meta)
+
+    return {
+        "days": days,
+        "since": since.isoformat(),
+        "overall": finalize(overall),
+        "platforms": [
+            {"platform": platform, **finalize(bucket)}
+            for platform, bucket in sorted(by_platform.items())
+        ],
     }
 
 

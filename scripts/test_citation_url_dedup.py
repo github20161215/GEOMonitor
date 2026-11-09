@@ -82,6 +82,18 @@ def main() -> None:
         "https://www.aliyun.com/x",
     ):
         assert normalize_citation_url(u, platform_code="qwen") == ("", ""), u
+    assert normalize_citation_url(
+        "https://static.yuanbao.tencent.com/a.js",
+        platform_code="yuanbao",
+    ) == ("", "")
+    assert normalize_citation_url(
+        "https://gu.qq.com/resources/article",
+        platform_code="yuanbao",
+    )[0] == "https://gu.qq.com/resources/article"
+    assert normalize_citation_url(
+        "https://ima.qq.com/wiki/?shareId=test",
+        platform_code="yuanbao",
+    )[0] == "https://ima.qq.com/wiki/?shareId=test"
 
     # 5) domain 字段保留（去掉 www），url 保留完整路径与 query。
     key, host = normalize_citation_url(

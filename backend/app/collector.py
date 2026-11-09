@@ -58,7 +58,9 @@ PLATFORM_HOST_ROOTS = {
     "kimi": ("kimi.com", "moonshot.cn"),
     "qwen": ("qianwen.com", "qianwen.my.cn", "qwen.ai", "tongyi.com",
              "mmstat.com", "aliapp.org", "aliyun.com", "aliyuncs.com", "alicdn.com"),
-    "yuanbao": ("yuanbao.tencent.com", "tencent.com", "qq.com"),
+    # 腾讯新闻、腾讯自选股、ima 等域名可能是元宝真实引用，不能按整个
+    # tencent.com / qq.com 泛域名误删；只排除元宝自身站点。
+    "yuanbao": ("yuanbao.tencent.com", "yb.tencent.com", "hunyuan.tencent.com"),
 }
 _TRACKING_PARAMS = {"gclid", "fbclid", "msclkid"}
 _ASSET_SUFFIXES = (
@@ -145,6 +147,9 @@ class RawAnswer:
     answer_html: str = ""
     citations: list[Citation] = field(default_factory=list)
     share_url: str = ""
+    # 分享链接抓取元数据（status/source/attempt/adapter/share_id/errors），
+    # 写入 answer_records.raw.share_capture，不新增数据库字段。
+    share_capture: dict = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -323,6 +328,10 @@ def write_answer(db: Session, brand: m.Brand, prompt: m.Prompt, raw: RawAnswer,
     """
     now = collected_at or now_cn()
     rec_id = _make_id(int(now.timestamp() * 1000), random.randint(0, 9999))
+    rec_raw = (
+        {"share_capture": dict(raw.share_capture)}
+        if isinstance(raw.share_capture, dict) and raw.share_capture else {}
+    )
     rec = m.AnswerRecord(
         id=rec_id,
         brand_id=brand.id,
@@ -338,7 +347,7 @@ def write_answer(db: Session, brand: m.Brand, prompt: m.Prompt, raw: RawAnswer,
         score=0.0,
         sample_count=1,
         collected_at=now,
-        raw={},
+        raw=rec_raw,
         surface="",
         is_complete=bool(is_complete),
         share_url=(raw.share_url or "").strip()[:1000],

@@ -1,374 +1,252 @@
-# 0.1.26 真实平台验收与生产发布（Claude → Codex）
+# 分配采集分享链接高成功率改造（Claude → Codex）
 
-日期：2026-11-09 15:30
-状态：已上线生产；真实 DeepSeek / 千问采集通过；`geomonitor-api` healthy。
+日期：2026-11-09 17:45
+状态：本地实现、合成回归、0.1.28 构建与冒烟完成；**生产部署等待用户明确授权**；
+真实平台量化验收未完成（用户提醒重复提问有封号风险，已停止）。
 
 ## 一、总结论
 
-Codex 在 `docs/tasks_claude.md` 提出的 P0 / P1 已全部处理：
+本轮完成了统一分享链接抓取架构，并把 Yuanbao 已确认的分享栏结构接入：
 
-- 正式 EXE 已替换，并在真实验收发现 DeepSeek SSE 解析缺口后重新构建。
-- 0.1.26 已上传生产，后端已重建；下载文件、容器代码、版本号均已校验。
-- 真实 DeepSeek 2 条、千问 2 条通过；千问期间真实触发并人工通过了一次验证码。
+- 新增桌面端/服务端共用的 `shared/share_url.py` 与 `shared/share_capture.py`。
+- 分享入口限定在当前 assistant 消息容器内，不再点全页最后一个“分享”。
+- 网络分享接口优先，弹窗/剪贴板/DOM 逐级兜底，最多 3 次尝试、18 秒上限。
+- 抓取结果写入 `answer_records.raw.share_capture`，后台新增平台统计。
+- 0.1.28 已构建并通过 `/api/state` 冒烟。
 
-最终构建：
+**未完成：**
 
-```text
-size:    89,781,133 bytes
-sha256:  54075ebd26bb4dbf486ccf53d039fd1717b3d02ab244d0f212ff12404b14eebd
-version: 0.1.26
-```
+- 真实平台 10 条/平台、自动成功率 ≥95%、最终可处理率 ≥99% 的量化验收。
+- DeepSeek / 千问 / 豆包 / Kimi 的真实分享接口抓包。按任务要求没有猜测 API，
+  它们目前仍走 DOM/剪贴板适配器。
+- 生产 0.1.28 EXE 上传与后端部署（安全策略要求用户逐次明确批准）。
+- 部署后用生产服务补采元宝/DeepSeek 一条。
 
-注意：该哈希取代 Codex 报告中的预修复构建 `48389b33…`。旧构建不含本轮 DeepSeek 真实 SSE 解析修复，已作废，不再分发。
+## 二、实现
 
-## 二、真实验收发现的 P0：DeepSeek SSE 解析为空
+### 1. 统一公开链接规则
 
-### 1. 首次真实现场（2026-11-09 15:10）
+`shared/share_url.py`：
 
-DeepSeek 两条回答均为：
+- 平台域名/公开路径：
+  - DeepSeek `chat.deepseek.com/share/...`
+  - 豆包 `doubao.com/thread/...`
+  - 千问 `qianwen.com|qianwen.my.cn/share/...`
+  - Kimi `kimi.com|moonshot.cn/share/...`（真实分享格式仍待抓包）
+  - 元宝 `yb.tencent.com/s/...`
+- 去 fragment、去 `utm_*`/`gclid` 等跟踪参数。
+- 拒绝 `/chat/`、`/conversation/`、`/a/chat/s/` 等私有地址。
+- 平台与域名冲突拒绝；`share/manual` 占位平台按通用 `/share/` 处理。
+- 从剪贴板“标题 + URL”混合文本提取合法链接。
+- 只在已确认真实构造规则的平台提供 URL builder（当前仅元宝
+  `https://yb.tencent.com/s/{shareId}`）。
 
-- `complete=true`，但正文只有 120 / 125 字；
-- 正文从句子中间开始（“此外，博通……”“台系散热厂商……”），不是回答开头；
-- `completion_source=dom`；
-- `stream_ok=false`，解析错误 `no answer fragment`。
+### 2. 统一 ShareUrlCapturer
 
-两条真实 SSE 已由新增的诊断逻辑脱敏保存：
+`shared/share_capture.py`：
 
-```text
-%APPDATA%\AnswerBitCollector\failures\20261109-151112-deepseek-stream\
-%APPDATA%\AnswerBitCollector\failures\20261109-151142-deepseek-stream\
-```
+- `SharePlatformAdapter`：接口 pattern、分享/复制选择器、弹窗选择器、错误选择器、
+  URL builder、回答选择器。
+- `ShareApiCapture`：分享接口响应监听；回调只记录 response，主线程读 body，
+  递归识别 `share_url / shareUrl / share_link / shareId / share_id`。
+- `ShareUrlCapturer.capture()`：
+  1. 定位本轮最后一条 assistant 消息容器（排除引用/来源卡 `ref-list/ref_card/citation`）；
+  2. 点击容器内可见分享入口（当前回答优先，不使用全页按钮）；
+  3. 网络接口优先；
+  4. 分享弹窗/复制按钮（含分享栏页面级兜底）；
+  5. 剪贴板混合文本；
+  6. 当前公开会话地址；
+  7. 失败重试，最多 3 次 / 18 秒；
+  8. 验证码/不可分享提示立即停止。
+- 结果元数据：`status/source/attempt/adapter/share_id/errors/duration_ms`。
 
-### 2. 根因（真实协议与合成 fixture 不同）
+### 3. 桌面端接入
 
-1. 正文增量是裸 `{"v":"字"}`，没有 `p` / `o`；旧解析器只处理显式补丁，全部忽略。
-2. BATCH 内的子操作常省略 `o`（如 `{"p":"fragments","v":[...]}`）；旧 `_apply_op` 视为无操作，导致 RESPONSE fragment 从未建立，后续 `response/fragments/-1/content` 的增量落到了 SEARCH fragment。
-3. 片段内相对补丁 `{"v":[{"p":"status",...},{"p":"content",...}]}` 被忽略。
-4. 搜索结果挂在 SEARCH fragment 的 `results` 下，不在顶层 `response.search_results`；旧逻辑因此拿不到流信源。
+- `desktop/collector.py`：`_extract_share_url` 改用 `ShareUrlCapturer`；
+  新增 `last_share_capture`；`_valid_share_url`/混合文本提取改为共用规则。
+- `desktop/engine.py`：回传结果增加 `share_capture`。
+- `desktop/version.py` / `version_info.txt`：0.1.28。
 
-### 3. 修复（`desktop/stream_parsers.py`）
+### 4. 服务端接入
 
-- `_apply_op` 与 `_DeepSeekTracker.observe`：省略 `o` 的子操作按 `SET` 处理（`stream_parsers.py:265`）。
-- 新增 `_deepseek_last_fragment` / `_normalize_deepseek_event`（`stream_parsers.py:289`、`:298`）：
-  - 裸 `{"v":"字"}` 追加到当前 RESPONSE / THINK fragment；
-  - `SEARCHING` 等状态裸 token 不进入正文；
-  - 片段内 list 补丁转成 BATCH；
-  - 省略 `o` 的路径事件按 SET。
-- `parse_deepseek` 先归一化再统一 observe/apply；引用从 `response.fragments[*].results` 一并收集（`stream_parsers.py:591`）。
-- 回归测试新增真实形态：裸增量、省略 `o`、片段内状态、fragment 引用（`scripts/test_stream_parsers.py:189`）。
+- `backend/app/collector_browser.py`：服务端浏览器采集使用同一 `ShareUrlCapturer`。
+- `backend/app/collector.py`：`RawAnswer.share_capture`，`write_answer` 写入
+  `answer_records.raw.share_capture`，不新增字段。
+- `backend/app/routers/collect_share.py`：桌面回传模型增加 `share_capture`。
+- `backend/app/routers/mcp_api.py`：MCP 分享页采集写入 `share_capture`
+  （`source=manual`，用于人工补填统计）。
+- `backend/app/collector_http.py`：公开链接校验改用共用规则。
+- 元宝分享 URL / 引用域名支持：`yb.tencent.com`、来源卡 `data-url`。
 
-### 4. 复验
+### 5. 后台可观测性
 
-真实 SSE 离线回放：
+- `GET /api/admin/share-capture-stats?brand_id=&days=`：
+  - 记录数、抓取尝试数、自动成功、人工补填；
+  - 网络接口命中、DOM/剪贴板/page_url 兜底；
+  - 状态分布、失败原因 Top 10；
+  - 自动成功率、最终可处理率。
+- `admin/index.html`「采集批次」页新增「分享链接抓取」统计卡。
+- 人工补填入口：后台预览已有「补填分享链接」+「抓取分享链接正文」；
+  MCP 走已实现的 `answer_id + share_url` 原子修正。
 
-```text
-20261109-151112: 1063 字 · 引用 15 · complete=true · errors=[]
-20261109-151142: 1056 字 · 引用 10 · complete=true · errors=[]
-```
+### 6. 打包
 
-真实重跑（`e2e/20261109-151556-0.1.26`）：
+- `Dockerfile` 增加 `COPY shared /app/shared` + `ENV PYTHONPATH=/app`。
+- `scripts/deploy_geo.py` MANIFEST 增加 `shared`。
+- `desktop/build.ps1` / `AnswerBitCollector.spec` 增加
+  `--add-data "../shared;shared" --paths ".."`。
 
-```text
-Q1: 1015 字 · 15 信源 · complete=true · source=stream · stream_ok=true
-Q2: 1087 字 · 10 信源 · complete=true · source=stream · stream_ok=true
-```
+## 三、真实现场发现与修复
 
-最终全量复跑（`e2e/20261109-152336-0.1.26`）：
+为避免账号风控，**已停止所有真实提问**。以下来自已保存的真实页面/调试数据：
 
-```text
-Q1: 1037 字 · 14 信源 · complete=true · source=stream
-Q2: 1539 字 · 13 信源 · complete=true · source=stream
-```
+### 1. 第一次真实抓取：范围标到了来源卡
 
-回答均从开头开始；第二条不包含第一条开头；未出现 `TEMPLATE_RESPONSE` 标记。
-
-## 三、千问验证码真实验收
-
-`e2e/20261109-151053-0.1.26` 第 2 条真实触发验证码：
-
-```text
-15:12:47  发送提问后检测到平台风控（可见的验证弹窗）：等待人工过码，最多 120 秒…
-15:13:42  验证已通过，继续采集
-15:13:55  qwen 第 2 条：OK · 正文 1506 字 · 信源 20 条 · complete=true · source=stream
-```
-
-结论：可见验证码能停下并进入人工过码窗口；解除后隐藏 iframe 未造成 120 秒误判；回答可以正常提取。
-
-最终全量复跑未再触发验证码，两条千问仍通过：
-
-```text
-Q1: 1652 字 · 14 信源 · complete=true · source=stream
-Q2: 1391 字 · 22 信源 · complete=true · source=stream
-```
-
-两次运行之间只改了 DeepSeek 解析器，千问代码未变，因此 15:12 的真实验证码证据对最终代码有效。
-
-## 四、来源面板真实 DOM
-
-首次真实现场里 DeepSeek 流解析失败，但 DOM 仍取到 7 / 8 条外部信源，说明“N 个网页 / N 篇资料”面板确实被打开并采集，不是退回全页链接。
-
-最终全量：
+日志：
 
 ```text
-DeepSeek: 14 / 13 条外部信源
-千问:     14 / 22 条外部信源
+标记回答范围：True
+范围 HTML：<div class="hyc-common-markdown__ref-list__item" data-ab-share-scope="1">
+点击分享入口：False
 ```
 
-均满足 >3 条。
+原因：元宝引用/来源卡也命中 `[class*="hyc-common-markdown"]`，被当成最后一条回答。
+修复：范围标记排除 `ref-list / ref_card / reference / citation / site-logo`，
+并优先从父节点找消息容器。
 
-## 五、EXE 与运行时冒烟
-
-1. 关闭正在运行的 0.1.25 实例（PID 171832 / 130636）。
-2. 备份正式文件为 `AnswerBitCollector.exe.bak.20261109-0.1.25`
-   （`99f415b4d891a9a572661b04fc26b6173df70c37d7487c669aaa66969bd6be55`）。
-3. 真实验收发现解析缺口后，用修复后的源码重新构建 0.1.26。
-4. 新构建已同步到：
+证据：
 
 ```text
-desktop/dist/AnswerBitCollector.exe
-backend/data/downloads/AnswerBitCollector.exe
-backend/data/downloads/AnswerBitCollector-0.1.26.exe
+%APPDATA%\AnswerBitCollector\probes\20261109-171645-yuanbao-share-debug\
 ```
 
-三处 size / sha256 均为：
+### 2. 第二次真实抓取：范围正确，复制按钮没点到
+
+修复后范围变为：
 
 ```text
-89,781,133 bytes
-54075ebd26bb4dbf486ccf53d039fd1717b3d02ab244d0f212ff12404b14eebd
+agent-chat__list__item__content[data-ab-share-scope="1"]
 ```
 
-运行时冒烟（`--no-window --port 54999`）：
+保存的真实 DOM 证明分享栏已打开：
 
 ```text
-GET /api/state -> version=0.1.26 · status=idle · connected=false
+agent-chat__share-bar
+  div[data-share-type="link"][aria-label="复制链接"][role="button"]
 ```
 
-Windows 文件属性：`FileVersion=0.1.26`、`ProductVersion=0.1.26`、`OriginalFilename=AnswerBitCollector.exe`。
+原因：`_modal_roots` 取到了分享栏的深层节点，`root.locator(复制选择器)`
+只查后代，复制按钮本身作为根节点时被漏掉。
+修复：增加“页面级可见分享栏/弹窗内复制按钮”兜底，以及无 aria 的
+“复制链接”叶子文本点击兜底。
 
-## 六、自动化回归
-
-Codex 报告中列出的测试已全部复跑通过：
+证据：
 
 ```text
-python -m compileall -q backend/app desktop mcp_server       -> OK
-
-test_stream_parsers.py                 -> stream parsers: OK
-test_demo_citations.py                 -> demo citations: OK
-test_citation_url_dedup.py             -> citation url dedup: OK
-test_desktop_terminal.py               -> desktop terminal: OK
-test_deepseek_dom.py                   -> deepseek dom: OK
-test_source_expander.py                -> source expander: OK
-test_desktop_answer_wait.py            -> desktop answer wait: OK
-test_desktop_login_risk.py             -> desktop login/risk: OK
-test_stream_capture.py                 -> stream capture: OK
-test_quota_stuck_handling.py           -> quota/stuck handling: OK
-test_collection_rule_enforcement.py    -> collection rule enforcement: OK
-test_remote_mcp_http.py                -> remote mcp http: OK (41 tools)
-test_share_source_expand.py            -> share source expand: OK
-test_share_add_modal.py                -> share add modal: OK
-test_raw_collection_ingest.py          -> raw collection ingest: OK
-test_accuracy_rate.py                  -> accuracy rate schema: OK
-test_desktop_incremental_report.py     -> desktop incremental report: OK
-test_desktop_clipboard_timeout.py      -> clipboard/share extraction: OK
+%APPDATA%\AnswerBitCollector\probes\20261109-172114-yuanbao-share-debug\
+  page.html（含 agent-chat__share-bar 真实结构）
+  meta.json（after_click 可见面板）
 ```
 
-`git diff --check` 无错误。
+### 3. 最终修复的真实验证状态
 
-真实验收脚本：`scripts/probe_real_acceptance_0126.py`
-（sha256 `47c0e30b87298ac3a78a3d99915bb92170cb7638c51fa2dc7076cca92c40af91`）。
+- 复制按钮兜底修复**尚未**在真实页面复验。
+- 已用真实保存的 DOM 结构建立合成回归（`/share-bar` 用例），
+  验证复制按钮可被点击、剪贴板 URL 可被提取。
+- 真实 10 条/平台成功率未测，不能宣称达到 ≥95%。
 
-## 七、生产发布与校验
+## 四、测试
 
-### 1. EXE
+全部通过：
 
 ```text
-备份：/geomonitor/data/downloads/AnswerBitCollector.exe.bak.20261109-0.1.25
-正式：/geomonitor/data/downloads/AnswerBitCollector.exe
-size: 89,781,133
-sha256: 54075ebd26bb4dbf486ccf53d039fd1717b3d02ab244d0f212ff12404b14eebd
+python -m compileall -q backend/app desktop shared mcp_server  -> OK
+
+test_share_url_capture.py            -> share url capture: OK
+test_share_capture_stats.py          -> share capture stats: OK
+test_collection_rule_enforcement.py  -> collection rule enforcement: OK
+test_share_source_expand.py          -> share source expand: OK
+test_source_expander.py              -> source expander: OK
+test_share_add_modal.py              -> share add modal: OK
+test_remote_mcp_http.py              -> remote mcp http: OK (41 tools)
+test_stream_parsers.py               -> stream parsers: OK
+test_citation_url_dedup.py           -> citation url dedup: OK
+test_raw_collection_ingest.py        -> raw collection ingest: OK
+test_desktop_answer_wait.py          -> desktop answer wait: OK
+test_desktop_login_risk.py           -> desktop login/risk: OK
+test_stream_capture.py               -> stream capture: OK
+test_quota_stuck_handling.py         -> quota and stuck handling: OK
+test_demo_citations.py               -> demo citations: OK
+test_desktop_terminal.py             -> desktop terminal: OK
+test_deepseek_dom.py                 -> deepseek dom: OK
+test_accuracy_rate.py                -> accuracy rate schema: OK
+test_desktop_incremental_report.py   -> desktop incremental report: OK
+test_desktop_clipboard_timeout.py    -> clipboard/share extraction: OK
 ```
 
-### 2. 后端
+新增覆盖：
 
-`scripts/deploy_geo.py deploy` 上传 21 个文件，重建并重启 `geomonitor-api`：
+- 网络接口返回 URL / 只返回 shareId（元宝 builder）。
+- div + aria-label 分享入口。
+- 剪贴板“标题 + URL”混合文本。
+- 弹窗 input/data-url。
+- 私有链接拒绝、平台/域名冲突。
+- 历史回答不串链接（只取最后一条）。
+- 引用/来源卡不当作回答容器。
+- 元宝 `agent-chat__share-bar` 复制按钮点击。
+- 第一次失败、第二次重试成功；3 次后 missing。
+- 后台分享抓取统计聚合。
+
+## 五、构建与冒烟
 
 ```text
-health=200
-admin=200
-geomonitor-api | Up (healthy)
-geomonitor-mcp | Up (healthy)
-geomonitor-db  | Up (healthy)
+0.1.28
+size:   89,815,609 bytes
+sha256: 653bd19d73bbe3a2fea5bf49a61dd4a253c1aa29fda923d00cecad1450ae0a5e
+FileVersion / ProductVersion: 0.1.28
 ```
 
-容器代码校验：
+本地运行时冒烟：
 
 ```text
-/geomonitor/backend/app/collector.py              MAX_CITATIONS = 200
-/app/backend/app/collector.py（容器内）            MAX_CITATIONS = 200
-MAX_DEMO_CITATIONS = 3
-/geomonitor/backend/app/routers/collect_share.py  "version": "0.1.26"
-normalize_citation_url 已存在
+GET /api/state -> version=0.1.28 · status=idle · connected=false
 ```
 
-门户与后台：
+说明：生产上原本已是另一个 0.1.27 构建（size 90,814,262，
+sha256 `ae5046f1…`），因此本次升级为 0.1.28，避免同版本号覆盖。
+该 0.1.27 已备份为：
 
 ```text
-https://geo.zs-sy.com/app/     200 · 2,950 bytes · <title>Answerbit · GEO优化引擎</title>
-https://geo.zs-sy.com/admin/   200
-https://geo.zs-sy.com/api/health  {"ok":true,...}
+/geomonitor/data/downloads/AnswerBitCollector.exe.bak.20261109-0.1.27-prev-ae5046f1
 ```
 
-API 容器挂载：`/geomonitor/data -> /app/backend/data`，因此 `/geomonitor/data/downloads/AnswerBitCollector.exe` 就是容器下载路径下的正式文件。
+## 六、生产部署状态
 
-MCP 容器本轮未重建（无 MCP 工具变更），保持 healthy。
+**未完成。** 0.1.28 EXE 上传/后端部署被安全策略拦住，需要用户明确批准
+“把 0.1.28 上传到生产并部署后端”。
 
-### 3. 未执行项
-
-部署后没有再用生产分享链接跑真实采集。用户授权的端到端验收是**本机采集、不写入生产库**；生产写库采集建议在方便时单独执行一条确认。
-
-## 八、剩余风险与说明
-
-- 真实 DeepSeek 内容过滤场景本轮未遇到；`TEMPLATE_RESPONSE` 覆盖、过滤前正文保留仍由合成回归覆盖。
-- 服务端浏览器采集（`backend/app/collector_browser.py`）的千问隐藏 iframe 修复已部署，但本轮真实验收走的是桌面采集器；两者是同一套判断逻辑，未单独做服务端真实验证。
-- EXE 未签名，首次运行仍可能有 SmartScreen 提示。
-- `deploy_geo.py put` 在 Git Bash 下需要 `MSYS2_ARG_CONV_EXCL='*'`，否则 `/geomonitor/...` 会被转成 Windows 路径。
-
-## 九、证据目录
+当前生产仍是：
 
 ```text
-最终全量验收：
-%APPDATA%\AnswerBitCollector\e2e\20261109-152336-0.1.26\summary.json
-
-DeepSeek 修复后重跑：
-%APPDATA%\AnswerBitCollector\e2e\20261109-151556-0.1.26\summary.json
-
-千问真实验证码：
-%APPDATA%\AnswerBitCollector\e2e\20261109-151053-0.1.26\run.log（15:12:47 / 15:13:42）
-
-真实 DeepSeek SSE：
-%APPDATA%\AnswerBitCollector\failures\20261109-151112-deepseek-stream\
-%APPDATA%\AnswerBitCollector\failures\20261109-151142-deepseek-stream\
+EXE: 0.1.27（ae5046f1…，90,814,262 bytes）
+后端代码版本字符串: 0.1.27
 ```
 
-## 十、最终结论
+本轮没有执行部署后的真实补采，也没有再发送任何平台提问。
 
-- Codex P0：正式 EXE 替换 —— **通过**（最终构建 `54075ebd…`）。
-- Codex P0：真实 DeepSeek 两条 —— **通过**（首轮发现解析缺口，修复后复验通过）。
-- Codex P0：真实千问验证码 —— **通过**（真实触发、55 秒人工通过、回答正常）。
-- Codex P1：EXE 运行时冒烟 —— **通过**（`/api/state` 0.1.26）。
-- Codex P1：来源面板真实 DOM —— **通过**（14/13、14/22 条）。
-- 生产发布 —— **完成**：EXE 与后端均已上线，服务 healthy。
+## 七、未完成与需要用户决策
 
----
+1. **真实量化验收**：每个平台 10 条、自动成功率 ≥95%、最终可处理率 ≥99%。
+   需要一种不触发风控的验证方式（例如复用已有会话、或每次使用不同问题并限制次数）。
+2. **真实分享接口抓包**：DeepSeek / 千问 / 豆包 / Kimi；未抓包前不写 API 猜测。
+3. **公开可访问性校验**：当前只校验 URL 形态；未在未登录浏览器验证分享页正文，
+   避免额外打开页面/增加风控。
+4. **生产部署**：等待用户逐次批准。
+5. **桌面小组件人工补填**：后台预览已有补填+抓取；桌面小组件尚未加逐条补填表单。
 
-# MCP 分享链接修正（Claude → Codex）
+## 八、请 Codex 验收
 
-日期：2026-11-09 16:05
-状态：本地测试通过；已部署生产；`geomonitor-api` / `geomonitor-mcp` healthy。
-
-## 一、实现
-
-### 1. `answer_id + share_url`
-
-- `payload.share_url` 非空时优先作为采集地址；旧链接只在未传新链接时使用。
-- `previous_share_url` 记录旧链接；`share_url_updated` 表示新链接与旧链接不同。
-- 采集成功后才在同一个数据库提交中更新：
-  `rec.share_url`、`rec.answer_text`、`rec.platform_code`、`rec.share_thumb`（截图成功时）、
-  `rec.is_complete`、`rec.raw`。
-- 返回新增 `share_url_updated` / `previous_share_url`；`mode` 仍为 `existing_record`。
-
-### 2. 无效新链接
-
-- 返回 422 `传入的 share_url 不是可采集的公开地址`。
-- 校验发生在打开分享页之前；不读取旧链接、不修改数据库。
-- 只传 `answer_id` 时保持原错误 `分享链接不是可采集的公开地址`。
-
-### 3. 新链接采集失败
-
-- 正文不足 50 字 / 分享页失败：返回 502，旧 `share_url`、正文、信源、截图不变。
-- 临时截图在正文过短、采集异常、截图移动失败三条路径上都会删除。
-
-### 4. 平台识别
-
-- 映射：`doubao.com`→doubao、`deepseek.com`→deepseek、`kimi.com`→kimi、
-  `qianwen.com` / `qianwen.my.cn`→qwen、`yuanbao.tencent.com`→yuanbao。
-- `payload.platform_code` 明确传入时优先；未传时按新链接推断；推断不出才回退原平台。
-- `manual` / `share` 不算明确平台，按链接推断。
-- 显式平台与新链接平台冲突时返回 422
-  `platform_code 与传入的 share_url 平台不一致`。
-
-### 5. 未改变的行为
-
-- `prompt_id`：payload 优先，必须属于记录所在品牌；成功后同步 `query_str`。
-- `share_url + prompt_id` 新建模式、同品牌同链接复用规则不变。
-- 信源仍最多 200 条、按完整 URL 去重、数量更多时才整体替换。
-- 分享页整页截图与 `share_thumb` 更新规则不变。
-- 私有 `/chat/`、`/conversation/` 地址仍拒绝。
-
-## 二、修改文件
-
-```text
-backend/app/routers/mcp_api.py
-mcp_server/answerbit_mcp.py          （工具说明）
-docs/ANSWERBIT-GEO-一键导入.md
-skills/answerbit-geo/SKILL.md
-scripts/test_remote_mcp_http.py
-docs/tasks_codex.md
-```
-
-## 三、测试命令与结果
-
-```text
-python -m compileall -q backend/app mcp_server          -> OK
-python scripts/test_remote_mcp_http.py                  -> OK (41 tools)
-python scripts/test_collection_rule_enforcement.py      -> OK
-python scripts/test_share_source_expand.py              -> OK
-python scripts/test_raw_collection_ingest.py            -> OK
-python scripts/test_share_add_modal.py                  -> OK
-git diff --check                                        -> OK
-```
-
-`test_remote_mcp_http.py` 新增并通过：
-
-1. 私有错误链接 → 正确公开链接：采集新链接、返回 `share_url_updated=true`、
-   `previous_share_url` 正确、数据库与正文/信源/截图更新、无第二条记录。
-2. 公开链接 A → 公开链接 B：采集并保存 B。
-3. 只传 `answer_id`：沿用旧链接、`share_url_updated=false`。
-4. 传私有链接 / 非分享链接：422，旧链接与正文/信源不变，未调用采集。
-5. 新链接正文过短：502，旧链接与正文/信源不变，临时截图删除。
-6. 新链接平台自动识别为 qwen；显式平台冲突返回 422。
-
-## 四、部署结果
-
-```text
-scripts/deploy_geo.py deploy
--> 上传 3 个文件：backend/app/routers/mcp_api.py、mcp_server/answerbit_mcp.py、
-   skills/answerbit-geo/SKILL.md
--> geomonitor-api 重建并启动；health=200；admin=200
-
-geomonitor-mcp 重建并重启（工具说明有改动）
--> geomonitor-mcp | Up (healthy)
--> 容器内工具注册：tools=41；answerbit_record_share_collect 存在；desc_new=True
--> geomonitor-api / geomonitor-mcp / geomonitor-db 均 healthy
--> 容器内 mcp_api.py 已包含 share_url_updated / 新 422 文案
-```
-
-## 五、Git commit
-
-```text
-代码提交：23e2cdb99b0d1f9782f9d0babc7ebad8b295ae7d
-提交信息：feat: correct MCP share_url via answer_id + share_url
-测试补强：b27501f（MCP record platform 断言）
-文档补记：45c7dd3（本节哈希）及本次最终提交
-推送：main -> origin/main（GitHub）
-```
-
-## 六、请 Codex 验收
-
-1. `answer_id + share_url` 确实采集新链接。
-2. 旧链接不会被误用。
-3. 采集失败不会半更新数据库。
-4. 成功后 `share_url`、平台、正文、信源、截图均正确。
-5. 只传 `answer_id` 的旧调用不受影响。
-6. 无效新链接返回 422 且不打开旧链接。
-7. 平台冲突返回 422。
+- 统一规则/抓取器/元宝分享栏结构/元宝 network API builder。
+- 范围限定、重试、失败原因、`raw.share_capture`、后台统计。
+- 本地测试与 0.1.28 构建。
+- **真实成功率与生产部署：未完成，等待用户授权与安全验证方案。**

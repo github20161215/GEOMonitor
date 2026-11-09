@@ -55,6 +55,20 @@ PAGES = {
         <div class="ds-markdown">回答正文</div>
       </div>
       <div class="nav"><span id="global">查看全部</span></div>""",
+    "/yuanbao-aria": """<!doctype html><meta charset="utf-8">
+      <div class="agent-dialogue__content-wrapper">
+        <div class="hyc-common-markdown">回答正文</div>
+        <div id="toggle" aria-label="引用2篇资料作为参考"><span>源</span></div>
+      </div>
+      <div role="dialog" class="source-panel" id="panel" style="display:none">
+        <div data-url="https://source.example/yb1">来源 1</div>
+        <div data-url="https://source.example/yb2">来源 2</div>
+      </div>
+      <script>
+        document.getElementById('toggle').addEventListener('click', () => {
+          document.getElementById('panel').style.display = 'block';
+        });
+      </script>""",
 }
 
 MANY_LINKS = "".join(
@@ -123,13 +137,27 @@ def main() -> None:
                 page.goto(base + "/global-only", wait_until="domcontentloaded")
                 assert collector._expand_citations(page) == []
 
+                # 元宝真实结构：入口文案在 aria-label，来源链接在 data-url
+                page.goto(base + "/yuanbao-aria", wait_until="domcontentloaded")
+                links = collector._expand_citations(page)
+                assert set(links) == {
+                    "https://source.example/yb1",
+                    "https://source.example/yb2",
+                }, links
+                adapter = BrowserAdapter.__new__(BrowserAdapter)
+                page.goto(base + "/yuanbao-aria", wait_until="domcontentloaded")
+                items = adapter._expand_citations(page)
+                assert {x["href"] for x in items} == {
+                    "https://source.example/yb1",
+                    "https://source.example/yb2",
+                }, items
+
                 # 超过 200 条时截断
                 page.goto(base + "/many", wait_until="domcontentloaded")
                 links = collector._expand_citations(page)
                 assert len(links) == 200, len(links)
 
                 # 服务端浏览器适配器复用同一套规则，返回 {href, text}
-                adapter = BrowserAdapter.__new__(BrowserAdapter)
                 page.goto(base + "/answer", wait_until="domcontentloaded")
                 items = adapter._expand_citations(page)
                 assert len(items) == 5, items

@@ -79,12 +79,13 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                 try:
                     source_toggle_clicked = bool(page.evaluate(
                         """() => {
-                          const re = /(?:\\d+\\s*(?:个网页|篇资料|个来源|条来源|网页))/i;
+                          const re = /(?:\\d+\\s*(?:个网页|篇资料|个来源|条来源|网页)|引用\\s*\\d+\\s*篇资料)/i;
                           const nodes = [...document.querySelectorAll(
-                            'button,a,span,[role="button"]'
+                            'button,a,span,div,[role="button"],[aria-label]'
                           )].filter(e => {
-                            const text = (e.textContent || '').trim();
-                            return e.children.length === 0 && re.test(text) &&
+                            const aria = e.getAttribute('aria-label') || '';
+                            const text = ((e.textContent || '') + ' ' + aria).trim();
+                            return (e.children.length === 0 || re.test(aria)) && re.test(text) &&
                               !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
                           });
                           const el = nodes[nodes.length - 1];
@@ -128,8 +129,9 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                 try:
                     page_text = (page.inner_text("body") or "").strip()[:50000]
                     page_links = page.eval_on_selector_all(
-                        "a[href]",
-                        "els => els.map(e => e.href).filter(Boolean)",
+                        "a[href], [data-url], [data-href]",
+                        """els => els.map(e => e.href || e.getAttribute('data-url')
+                            || e.getAttribute('data-href') || '').filter(Boolean)""",
                     ) or []
                 except Exception:  # noqa: BLE001
                     page_text = ""

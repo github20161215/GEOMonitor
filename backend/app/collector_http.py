@@ -28,6 +28,7 @@ import re
 import socket
 import time
 import urllib.error
+from shared.share_url import normalize_share_url
 import urllib.request
 from urllib.parse import urlparse
 
@@ -330,20 +331,8 @@ def _domain(url: str) -> str:
 
 
 def _is_share_url(url: str, platform_code: str = "") -> bool:
-    """只接受公开分享链接：通用 /share/；豆包额外接受 /thread/。私有会话地址拒绝。"""
-    try:
-        parsed = urlparse((url or "").strip())
-    except ValueError:
-        return False
-    if not parsed.hostname or parsed.scheme not in ("http", "https"):
-        return False
-    host = (parsed.hostname or "").lower()
-    path = parsed.path or ""
-    if re.search(r"/share/", path, re.I):
-        return True
-    if (platform_code or "").lower() == "doubao" or host.endswith("doubao.com"):
-        return bool(re.search(r"/thread/", path, re.I))
-    return False
+    """只接受平台允许公开访问的回答分享链接（规则与桌面端共用）。"""
+    return bool(normalize_share_url(url, platform_code))
 
 
 def _find_share_url(value, platform_code: str = "") -> str:
