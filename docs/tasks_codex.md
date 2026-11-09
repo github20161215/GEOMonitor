@@ -358,7 +358,9 @@ geomonitor-mcp 重建并重启（工具说明有改动）
 ```text
 代码提交：23e2cdb99b0d1f9782f9d0babc7ebad8b295ae7d
 提交信息：feat: correct MCP share_url via answer_id + share_url
-文档补记：紧随其后的 docs 提交（仅更新本节哈希）
+测试补强：b27501f（MCP record platform 断言）
+文档补记：45c7dd3（本节哈希）及本次最终提交
+推送：main -> origin/main（GitHub）
 ```
 
 ## 六、请 Codex 验收
