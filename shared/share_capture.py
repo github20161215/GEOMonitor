@@ -33,6 +33,37 @@ except ImportError:  # pragma: no cover - PyInstaller 直接运行
 
 MAX_ATTEMPTS = 3
 DEADLINE_SECS = 18.0
+# tooltip/图标扫描的硬上限：失败平台不能无限 hover。
+MAX_CONTROLS_PER_CONTAINER = 20
+MAX_CONTROLS_TOTAL = 40
+TOOLTIP_WAIT_MS = 420
+ARIA_TOOLTIP_WAIT_MS = 60
+TOOLTIP_MAX_DISTANCE = 180
+TOOLTIP_MAX_CHARS = 40
+# 旧 tooltip 淡出后必须被识别为“旧”，不能绑定到下一个控件。
+# 以 hover 前后 (文本, 几何) 快照差为主；清空等待只做短暂 settle，
+# 否则 15+ 控件 × 600ms 会撑爆 18 秒 deadline（DeepSeek 实测）。
+TOOLTIP_CLEAR_TIMEOUT_MS = 120
+TOOLTIP_REFRESH_TIMEOUT_MS = 250
+# 分享面板根节点：包含菜单/通用 panel，用于新面板识别。
+PANEL_SELECTORS = (
+    '[role="dialog"]', '[role="menu"]', '[class*="share"]',
+    '[class*="modal"]', '[class*="dialog"]', '[class*="popover"]',
+    '[class*="dropdown"]', '[class*="drawer"]', '[class*="panel"]',
+    '[class*="menu"]',
+)
+# 只有真正的分享/弹窗语义才阻止全页文字兜底；侧栏 menu/panel 不算。
+SHARE_PANEL_SELECTORS = (
+    '[role="dialog"]', '[class*="share"]', '[class*="modal"]',
+    '[class*="dialog"]', '[class*="popover"]', '[class*="dropdown"]',
+    '[class*="drawer"]',
+)
+# 关闭浮层时使用的选择器；不含通用 menu/panel，避免永久侧栏触发多次 Escape。
+CLOSE_OVERLAY_SELECTORS = (
+    '[role="dialog"]', '[role="menu"]', '[class*="share"]', '[class*="modal"]',
+    '[class*="dialog"]', '[class*="popover"]', '[class*="dropdown"]',
+    '[class*="drawer"]',
+)
 
 DEFAULT_TRIGGERS = (
     'button:has-text("分享"), [role="button"]:has-text("分享"), '
@@ -59,11 +90,17 @@ class SharePlatformAdapter:
     share_error_selectors: list[str] = field(default_factory=list)
     share_url_builder: Callable[[str], str] | None = None
     answer_selectors: list[str] = field(default_factory=list)
+    # 无文字/aria/title 的纯图标按钮（千问 div.cursor-pointer、Kimi .icon-button）。
+    share_icon_selectors: list[str] = field(default_factory=list)
+    # 一条 assistant 回答/轮次的容器；用于把扫描限制在当前消息行。
+    message_selectors: list[str] = field(default_factory=list)
 
 
 def _adapter(code: str, triggers: list[str] | None = None,
              copies: list[str] | None = None,
-             answers: list[str] | None = None) -> SharePlatformAdapter:
+             answers: list[str] | None = None,
+             icons: list[str] | None = None,
+             messages: list[str] | None = None) -> SharePlatformAdapter:
     return SharePlatformAdapter(
         platform_code=code,
         share_trigger_selectors=triggers or [DEFAULT_TRIGGERS],
@@ -74,6 +111,8 @@ def _adapter(code: str, triggers: list[str] | None = None,
             '[class*="dropdown"]', '[class*="menu"]',
         ],
         answer_selectors=answers or [],
+        share_icon_selectors=icons or [],
+        message_selectors=messages or [],
     )
 
 
@@ -103,20 +142,36 @@ ADAPTERS: dict[str, SharePlatformAdapter] = {
             '.agent-chat__list__content-wrapper [class*="markdown"]',
             '.agent-dialogue__content-wrapper [class*="markdown"]',
         ],
+        message_selectors=[".agent-chat__list__item"],
     ),
     "deepseek": _adapter("deepseek", answers=[
         ".ds-assistant-message-main-content", ".ds-markdown",
-    ]),
+    ], icons=[".ds-button"], messages=[".ds-message"]),
     "qwen": _adapter("qwen", answers=[
         ".answer-common-card", '[class*="answer-common-card"]',
-    ]),
+    ], icons=["div.flex.size-6.cursor-pointer"],
+        # 一轮回答里会有“思考卡 + 最终回答卡”两个 message-card，
+        # 真正的一轮边界是 chat-answers-card-wrap。
+        messages=[".chat-answers-card-wrap"]),
     "doubao": _adapter("doubao", answers=[
         '[data-testid="receive_message"] [class*="md-box-root"]',
         '[data-testid="receive_message"] [data-testid="message_text_content"]',
         '[data-testid="receive_message"]',
-    ]),
+    ], triggers=[
+        # 2026-11-09 实测：回答工具栏有直接分享按钮，优先精确命中。
+        '[data-testid="message_action_share"]',
+        DEFAULT_TRIGGERS,
+    ], messages=['[data-testid="receive_message"]']),
     "kimi": _adapter("kimi", answers=[
-        '[class*="markdown"]',
+        # 2026-11-09 实测：回答单元是 .chat-content-item-assistant；
+        # [class*="markdown"] 会命中正文里的 markdown-table，不能作为 scope。
+        ".chat-content-item-assistant",
+        ".segment-assistant",
+    ], icons=[
+        ".segment-assistant-actions .icon-button",
+        "div.icon-button",
+    ], messages=[
+        ".chat-content-item-assistant", ".chat-content-item-user",
     ]),
 }
 
@@ -238,7 +293,8 @@ class ShareUrlCapturer:
                  target_url: str = "", log: Callable[[str], None] | None = None,
                  captcha_check: Callable[[], str] | None = None,
                  clipboard_read: Callable[[], str] | None = None,
-                 clipboard_clear: Callable[[], None] | None = None):
+                 clipboard_clear: Callable[[], None] | None = None,
+                 deadline_secs: float = DEADLINE_SECS):
         self.page = page
         self.platform_code = (platform_code or "").strip().lower()
         self.selectors = selectors or {}
@@ -249,22 +305,32 @@ class ShareUrlCapturer:
         self._clipboard_clear = clipboard_clear or self._default_clipboard_clear
         self.adapter = ADAPTERS.get(self.platform_code) or _adapter(self.platform_code)
         self._scope_selector = '[data-ab-share-scope="1"]'
+        # 最近一次点击的分享入口；用于优先绑定 aria-controls/aria-owns 面板。
+        self._trigger_item: Any = None
+        self.deadline_secs = max(1.0, float(deadline_secs or DEADLINE_SECS))
+        self._deadline = 0.0
+
+    def _expired(self) -> bool:
+        return bool(self._deadline and time.monotonic() > self._deadline)
 
     # ---- 入口 ----
     def capture(self) -> ShareCaptureResult:
         started = time.time()
+        self._deadline = time.monotonic() + self.deadline_secs
         result = ShareCaptureResult(adapter=self.platform_code or "generic")
         try:
             self._grant_clipboard()
         except Exception:
             pass
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            if time.time() - started > DEADLINE_SECS:
+            if self._expired():
                 result.status = "timeout"
                 result.errors.append("deadline_exceeded")
                 break
             result.attempt = attempt
+            self._trigger_item = None
             try:
+                self._clear_panel_marks()
                 self._close_overlay()
                 self._clipboard_clear()
             except Exception:
@@ -280,6 +346,8 @@ class ShareUrlCapturer:
                 if not clicked:
                     result.errors.append("share_trigger_not_found")
                     continue
+                self.page.wait_for_timeout(500)
+                self._create_share_link()
                 self.page.wait_for_timeout(500)
                 self._click_copy()
                 self.page.wait_for_timeout(700)
@@ -345,6 +413,8 @@ class ShareUrlCapturer:
             finally:
                 capture.stop()
                 self._close_overlay()
+                self._clear_panel_marks()
+                self._trigger_item = None
         if result.status == "missing" and not result.errors:
             result.errors.append("share_url_not_found")
         return self._finish(result, started)
@@ -445,39 +515,813 @@ class ShareUrlCapturer:
         return None
 
     def _click_share_trigger(self) -> bool:
-        triggers = self.selectors.get("share_trigger") or self.adapter.share_trigger_selectors
-        if isinstance(triggers, str):
-            triggers = [triggers]
+        configured = self.selectors.get("share_trigger") or []
+        if isinstance(configured, str):
+            configured = [configured]
+        # 适配器的精确入口（如豆包 data-testid）优先于通用文字选择器。
+        triggers = list(dict.fromkeys(
+            [*self.adapter.share_trigger_selectors, *configured]))
+        if not triggers:
+            triggers = [DEFAULT_TRIGGERS]
         scope = self.page.locator(self._scope_selector)
-        for selector in triggers:
-            selector = str(selector or "").strip()
-            if not selector:
-                continue
+        # 许多平台工具栏只在鼠标移入当前回答后渲染；250ms 对千问的
+        # 纯图标工具栏不够，会在图标渲染前扫描完并进入失败重试。
+        try:
+            scope.last.hover(timeout=1500)
+            self.page.wait_for_timeout(700)
+        except Exception:
+            pass
+        for container in self._scope_containers():
+            for selector in triggers:
+                selector = str(selector or "").strip()
+                if not selector:
+                    continue
+                try:
+                    item = self._visible_first(container.locator(selector))
+                except Exception:
+                    item = None
+                if item is None or self._is_link(item):
+                    continue
+                try:
+                    # 记录点击前的可见面板；只有点击后新出现/新可见的面板才算本次分享面板。
+                    self._mark_visible_panels()
+                    item.click(timeout=2500)
+                    self._trigger_item = item
+                    return True
+                except Exception:
+                    continue
+        # DeepSeek/千问/Kimi 等平台使用无 aria/title/text 的纯图标按钮，
+        # 只有 hover 后 tooltip 才是“分享”；必须在当前消息行内识别。
+        if self._click_trigger_by_tooltip("分享"):
+            return True
+        # 豆包等可能把分享收在“更多”菜单里。
+        return self._click_share_in_more_menu()
+
+    def _scope_fingerprint(self, scope) -> dict:
+        """用当前回答容器的 data-testid/稳定 class 作为“同一消息”指纹。"""
+        try:
+            return scope.evaluate(
+                """el => {
+                  const skip = /^(flex|grid|relative|absolute|fixed|w-full|h-full|block|inline|hidden|items-center|justify-center|rounded|group|contents)$/i;
+                  const cls = [...el.classList].find(c => c.length >= 6 && !skip.test(c)) || '';
+                  return {
+                    testid: el.getAttribute('data-testid') || '',
+                    cls: cls,
+                    tag: (el.tagName || '').toLowerCase(),
+                  };
+                }"""
+            ) or {}
+        except Exception:
+            return {}
+
+    def _count_same_message(self, parent, fp: dict) -> int:
+        try:
+            if fp.get("testid"):
+                return parent.locator(
+                    f'[data-testid="{fp["testid"]}"]').count()
+            if fp.get("cls"):
+                return parent.locator(f'[class~="{fp["cls"]}"]').count()
+            if fp.get("tag"):
+                return parent.locator(fp["tag"]).count()
+        except Exception:
+            pass
+        return 1
+
+    def _count_turns(self, parent) -> int:
+        """父容器里有几条同轮/同消息元素；0 表示父节点自己就是消息行。"""
+        total = 0
+        for selector in self.adapter.message_selectors:
             try:
-                item = self._visible_first(scope.locator(selector))
+                total += parent.locator(selector).count()
             except Exception:
-                item = None
-            if item is None:
                 continue
+        return total
+
+    def _inside_turn(self, node) -> bool:
+        for selector in self.adapter.message_selectors:
             try:
-                item.click(timeout=2500)
-                return True
+                if node.evaluate("(el, sel) => !!el.closest(sel)", selector):
+                    return True
             except Exception:
                 continue
         return False
 
-    def _modal_roots(self) -> list[Any]:
-        roots = []
-        for selector in self.adapter.share_modal_selectors:
+    def _scope_containers(self) -> list[Any]:
+        """当前消息行：scope + 父节点，直到父节点里出现第二条消息/轮次。
+
+        不能无限向上爬到虚拟消息列表，否则会点到上一条回答的分享按钮。
+        """
+        scope = self.page.locator(self._scope_selector)
+        try:
+            if not scope.count():
+                return []
+        except Exception:
+            return []
+        first = scope.last
+        fp = self._scope_fingerprint(first)
+        use_turns = bool(self.adapter.message_selectors)
+        out = [first]
+        current = first
+        for _ in range(4):
+            try:
+                parent = current.locator("xpath=..")
+                if not parent.count():
+                    break
+                count = self._count_turns(parent) if use_turns else 0
+                if count == 0 and not (use_turns and self._inside_turn(parent)):
+                    # 平台消息选择器没命中的 DOM 漂移场景，退回 scope 指纹，
+                    # 不能把“0”当成安全而一路爬到整个消息列表。
+                    count = self._count_same_message(parent, fp)
+                if count > 1:
+                    break
+            except Exception:
+                break
+            out.append(parent)
+            current = parent
+        return out
+
+    def _control_selectors(self) -> str:
+        selectors = [
+            'button', '[role="button"]', '[aria-label]', '[title]',
+            '.ds-button', 'div.cursor-pointer', '.icon-button',
+        ]
+        selectors.extend(self.adapter.share_icon_selectors)
+        return ", ".join(dict.fromkeys(s for s in selectors if s))
+
+    def _is_link(self, item) -> bool:
+        """链接和链接内部元素一律不点：引用预览卡也可能出现“分享”字样。"""
+        try:
+            return bool(item.evaluate(
+                "el => !!(el.tagName === 'A' || el.closest('a[href]'))"))
+        except Exception:
+            return True
+
+    def _visible_tooltip_text(self) -> str:
+        try:
+            return str(self.page.evaluate(
+                """() => {
+                  const visible = el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden'
+                      && Number(cs.opacity || 1) > 0.05;
+                  };
+                  return [...document.querySelectorAll(
+                    '[role="tooltip"], [class*="tooltip"], [class*="Tooltip"]'
+                  )].filter(visible)
+                    .map(el => (el.innerText || el.textContent || '').trim())
+                    .filter(Boolean).join(' ');
+                }"""
+            ) or "")
+        except Exception:
+            return ""
+
+    def _tooltip_boxes(self) -> list[dict]:
+        try:
+            return list(self.page.evaluate(
+                """() => {
+                  const visible = el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden'
+                      && Number(cs.opacity || 1) > 0.05;
+                  };
+                  return [...document.querySelectorAll(
+                    '[role="tooltip"], [class*="tooltip"], [class*="Tooltip"]'
+                  )].filter(visible).map(el => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                      text: (el.innerText || el.textContent || '')
+                        .replace(/\\s+/g, ' ').trim().slice(0, 200),
+                      rect: [r.left, r.top, r.width, r.height],
+                    };
+                  }).filter(x => x.text);
+                }"""
+            ) or [])
+        except Exception:
+            return []
+
+    @staticmethod
+    def _tip_key(text: str, rect: Any) -> tuple[str, tuple[float, ...]]:
+        values = list(rect or [0, 0, 0, 0])[:4]
+        try:
+            coords = tuple(round(float(v), 1) for v in values)
+        except (TypeError, ValueError):
+            coords = (0.0, 0.0, 0.0, 0.0)
+        return (" ".join(str(text or "").split()), coords)
+
+    def _tooltip_state(self) -> set[tuple[str, tuple[float, ...]]]:
+        state: set[tuple[str, tuple[float, ...]]] = set()
+        for tip in self._tooltip_boxes():
+            text = " ".join(str(tip.get("text") or "").split())
+            if text:
+                state.add(self._tip_key(text, tip.get("rect")))
+        return state
+
+    def _wait_tooltips_clear(
+            self, timeout_ms: float = TOOLTIP_CLEAR_TIMEOUT_MS) -> bool:
+        """鼠标移开后等待可见 tooltip 清空；返回是否在超时前清空。"""
+        end = time.monotonic() + max(0.0, float(timeout_ms)) / 1000.0
+        while True:
+            if not self._tooltip_boxes():
+                return True
+            if time.monotonic() >= end or self._expired():
+                return False
+            try:
+                self.page.wait_for_timeout(50)
+            except Exception:
+                return False
+
+    def _tooltip_for_control(self, item, baseline=None) -> str:
+        """只读取属于刚 hover 控件的 tooltip，不做全页文本拼接。
+
+        baseline 是 hover 前已可见的 (文本, 几何) 集合；几何匹配到的 tooltip
+        若与 baseline 完全相同，说明它是上一个控件遗留的旧 tooltip，必须丢弃。
+        """
+        try:
+            ids = str(item.get_attribute("aria-describedby") or "").split()
+        except Exception:
+            ids = []
+        if ids:
+            # aria-describedby 是控件与 tooltip 的显式绑定，不受 baseline 影响。
+            try:
+                text = self.page.evaluate(
+                    """(ids) => ids.map(id => {
+                        const el = document.getElementById(id);
+                        if (!el) return '';
+                        const r = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        const visible = r.width > 0 && r.height > 0
+                          && cs.display !== 'none' && cs.visibility !== 'hidden';
+                        return visible ? (el.innerText || el.textContent || '') : '';
+                      }).filter(Boolean).join(' ')""",
+                    ids,
+                )
+                text = " ".join(str(text or "").split())
+                if text:
+                    return text
+            except Exception:
+                pass
+        try:
+            box = item.bounding_box()
+        except Exception:
+            box = None
+        if not box:
+            return ""
+        cx = box["x"] + box["width"] / 2
+        cy = box["y"] + box["height"] / 2
+        best: tuple[float, str] | None = None
+        for tip in self._tooltip_boxes():
+            text = " ".join(str(tip.get("text") or "").split())
+            if not text or len(text) > TOOLTIP_MAX_CHARS:
+                continue
+            rect = tip.get("rect") or [0, 0, 0, 0]
+            if baseline and self._tip_key(text, rect) in baseline:
+                # 旧 tooltip 还没消失；不能把它当成当前控件的 tooltip。
+                continue
+            tcx = float(rect[0]) + float(rect[2]) / 2
+            tcy = float(rect[1]) + float(rect[3]) / 2
+            dist = abs(tcx - cx) + abs(tcy - cy)
+            if dist > TOOLTIP_MAX_DISTANCE:
+                continue
+            if best is None or dist < best[0]:
+                best = (dist, text)
+        return best[1] if best else ""
+
+    @staticmethod
+    def _tooltip_matches(tip: str, label: str) -> bool:
+        tip = " ".join((tip or "").split())
+        if not tip or any(word in tip for word in ERROR_WORDS):
+            return False
+        if label.lower() == "more":
+            return tip.strip().lower() == "more"
+        return tip == label or tip.startswith(label + " ")
+
+    def _control_matches_tooltip(self, item, labels: tuple[str, ...]) -> bool:
+        """hover 单个控件并判断 tooltip；不点击。"""
+        has_aria = bool(item.get_attribute("aria-describedby"))
+        try:
+            self.page.mouse.move(1, 1)
+        except Exception:
+            pass
+        # 先等旧 tooltip 消失；超时未消失则记录 baseline，
+        # hover 后只接受新出现/发生变化的 tooltip。
+        cleared = self._wait_tooltips_clear()
+        baseline = set() if cleared else self._tooltip_state()
+        item.hover(timeout=600)
+        self.page.wait_for_timeout(
+            ARIA_TOOLTIP_WAIT_MS if has_aria else TOOLTIP_WAIT_MS)
+        tip = self._tooltip_for_control(item, baseline)
+        if any(self._tooltip_matches(tip, label) for label in labels):
+            return True
+        if not tip:
+            # 冷页面 / 旧 tooltip 未消失时，新 tooltip 可能渲染得更慢。
+            end = time.monotonic() + TOOLTIP_REFRESH_TIMEOUT_MS / 1000.0
+            while time.monotonic() < end and not self._expired():
+                self.page.wait_for_timeout(100)
+                tip = self._tooltip_for_control(item, baseline)
+                if any(self._tooltip_matches(tip, label) for label in labels):
+                    return True
+        return False
+
+    def _find_control_by_tooltip(self, labels: tuple[str, ...]) -> Any:
+        """在当前消息行内找到 tooltip 等于目标文案的控件；不点击。
+
+        先扫描平台已知的纯图标选择器（千问 div.cursor-pointer、Kimi
+        .icon-button 等），再退回完整控件集合；纯图标入口通常排在工具栏
+        末尾，完整扫描容易在 deadline 前扫不到。
+        """
+        total = 0
+        groups: list[str] = []
+        icon_sels = [str(s).strip() for s in self.adapter.share_icon_selectors
+                     if str(s).strip()]
+        if icon_sels:
+            groups.append(", ".join(dict.fromkeys(icon_sels)))
+        groups.append(self._control_selectors())
+        for group in groups:
+            for container in self._scope_containers():
+                if self._expired() or total >= MAX_CONTROLS_TOTAL:
+                    return None
+                try:
+                    controls = container.locator(group)
+                    count = controls.count()
+                except Exception:
+                    continue
+                start = max(0, count - MAX_CONTROLS_PER_CONTAINER)
+                for i in range(start, count):
+                    if self._expired() or total >= MAX_CONTROLS_TOTAL:
+                        return None
+                    item = controls.nth(i)
+                    try:
+                        if not item.is_visible() or self._is_link(item):
+                            continue
+                        total += 1
+                        if self._control_matches_tooltip(item, labels):
+                            return item
+                    except Exception:
+                        continue
+        return None
+
+    def _click_trigger_by_tooltip(self, label: str) -> bool:
+        item = self._find_control_by_tooltip((label,))
+        if item is None:
+            return False
+        try:
+            self._mark_visible_panels()
+            item.click(timeout=2000)
+            self._trigger_item = item
+            return True
+        except Exception:
+            return False
+
+    def _visible_menus_near(self, item) -> list[Any]:
+        try:
+            box = item.bounding_box()
+        except Exception:
+            box = None
+        roots: list[Any] = []
+        for selector in (
+            '[role="menu"]', '[role="dialog"]', '[class*="menu"]',
+            '[class*="popover"]', '[class*="dropdown"]',
+        ):
             try:
                 loc = self.page.locator(selector)
-                for i in range(loc.count() - 1, -1, -1):
-                    item = loc.nth(i)
-                    if item.is_visible():
-                        roots.append(item)
+                count = loc.count()
+                for i in range(count - 1, max(-1, count - 21), -1):
+                    node = loc.nth(i)
+                    if not node.is_visible():
+                        continue
+                    if box:
+                        try:
+                            nb = node.bounding_box()
+                        except Exception:
+                            nb = None
+                        if nb and (nb["y"] > box["y"] + 600
+                                   or nb["y"] + nb["height"] < box["y"] - 600):
+                            continue
+                    roots.append(node)
             except Exception:
                 continue
-        return roots[:10]
+            if len(roots) >= 6:
+                break
+        return roots[:6]
+
+    def _click_text_in_roots(self, roots: list[Any], label: str) -> bool:
+        for root in roots:
+            try:
+                clicked = bool(root.evaluate(
+                    """(root, label) => {
+                      const vis = el => {
+                        const r = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0
+                          && cs.display !== 'none' && cs.visibility !== 'hidden';
+                      };
+                      const norm = el => (el.innerText || el.textContent || '')
+                        .replace(/\\s+/g, '').trim();
+                      // 分享确认/复制阶段排除链接：面板内同名 a[href] 可能触发导航。
+                      const isLink = el => !!el.closest('a[href]');
+                      const nodes = [...root.querySelectorAll(
+                        'button,[role="menuitem"],[role="button"],div,span'
+                      )].filter(vis).filter(el => !isLink(el));
+                      const el = nodes.find(e => norm(e) === label
+                        && (e.children.length === 0 || e.tagName === 'BUTTON'
+                            || e.getAttribute('role')));
+                      if (!el) return false;
+                      el.click();
+                      return true;
+                    }""",
+                    label,
+                ))
+                if clicked:
+                    self.page.wait_for_timeout(400)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _find_more_control(self) -> Any:
+        """先按文字/aria/title 找“更多”，再按 tooltip 找纯图标“更多”。"""
+        for container in self._scope_containers():
+            if self._expired():
+                return None
+            try:
+                controls = container.locator(
+                    'button, [role="button"], [aria-label], [title]')
+                count = controls.count()
+            except Exception:
+                continue
+            for i in range(max(0, count - MAX_CONTROLS_PER_CONTAINER), count):
+                item = controls.nth(i)
+                try:
+                    if not item.is_visible() or self._is_link(item):
+                        continue
+                    value = " ".join((
+                        str(item.inner_text(timeout=300) or ""),
+                        str(item.get_attribute("aria-label") or ""),
+                        str(item.get_attribute("title") or ""),
+                    ))
+                    if "更多" in value or "more" in value.lower():
+                        return item
+                except Exception:
+                    continue
+        return self._find_control_by_tooltip(("更多", "more"))
+
+    def _click_share_in_more_menu(self) -> bool:
+        item = self._find_more_control()
+        if item is None:
+            return False
+        try:
+            item.click(timeout=2000)
+            self.page.wait_for_timeout(400)
+            # “更多”菜单本身是本次点击打开的浮层；标记为 baseline，
+            # 之后只把点击“分享”后新出现的面板当作分享面板。
+            self._mark_visible_panels()
+            roots = self._visible_menus_near(item)
+            for root in roots:
+                if self._click_text_in_roots([root], "分享"):
+                    self._trigger_item = None
+                    return True
+            # 菜单里没有分享：关闭菜单，避免影响后续扫描。
+            try:
+                self.page.keyboard.press("Escape")
+                self.page.wait_for_timeout(200)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return False
+
+    def _clear_panel_marks(self) -> None:
+        try:
+            self.page.evaluate(
+                """() => {
+                  document.querySelectorAll(
+                    '[data-ab-overlay-before], [data-ab-share-panel], '
+                    + '[data-ab-share-panel-priority]'
+                  ).forEach(el => {
+                    el.removeAttribute('data-ab-overlay-before');
+                    el.removeAttribute('data-ab-share-panel');
+                    el.removeAttribute('data-ab-share-panel-priority');
+                  });
+                }"""
+            )
+        except Exception:
+            pass
+
+    def _mark_visible_panels(self) -> None:
+        """给点击分享入口前已可见的浮层打 baseline 标记。"""
+        try:
+            self.page.evaluate(
+                """(selectors) => {
+                  const vis = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    if (!(r.width > 0 && r.height > 0
+                          && cs.display !== 'none' && cs.visibility !== 'hidden'
+                          && Number(cs.opacity || 1) > 0.05)) return false;
+                    // 页面级永久容器 / 侧栏按钮不算分享面板。
+                    if (el.matches('button, a[href], [role="button"], [role="menuitem"]')) {
+                      return false;
+                    }
+                    const scope = document.querySelector('[data-ab-share-scope]');
+                    if (scope && el.contains(scope)) return false;
+                    return r.width * r.height < window.innerWidth * window.innerHeight * 0.95;
+                  };
+                  for (const sel of selectors) {
+                    for (const el of document.querySelectorAll(sel)) {
+                      if (vis(el)) el.setAttribute('data-ab-overlay-before', '1');
+                    }
+                  }
+                  // 自定义分享栏（如 DeepSeek 底部“创建分享链接”条）没有
+                  // dialog/menu 语义；把点击前已存在的同名确认按钮也标为旧元素，
+                  // 之后只接受点击后新出现的同名按钮。
+                  const labels = ['创建分享链接', '创建并复制', '复制链接', '复制分享链接'];
+                  const normText = el => (el.textContent || '')
+                    .replace(/\\s+/g, '').trim();
+                  const visText = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden'
+                      && Number(cs.opacity || 1) > 0.05;
+                  };
+                  for (const el of document.querySelectorAll(
+                      'button, [role="button"], [role="menuitem"], div, span')) {
+                    // 先用 textContent 粗筛，避免对整页元素逐个 getComputedStyle。
+                    if (!labels.includes(normText(el))) continue;
+                    if (!visText(el)) continue;
+                    if (el.children.length === 0 || el.tagName === 'BUTTON'
+                        || el.getAttribute('role')) {
+                      el.setAttribute('data-ab-overlay-before', '1');
+                    }
+                  }
+                }""",
+                list(PANEL_SELECTORS),
+            )
+        except Exception:
+            pass
+
+    def _tag_new_panels(self) -> None:
+        """把点击后新出现/新可见的浮层标记为本次分享面板。"""
+        try:
+            self.page.evaluate(
+                """(selectors) => {
+                  const vis = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    if (!(r.width > 0 && r.height > 0
+                          && cs.display !== 'none' && cs.visibility !== 'hidden'
+                          && Number(cs.opacity || 1) > 0.05)) return false;
+                    if (el.matches('button, a[href], [role="button"], [role="menuitem"]')) {
+                      return false;
+                    }
+                    const scope = document.querySelector('[data-ab-share-scope]');
+                    if (scope && el.contains(scope)) return false;
+                    return r.width * r.height < window.innerWidth * window.innerHeight * 0.95;
+                  };
+                  const candidates = [];
+                  for (const sel of selectors) {
+                    for (const el of document.querySelectorAll(sel)) {
+                      if (!vis(el)) continue;
+                      if (el.hasAttribute('data-ab-overlay-before')) continue;
+                      if (el.hasAttribute('data-ab-share-panel')) continue;
+                      candidates.push(el);
+                    }
+                  }
+                  // 页面上可能有大量 class 含 menu/panel 的普通节点；只标记
+                  // 最像浮层的少量节点，避免后续 locator 逐个 is_visible 卡死。
+                  const score = el => {
+                    const cls = String(el.className || '');
+                    let value = 0;
+                    if (el.matches('[role="dialog"], [role="menu"]')) value += 5;
+                    if (/share|modal|dialog|popover|dropdown|drawer/i.test(cls)) {
+                      value += 3;
+                    }
+                    const r = el.getBoundingClientRect();
+                    if (r.width * r.height
+                        < window.innerWidth * window.innerHeight * 0.5) {
+                      value += 1;
+                    }
+                    return value;
+                  };
+                  candidates.sort((a, b) => score(b) - score(a));
+                  for (const el of candidates.slice(0, 12)) {
+                    el.setAttribute('data-ab-share-panel', '1');
+                  }
+                }""",
+                list(PANEL_SELECTORS),
+            )
+        except Exception:
+            pass
+
+    def _mark_trigger_panels(self) -> None:
+        """优先绑定入口的 aria-controls/aria-owns，或入口最近的浮层根节点。"""
+        item = self._trigger_item
+        if item is None:
+            return
+        try:
+            # 点击分享后入口可能已被重渲染/移除；短超时，避免 locator
+            # 默认等待 30 秒 × 多次调用把整个 capture 卡到数分钟。
+            ids = " ".join(
+                str(item.get_attribute(name, timeout=800) or "")
+                for name in ("aria-controls", "aria-owns")
+            ).split()
+        except Exception:
+            self._trigger_item = None
+            return
+        if ids:
+            try:
+                self.page.evaluate(
+                    """(ids) => {
+                      const vis = el => {
+                        const r = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        return !!(r.width > 0 && r.height > 0
+                          && cs.display !== 'none' && cs.visibility !== 'hidden');
+                      };
+                      for (const id of ids) {
+                        const el = document.getElementById(id);
+                        if (!el || !vis(el)) continue;
+                        if (el.hasAttribute('data-ab-overlay-before')) continue;
+                        el.setAttribute('data-ab-share-panel', '1');
+                        el.setAttribute('data-ab-share-panel-priority', '1');
+                      }
+                    }""",
+                    ids,
+                )
+            except Exception:
+                pass
+        try:
+            item.evaluate(
+                """el => {
+                  const vis = node => {
+                    const r = node.getBoundingClientRect();
+                    const cs = getComputedStyle(node);
+                    return !!(r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden');
+                  };
+                  const sel = '[role="dialog"], [role="menu"], [class*="share"], '
+                    + '[class*="modal"], [class*="dialog"], [class*="popover"], '
+                    + '[class*="dropdown"], [class*="drawer"], [class*="panel"]';
+                  const scope = document.querySelector('[data-ab-share-scope]');
+                  let root = el.parentElement ? el.parentElement.closest(sel) : null;
+                  while (root) {
+                    if (vis(root) && !root.hasAttribute('data-ab-overlay-before')
+                        && !(scope && root.contains(scope))) {
+                      root.setAttribute('data-ab-share-panel', '1');
+                      root.setAttribute('data-ab-share-panel-priority', '1');
+                      break;
+                    }
+                    root = root.parentElement ? root.parentElement.closest(sel) : null;
+                  }
+                }""",
+                timeout=800,
+            )
+        except Exception:
+            pass
+
+    def _visible_share_panels(self) -> bool:
+        """页面上是否存在分享/弹窗语义的可见浮层（含上一轮遗留面板）。"""
+        try:
+            return bool(self.page.evaluate(
+                """(selectors) => {
+                  const vis = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    if (!(r.width > 0 && r.height > 0
+                          && cs.display !== 'none' && cs.visibility !== 'hidden'
+                          && Number(cs.opacity || 1) > 0.05)) return false;
+                    if (el.matches('button, a[href], [role="button"], [role="menuitem"]')) {
+                      return false;
+                    }
+                    const scope = document.querySelector('[data-ab-share-scope]');
+                    if (scope && el.contains(scope)) return false;
+                    return r.width * r.height < window.innerWidth * window.innerHeight * 0.95;
+                  };
+                  return selectors.some(sel =>
+                    [...document.querySelectorAll(sel)].some(vis));
+                }""",
+                list(SHARE_PANEL_SELECTORS),
+            ))
+        except Exception:
+            return False
+
+    def _has_visible_overlay(self) -> bool:
+        try:
+            return bool(self.page.evaluate(
+                """(selectors) => {
+                  const vis = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    if (!(r.width > 0 && r.height > 0
+                          && cs.display !== 'none' && cs.visibility !== 'hidden'
+                          && Number(cs.opacity || 1) > 0.05)) return false;
+                    if (el.matches('button, a[href], [role="button"], [role="menuitem"]')) {
+                      return false;
+                    }
+                    const scope = document.querySelector('[data-ab-share-scope]');
+                    if (scope && el.contains(scope)) return false;
+                    return r.width * r.height < window.innerWidth * window.innerHeight * 0.95;
+                  };
+                  return selectors.some(sel =>
+                    [...document.querySelectorAll(sel)].some(vis));
+                }""",
+                list(CLOSE_OVERLAY_SELECTORS),
+            ))
+        except Exception:
+            return False
+
+    def _modal_roots(self) -> list[Any]:
+        """只返回本次分享点击后新出现/新可见的面板，不读取旧面板。"""
+        return self._share_panel_roots()
+
+    def _click_copy_outside_answer(self) -> bool:
+        """在自定义分享栏内点“复制链接”：必须是新出现、在浮动容器内、非正文/链接。"""
+        try:
+            return bool(self.page.evaluate(
+                """() => {
+                  const vw = window.innerWidth;
+                  const vh = window.innerHeight;
+                  const labels = ['复制链接', '复制分享链接'];
+                  const vis = el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden'
+                      && Number(cs.opacity || 1) > 0.05
+                      && r.left >= 0 && r.top >= 0
+                      && r.right <= vw && r.bottom <= vh;
+                  };
+                  const norm = el => (el.innerText || el.textContent || '')
+                    .replace(/\\s+/g, '').trim();
+                  const isBottomBar = node => {
+                    const r = node.getBoundingClientRect();
+                    return r.height > 0 && r.height <= 140
+                      && r.width >= window.innerWidth * 0.4
+                      && r.top >= window.innerHeight * 0.5
+                      && r.bottom >= window.innerHeight - 40;
+                  };
+                  const nearestFloat = el => {
+                    let node = el;
+                    for (let i = 0; i < 8 && node; i++) {
+                      if (node.hasAttribute('data-ab-share-panel')
+                          || node.hasAttribute('data-ab-overlay-before')) {
+                        return node;
+                      }
+                      const pos = getComputedStyle(node).position;
+                      if (pos === 'fixed' || pos === 'absolute'
+                          || pos === 'sticky' || isBottomBar(node)) {
+                        return node;
+                      }
+                      node = node.parentElement;
+                    }
+                    return null;
+                  };
+                  const bad = el => {
+                    if (el.closest('[data-ab-share-scope]')) return true;
+                    if (el.closest('a[href]')) return true;
+                    // Kimi 根节点有 has-sidebar / sidebar-interactive 类；
+                    // 若命中的“侧栏”容器包含当前回答 scope，说明它是页面
+                    // 根节点而不是侧栏，不能整页排除。
+                    const chrome = el.closest('aside, [role="navigation"], '
+                        + '[class~="sidebar"], [class*="sidebar-"], '
+                        + '[class*="sidebar_"], [class*="history"], '
+                        + '[class*="conv-list"], [class*="recent"], '
+                        + '[class*="markdown"]');
+                    if (chrome) {
+                      const scope = document.querySelector('[data-ab-share-scope]');
+                      if (!(scope && chrome.contains(scope))) return true;
+                    }
+                    const root = nearestFloat(el);
+                    // 只看最近浮层祖先：新分享栏可能渲染在点击前已存在的
+                    // portal 容器里，但栏本身是新出现的、没有旧标记。
+                    return !root || root.hasAttribute('data-ab-overlay-before');
+                  };
+                  for (const el of document.querySelectorAll(
+                      'button, [role="button"], [role="menuitem"], div, span')) {
+                    if (!(el.textContent || '').replace(/\\s+/g, '').trim()
+                        .match(/^(复制链接|复制分享链接)$/)) continue;
+                    if (norm(el) !== '复制链接' && norm(el) !== '复制分享链接') continue;
+                    if (!(el.children.length === 0 || el.tagName === 'BUTTON'
+                          || el.getAttribute('role'))) continue;
+                    if (!vis(el)) continue;
+                    if (bad(el)) continue;
+                  el.click();
+                    return true;
+                  }
+                  return false;
+                }"""
+            ))
+        except Exception:
+            return False
 
     def _click_copy(self) -> bool:
         copies = self.selectors.get("share_copy") or self.adapter.share_copy_selectors
@@ -492,7 +1336,7 @@ class ShareUrlCapturer:
                     item = self._visible_first(root.locator(selector))
                 except Exception:
                     item = None
-                if item is None:
+                if item is None or self._is_link(item):
                     continue
                 try:
                     item.click(timeout=2500)
@@ -500,22 +1344,54 @@ class ShareUrlCapturer:
                     return True
                 except Exception:
                     continue
-        # 兜底：弹窗根节点可能取到“复制按钮自身”，root.locator 只查后代会漏掉。
+        # 兜底 1：自定义分享栏（千问底部“复制链接”）没有 dialog/menu 语义，
+        # 用一次页面内扫描找到新出现且位于浮动容器内的复制按钮。
+        if self._click_copy_outside_answer():
+            return True
+        # 兜底 2：弹窗根节点可能取到“复制按钮自身”，root.locator 只查后代会漏掉。
         # 只在可见的分享栏/弹窗/菜单容器内点击，避免误点页面其他“复制”按钮。
         for selector in copies:
             selector = str(selector or "").strip()
             if not selector:
                 continue
+            if self._expired():
+                return False
             try:
                 loc = self.page.locator(selector)
-                for i in range(loc.count()):
+                # 上限 50 个，避免自定义工具栏/大页面逐项 evaluate 拖垮 deadline。
+                for i in range(min(loc.count(), 50)):
+                    if self._expired():
+                        return False
                     item = loc.nth(i)
-                    if not item.is_visible():
+                    if not item.is_visible() or self._is_link(item):
                         continue
                     inside = item.evaluate(
-                        """el => !!el.closest(
-                          '[class*="share"], [role="dialog"], [role="menu"], '
-                          + '[class*="modal"], [class*="popover"], [class*="dropdown"]')"""
+                        """el => {
+                          // 只认本次点击新出现/新可见的复制入口；旧面板和
+                          // 页面其他“复制表格”等一律不点。只看最近浮层祖先，
+                          // 避免把新栏里新出现的按钮误判为旧元素。
+                          if (el.closest('[data-ab-share-scope]')) return false;
+                          if (el.closest('a[href]')) return false;
+                          const isBottomBar = node => {
+                            const r = node.getBoundingClientRect();
+                            return r.height > 0 && r.height <= 140
+                              && r.width >= window.innerWidth * 0.4
+                              && r.top >= window.innerHeight * 0.5
+                              && r.bottom >= window.innerHeight - 40;
+                          };
+                          let node = el;
+                          for (let i = 0; i < 8 && node; i++) {
+                            if (node.hasAttribute('data-ab-share-panel')) return true;
+                            if (node.hasAttribute('data-ab-overlay-before')) return false;
+                            const pos = getComputedStyle(node).position;
+                            if (pos === 'fixed' || pos === 'absolute'
+                                || pos === 'sticky' || isBottomBar(node)) {
+                              return true;
+                            }
+                            node = node.parentElement;
+                          }
+                          return false;
+                        }"""
                     )
                     if not inside:
                         continue
@@ -525,6 +1401,191 @@ class ShareUrlCapturer:
             except Exception:
                 continue
         return self._click_copy_by_text()
+
+    def _share_panel_roots(self) -> list[Any]:
+        """只返回本次分享点击后新出现/新可见的面板；旧面板视为不可信。
+
+        优先返回入口 aria-controls/aria-owns 指向的节点或入口最近的浮层根节点。
+        """
+        self._tag_new_panels()
+        self._mark_trigger_panels()
+        roots: list[Any] = []
+        try:
+            priority = self.page.locator(
+                '[data-ab-share-panel="1"][data-ab-share-panel-priority="1"]')
+            rest = self.page.locator(
+                '[data-ab-share-panel="1"]:not([data-ab-share-panel-priority="1"])')
+            for loc in (priority, rest):
+                count = loc.count()
+                for i in range(min(count, 8)):
+                    node = loc.nth(i)
+                    try:
+                        if node.is_visible():
+                            roots.append(node)
+                    except Exception:
+                        continue
+                if len(roots) >= 8:
+                    break
+        except Exception:
+            pass
+        return roots[:8]
+
+    def _click_text_outside_answer(self, label: str) -> bool:
+        """兜底：只在可见浮层内、且不在回答正文/侧栏/链接/旧面板中点文字按钮。
+
+        比旧版更严格：元素必须完整位于视口内、必须属于一个未在点击前就存在的
+        浮层容器；同名候选必须唯一（按钮/role 优先），页面同名诱饵一律不点。
+        """
+        try:
+            return bool(self.page.evaluate(
+                """(label) => {
+                  const vw = window.innerWidth;
+                  const vh = window.innerHeight;
+                  const vis = el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden'
+                      && Number(cs.opacity || 1) > 0.05
+                      && r.left >= 0 && r.top >= 0
+                      && r.right <= vw && r.bottom <= vh;
+                  };
+                  const norm = el => (el.innerText || el.textContent || '')
+                    .replace(/\\s+/g, '').trim();
+                  const panelSel = '[role="dialog"], [role="menu"], '
+                    + '[class*="share"], [class*="modal"], [class*="dialog"], '
+                    + '[class*="popover"], [class*="dropdown"], [class*="drawer"], '
+                    + '[class*="panel"]';
+                  const isBottomBar = node => {
+                    const r = node.getBoundingClientRect();
+                    return r.height > 0 && r.height <= 140
+                      && r.width >= window.innerWidth * 0.4
+                      && r.top >= window.innerHeight * 0.5
+                      && r.bottom >= window.innerHeight - 40;
+                  };
+                  const nearestFloat = el => {
+                    let node = el;
+                    for (let i = 0; i < 8 && node; i++) {
+                      if (node.hasAttribute('data-ab-share-panel')
+                          || node.hasAttribute('data-ab-overlay-before')) {
+                        return node;
+                      }
+                      if (node.matches(panelSel)) return node;
+                      const pos = getComputedStyle(node).position;
+                      if (pos === 'fixed' || pos === 'absolute'
+                          || pos === 'sticky' || isBottomBar(node)) {
+                        return node;
+                      }
+                      node = node.parentElement;
+                    }
+                    return null;
+                  };
+                  const bad = el => {
+                    if (el.closest('[data-ab-share-scope]')) return true;
+                    if (el.closest('a[href]')) return true;
+                    // Kimi 根节点有 has-sidebar / sidebar-interactive 类；
+                    // 若命中的“侧栏”容器包含当前回答 scope，说明它是页面
+                    // 根节点而不是侧栏，不能整页排除。
+                    const chrome = el.closest('aside, [role="navigation"], '
+                        + '[class~="sidebar"], [class*="sidebar-"], '
+                        + '[class*="sidebar_"], [class*="history"], '
+                        + '[class*="conv-list"], [class*="recent"], '
+                        + '[class*="markdown"]');
+                    if (chrome) {
+                      const scope = document.querySelector('[data-ab-share-scope]');
+                      if (!(scope && chrome.contains(scope))) return true;
+                    }
+                    const root = nearestFloat(el);
+                    // 自定义底部工具条（DeepSeek“创建分享链接”）不匹配
+                    // dialog/menu；允许位于 fixed/absolute/sticky 定位容器内的
+                    // 新按钮，但仍排除页面正文和点击前已存在的同名诱饵。
+                    // 只看最近浮层祖先，避免把新栏里新出现的按钮误判为旧元素。
+                    if (!root) return true;
+                    if (root.hasAttribute('data-ab-overlay-before')) return true;
+                    const scope = document.querySelector('[data-ab-share-scope]');
+                    if (scope && root.contains(scope)) return true;
+                    return false;
+                  };
+                  // 先用 textContent 粗筛，避免对整页 div/span 调 innerText /
+                  // getComputedStyle（千问大页面上会拖到数分钟）。
+                  const matches = [];
+                  for (const e of document.querySelectorAll(
+                      'button,[role="button"],[role="menuitem"],div,span')) {
+                    if (!(e.textContent || '').includes(label)) continue;
+                    if (norm(e) !== label) continue;
+                    if (!(e.children.length === 0 || e.tagName === 'BUTTON'
+                          || e.getAttribute('role'))) continue;
+                    if (!vis(e) || bad(e)) continue;
+                    matches.push(e);
+                  }
+                  if (!matches.length) return false;
+                  // 按钮/role 优先，避免同时命中按钮与内部文本节点。
+                  const interactive = matches.filter(
+                    e => e.tagName === 'BUTTON' || e.getAttribute('role'));
+                  const pool = interactive.length ? interactive : matches;
+                  if (pool.length !== 1) return false;
+                  pool[0].click();
+                  return true;
+                }""",
+                label,
+            ))
+        except Exception:
+            return False
+
+    def _has_visible_copy_action(self) -> bool:
+        """点击分享后是否已直接出现新的“复制链接”动作（千问/元宝等）。"""
+        try:
+            return bool(self.page.evaluate(
+                """() => {
+                  const vis = el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden'
+                      && Number(cs.opacity || 1) > 0.05;
+                  };
+                  const labels = ['复制链接', '复制分享链接'];
+                  for (const el of document.querySelectorAll(
+                      'button, [role="button"], [role="menuitem"], div, span')) {
+                    const text = (el.textContent || '').replace(/\\s+/g, '').trim();
+                    if (!labels.includes(text)) continue;
+                    // Kimi 的“复制链接”是 div.simple-button > span，无 role。
+                    if (!(el.children.length === 0 || el.tagName === 'BUTTON'
+                          || el.getAttribute('role'))) continue;
+                    if (el.closest('[data-ab-overlay-before]')) continue;
+                    if (el.closest('[data-ab-share-scope]')) continue;
+                    if (vis(el)) return true;
+                  }
+                  return false;
+                }"""
+            ))
+        except Exception:
+            return False
+
+    def _create_share_link(self) -> bool:
+        """完成平台的两阶段分享确认。
+
+        DeepSeek 等平台先进入消息选择栏，再点“创建分享链接”，最后在
+        确认弹窗点“创建并复制”。两步都只是创建/复制公开链接，不发送消息。
+        优先限制在本次点击新打开的分享面板内；只要页面上存在分享面板
+        （包括上一轮遗留面板），就不退到全页同名文字，避免点错诱饵。
+        """
+        if self._has_visible_copy_action():
+            # 千问/元宝等点击分享后直接出现“复制链接”，无需“创建…”阶段。
+            return False
+        clicked = False
+        for label, wait_ms in (("创建分享链接", 600), ("创建并复制", 900)):
+            if self._expired():
+                break
+            roots = self._share_panel_roots()
+            ok = self._click_text_in_roots(roots, label)
+            if not ok and not roots and not self._visible_share_panels():
+                # 完全没有任何分享面板时，才允许带严格校验的全页兜底。
+                ok = self._click_text_outside_answer(label)
+            if ok:
+                clicked = True
+                self.page.wait_for_timeout(wait_ms)
+        return clicked
 
     def _click_copy_by_text(self) -> bool:
         """部分弹窗的“复制链接”是无 aria 的 div，按可见叶子文本兜底点击。"""
@@ -540,7 +1601,7 @@ class ShareUrlCapturer:
                       };
                       const nodes = [...root.querySelectorAll(
                         'div,span,button,[role="button"],[role="menuitem"]'
-                      )].filter(vis);
+                      )].filter(vis).filter(e => !e.closest('a[href]'));
                       const el = nodes.find(e => {
                         const text = (e.innerText || '').replace(/\\s+/g, '');
                         return (text === '复制链接' || text === '复制分享链接')
@@ -653,8 +1714,14 @@ class ShareUrlCapturer:
         except Exception:
             pass
 
-    def _close_overlay(self) -> None:
+    def _close_overlay(self) -> bool:
+        """连续按 Escape 直到可见浮层关闭；单次 Escape 对自定义浮层不够。"""
         try:
-            self.page.keyboard.press("Escape")
+            for _ in range(3):
+                if not self._has_visible_overlay():
+                    return True
+                self.page.keyboard.press("Escape")
+                self.page.wait_for_timeout(250)
+            return not self._has_visible_overlay()
         except Exception:
-            pass
+            return False
