@@ -3,8 +3,8 @@
 日期：2026-11-10
 验收对象：`docs/tasks_claude.md` 中 Codex 的《0.1.29 分享抓取修复与五平台真实验收》
 复核结论：**Codex 的验收结论成立。证据、公开链接、版本/哈希、回归结果均与报告
-一致，未发现需要继续修改的阻塞问题。0.1.29 进入“可发布”状态，但发布仍需用户
-明确授权；本轮不构建、不部署、不提交。**
+一致，未发现需要继续修改的阻塞问题。0.1.29 已按用户授权完成构建、部署和
+GitHub 推送，发布记录见第七节。**
 
 ## 一、证据目录核对
 
@@ -146,13 +146,103 @@ Codex 所述“0.1.29 未构建、未部署、未提交”成立。
 - Codex 的验收报告：**复核通过**
 - 证据、公开链接、版本/哈希、回归结果：**一致**
 - 待修阻塞问题：**无**
-- 0.1.29 状态：**可发布，但尚未发布**
+- 0.1.29 状态：**已发布（2026-11-10）**
 
-在用户明确授权“构建 0.1.29、部署、提交/推送”之前：
+用户已明确授权“构建 0.1.29、部署、提交/推送”，发布记录见第七节。
 
-- 不升级版本号；
-- 不构建正式 EXE；
-- 不部署生产；
-- 不提交或推送 Git。
+## 七、0.1.29 发布记录（2026-11-10）
 
-用户授权后，再执行发布流程并记录版本、size、SHA-256、部署健康状态和 Git 提交。
+### 1. 版本与构建
+
+```text
+desktop/version.py                 0.1.29
+desktop/version_info.txt           FileVersion/ProductVersion 0.1.29
+backend collect_share.py           download-info version 0.1.29
+```
+
+构建命令：
+
+```text
+powershell -ExecutionPolicy Bypass -File desktop/build.ps1
+```
+
+构建产物：
+
+```text
+desktop/dist/AnswerBitCollector.exe
+backend/data/downloads/AnswerBitCollector.exe
+size                               89,846,906 bytes
+sha256                             e50e8425e12cd1ecc6a6d67b23fb17dc178bb14913bf98c8672c806550febd76
+Windows FileVersion                0.1.29
+Windows ProductVersion             0.1.29
+```
+
+两份 EXE 哈希一致；PyInstaller 构建成功。
+
+### 2. Git 提交与推送
+
+```text
+commit      337a69f  release: 0.1.29 share capture hardening
+branch      gzssy
+pushed      origin/gzssy   b157d87..337a69f
+pushed      origin/main    b157d87..337a69f
+pushed      gitee/main     未完成：Gitee 需要账号凭据，当前环境无存储凭据
+```
+
+GitHub `origin` 的 `gzssy` 与 `main` 均已推送成功。Gitee 远端读取可用，但
+HTTPS 推送提示 `could not read Username for 'https://gitee.com'`，需要用户在
+本机执行 `! git push gitee main` 或配置 Gitee 凭据后补推。
+
+### 3. 生产部署
+
+```text
+python scripts/deploy_geo.py deploy
+上传文件     backend/app/routers/collect_share.py
+             shared/share_capture.py
+其余 126 个文件一致
+镜像         geomonitor-api:latest 重建
+容器         geomonitor-api 重新创建并启动
+健康         https://geo.zs-sy.com/api/health       HTTP 200
+后台         https://geo.zs-sy.com/admin/           HTTP 200
+容器状态     geomonitor-api / mcp / db 均 healthy
+```
+
+容器内文件哈希与本地一致：
+
+```text
+/app/shared/share_capture.py               c6f22a288ef72e0aef748a36fb39cd5e
+/app/backend/app/routers/collect_share.py  c25d433e993a2d8e9f5b9bff155d6710
+```
+
+### 4. 生产 EXE 上传与下载接口
+
+```text
+上传目标     /geomonitor/data/downloads/AnswerBitCollector.exe
+size         89,846,906 bytes
+sha256       e50e8425e12cd1ecc6a6d67b23fb17dc178bb14913bf98c8672c806550febd76
+备份          /geomonitor/data/downloads/AnswerBitCollector.exe.bak.20261110-0.1.28
+备份 sha256  653bd19d73bbe3a2fea5bf49a61dd4a253c1aa29fda923d00cecad1450ae0a5e
+```
+
+`GET /api/collect-share/download/collector/info` 返回：
+
+```json
+{"available":true,"size":89846906,
+ "sha256":"e50e8425e12cd1ecc6a6d67b23fb17dc178bb14913bf98c8672c806550febd76",
+ "filename":"AnswerBit采集小组件.exe","version":"0.1.29",
+ "built_at":"2026-11-10 18:01:04"}
+```
+
+`/api/collect-share/capabilities` 返回 200，桌面组件与服务器浏览器均可用。
+
+### 5. 回滚
+
+- 安装包：恢复 `/geomonitor/data/downloads/AnswerBitCollector.exe.bak.20261110-0.1.28`
+- 代码：Git 回退到 `b157d87`（0.1.28）后重新 `deploy_geo.py deploy`
+
+### 6. 发布后状态
+
+- 生产下载版本：0.1.29
+- 生产 EXE size/SHA-256 与本地构建一致
+- 生产 health/admin/download-info/capabilities 均 200
+- Gitee `main` 待补推（缺凭据），GitHub 已完成
