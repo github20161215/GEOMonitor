@@ -36,7 +36,6 @@ MANIFEST = [
     "admin",
     "frontend",
     "mcp_server",
-    "skills",
     "shared",
     "backend/requirements.txt",
     "Dockerfile",
