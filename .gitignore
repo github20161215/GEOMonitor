@@ -42,6 +42,11 @@ node_modules/
 _recovery/
 Ai-answerbit-from-server/
 RESTORE_NOTE_*
+_local_backup_*/
+_sync_server_*/
+_*.db
+*.db-journal
+*.db-wal
 
 # Local screenshots and imported snapshots
 _shot/
@@ -49,4 +54,14 @@ _shots/
 screenshots/
 文档/
 crawl/
+GEO-publish/
 tasks.md
+
+# One-off tests, probes and generated reports
+scripts/test_*.py
+scripts/probe_*.py
+scripts/verify_share_url_public.py
+_acc_*.py
+_patch_srv_perm.py
+build_*.py
+verify_*.py

@@ -2233,6 +2233,10 @@ async function renderRecords() {
   const rows = d.list.map(r => [
     `<span style="font-size:11px;color:#64748b;cursor:pointer;font-family:ui-monospace,monospace" title="点击复制问答 ID" onclick="copyRecordId('${r.id}')">${esc(r.id)}</span>`,
     `<div class="rec-query-cell">${
+      r.share_thumb
+        ? `<span class="tag" style="flex:none;background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;margin-right:2px" title="已有分享页截图">🖼</span>`
+        : ""
+    }${
       r.share_url
         ? `<span class="tag" style="flex:none;background:#f5f3ff;color:#7c3aed;border:1px solid #ddd6fe;margin-right:2px" title="手动登记的分享链接">分享</span>`
         : ""

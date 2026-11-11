@@ -11,3 +11,7 @@ screenshots
 文档
 crawl
 tasks.md
+_local_backup_*
+_sync_server_*
+_*.db
+GEO-publish
