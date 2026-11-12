@@ -60,13 +60,17 @@ mcp = FastMCP(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[
             "geo.zs-sy.com",
+            "geo.zs-kjhn.cn",
             "localhost",
             "localhost:*",
             "127.0.0.1",
             "127.0.0.1:*",
             "geomonitor-mcp:8091",
         ],
-        allowed_origins=["https://geo.zs-sy.com"],
+        allowed_origins=[
+            "https://geo.zs-sy.com",
+            "https://geo.zs-kjhn.cn",
+        ],
     ),
 )
 
