@@ -1,0 +1,1342 @@
+"""Farm 分享事件服务：状态机、原子领取、分享页解析入库、批次同步。
+
+设计要点（2026-11-11 Helper MVP + 验收修复）：
+- 事件状态：received / processing / processed / processing_failed / retryable /
+  orphan / rejected；只有 processed 的重复请求返回 duplicate。
+- captured_at 是 Helper 首次读取 URL 的时间；重试必须沿用原值，服务端落库并按
+  job 时间窗校验。
+- 领取使用 `UPDATE ... WHERE status IN (...) AND next_retry_at 到期` 并检查影响行数；
+  每次领取生成 processing_token，旧处理者不能用旧 token 提交 processed/failed。
+- 先领取并提交，再执行耗时的分享页截图；截图完成后把 answer / citations / 批次结果 /
+  job / 事件 processed 放在同一事务里提交，事件更新必须命中 token。
+- 处理失败按 processing → processing_failed → retryable 原子更新，retryable 使用
+  15/30/60/120/300 秒指数退避。
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+import secrets
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from sqlalchemy import func, or_, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+try:
+    from shared.share_url import normalize_share_url, platform_from_url
+except ModuleNotFoundError:  # 兼容只把 backend/ 加入 sys.path 的脚本/测试
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from shared.share_url import normalize_share_url, platform_from_url
+
+from . import collector
+from . import models as m
+from .collect_batch import (
+    citations_from_items,
+    reconcile_batch_completion,
+    required_platforms,
+    sync_prompt_platform_results,
+)
+from .collector import resolve_prompt_platforms
+from .farm_auth import generate_device_token, hash_device_token
+from .share_shot import SHOT_DIR, SHOT_URL_PREFIX
+from .share_shot import capture as share_shot_capture
+from .timeutil import TZ_CN, now_cn
+
+log = logging.getLogger("farm")
+
+ACTIVE_JOB_STATES = ("assigned", "active", "start_requested", "running")
+PROCESSING_STALE_MINUTES = 10
+ENROLLMENT_TTL_MINUTES = 5
+JOB_LEASE_MINUTES = 15
+# 默认平台 App 包名/规则；Host 可下发覆盖。真实版本需在设备上校准。
+FARM_PLATFORM_RULES = {
+    "deepseek": {"platform_name": "DeepSeek", "app_package": "com.deepseek.chat",
+                 "timeout": 180, "share_sheet_helper_text": "AnswerBit Helper"},
+    "doubao": {"platform_name": "豆包", "app_package": "com.larus.nova",
+               "timeout": 180, "share_sheet_helper_text": "AnswerBit Helper"},
+    "qwen": {"platform_name": "千问", "app_package": "com.aliyun.tongyi",
+             "timeout": 180, "share_sheet_helper_text": "AnswerBit Helper"},
+    "kimi": {"platform_name": "Kimi", "app_package": "com.moonshot.kimichat",
+             "timeout": 180, "share_sheet_helper_text": "AnswerBit Helper"},
+    "yuanbao": {"platform_name": "腾讯元宝",
+                "app_package": "com.tencent.hunyuan.app.chat",
+                "timeout": 180, "share_sheet_helper_text": "AnswerBit Helper"},
+}
+
+MAX_CAPTURE_TEXT = 100_000
+CAPTURED_AT_EARLY_GRACE = timedelta(seconds=30)
+CAPTURED_AT_FUTURE_GRACE = timedelta(seconds=60)
+RETRY_BACKOFF_SECONDS = (15, 30, 60, 120)
+MAX_RETRY_BACKOFF_SECONDS = 300
+
+
+class LeaseLost(Exception):
+    """当前处理者已失去 processing 租约（token 不再匹配）。"""
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}{int(now_cn().timestamp() * 1000)}{secrets.token_hex(5)}"
+
+
+def sha256_text(value: str) -> str:
+    import hashlib
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()
+
+
+def iso_cn(value):
+    if not value:
+        return None
+    return value.replace(tzinfo=TZ_CN).isoformat() if value.tzinfo is None else value.isoformat()
+
+
+def parse_captured_at(value: str | None) -> datetime | None:
+    """解析 Helper 的 captured_at，统一转成北京时间 naive datetime。
+
+    - 支持 `2026-11-11T20:00:00+08:00`、`...Z`、毫秒/微秒；
+    - 不带时区时按北京时间处理；
+    - 空值/格式错误返回 None（调用方返回 invalid_captured_at）。
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    text = raw[:-1] + "+00:00" if raw[-1:] in ("Z", "z") else raw
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed
+    return parsed.astimezone(TZ_CN).replace(tzinfo=None)
+
+
+def captured_at_in_job_window(captured: datetime | None, job: m.FarmJob,
+                              now: datetime | None = None) -> bool:
+    """job 时间窗：created_at-30s <= captured_at <= lease_until（为空则 now+60s）。"""
+    if captured is None or job is None:
+        return False
+    now = now or now_cn()
+    lower = (job.created_at - CAPTURED_AT_EARLY_GRACE) if job.created_at else None
+    upper = job.lease_until or (now + CAPTURED_AT_FUTURE_GRACE)
+    return (lower is None or captured >= lower) and captured <= upper
+
+
+def retry_backoff_seconds(attempt_count: int) -> int:
+    """第 1 次失败 15s、第 2 次 30s、第 3 次 60s、第 4 次 120s，之后最多 300s。"""
+    index = max(0, int(attempt_count or 0) - 1)
+    if index < len(RETRY_BACKOFF_SECONDS):
+        return RETRY_BACKOFF_SECONDS[index]
+    return MAX_RETRY_BACKOFF_SECONDS
+
+
+def job_is_active(job: m.FarmJob | None, at=None) -> bool:
+    if not job or job.state not in ACTIVE_JOB_STATES:
+        return False
+    at = at or now_cn()
+    return job.lease_until is None or job.lease_until > at
+
+
+def get_active_job(db: Session, device_id: str) -> m.FarmJob | None:
+    at = now_cn()
+    return (
+        db.query(m.FarmJob)
+        .filter(
+            m.FarmJob.device_id == device_id,
+            m.FarmJob.state.in_(ACTIVE_JOB_STATES),
+            (m.FarmJob.lease_until.is_(None)) | (m.FarmJob.lease_until > at),
+        )
+        .order_by(m.FarmJob.created_at.asc())
+        .first()
+    )
+
+
+# --------------------------------------------------------------------------
+# Helper 一键化：平台一致性、自动 Job、扫码绑定、assignments、环境、启动
+# --------------------------------------------------------------------------
+def _enabled_platform_codes(db: Session, brand_id: str) -> set[str]:
+    enabled = {
+        p.code for p in db.query(m.Platform)
+        .filter(m.Platform.enabled.is_(True)).all()
+    }
+    disabled = {
+        c.platform_code for c in db.query(m.BrandPlatformConfig)
+        .filter(m.BrandPlatformConfig.brand_id == brand_id,
+                m.BrandPlatformConfig.enabled.is_(False)).all()
+    }
+    return enabled - disabled
+
+
+def effective_platforms_for_prompt(db: Session, brand: m.Brand,
+                                   prompt: m.Prompt) -> list[str]:
+    """Prompt.platforms → Brand.collect_platforms → 启用品牌配置，
+    再叠加 Platform.enabled / BrandPlatformConfig.enabled 过滤。"""
+    allowed = resolve_prompt_platforms(db, brand, prompt)
+    enabled = _enabled_platform_codes(db, brand.id)
+    return [c for c in dict.fromkeys(allowed) if c in enabled]
+
+
+def ensure_farm_jobs_for_batch(db: Session, batch: m.CollectShareBatch,
+                               share: m.CollectShare) -> list[m.FarmJob]:
+    """为 batch 的每条 query × 有效平台创建 FarmJob（幂等）。"""
+    brand = db.get(m.Brand, share.brand_id)
+    if not brand or brand.deleted_at is not None:
+        return []
+    prompt_ids = [p for p in (batch.prompt_ids or []) if p]
+    prompts = {
+        p.id: p for p in db.query(m.Prompt)
+        .filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()
+    }
+    existing = {
+        (j.prompt_id, j.platform_code)
+        for j in db.query(m.FarmJob)
+        .filter(m.FarmJob.batch_id == batch.id).all()
+    }
+    created: list[m.FarmJob] = []
+    for pid in prompt_ids:
+        prompt = prompts.get(pid)
+        if not prompt or prompt.brand_id != brand.id:
+            continue
+        for code in effective_platforms_for_prompt(db, brand, prompt):
+            if (pid, code) in existing:
+                continue
+            job = m.FarmJob(
+                id=_new_id("fj"), batch_id=batch.id, prompt_id=pid,
+                platform_code=code, state="assigned", created_at=now_cn(),
+            )
+            db.add(job)
+            existing.add((pid, code))
+            created.append(job)
+    if created:
+        db.flush()
+    return created
+
+
+def create_enrollment_code(db: Session, share: m.CollectShare,
+                           batch: m.CollectShareBatch | None = None,
+                           created_by: str = "") -> tuple[str, m.FarmEnrollmentCode]:
+    """生成 5 分钟一次性绑定码；库内只存 SHA-256。"""
+    if batch is None:
+        batch = (
+            db.query(m.CollectShareBatch)
+            .filter(m.CollectShareBatch.share_id == share.id)
+            .order_by(m.CollectShareBatch.created_at.asc())
+            .first()
+        )
+    code = secrets.token_urlsafe(18)
+    row = m.FarmEnrollmentCode(
+        id=_new_id("en"), code_hash=sha256_text(code),
+        share_id=share.id, batch_id=batch.id if batch else None,
+        status="active", created_by=(created_by or "")[:100],
+        created_at=now_cn(),
+        expires_at=now_cn() + timedelta(minutes=ENROLLMENT_TTL_MINUTES),
+    )
+    db.add(row)
+    db.commit()
+    return code, row
+
+
+def redeem_enrollment_code(db: Session, code: str, device_info: dict,
+                           helper_version: str = "") -> tuple[dict | None, str]:
+    """兑换绑定码：创建设备、返回一次性 device_token、自动生成 FarmJob。"""
+    raw = (code or "").strip()
+    if not raw:
+        return None, "missing_enrollment_code"
+    row = (
+        db.query(m.FarmEnrollmentCode)
+        .filter(m.FarmEnrollmentCode.code_hash == sha256_text(raw))
+        .first()
+    )
+    if not row:
+        return None, "invalid_enrollment_code"
+    if row.status != "active":
+        return None, "code_already_used"
+    if row.expires_at and row.expires_at <= now_cn():
+        row.status = "expired"
+        db.commit()
+        return None, "enrollment_code_expired"
+    share = db.get(m.CollectShare, row.share_id)
+    batch = db.get(m.CollectShareBatch, row.batch_id) if row.batch_id else None
+    if not share or not batch:
+        return None, "share_or_batch_missing"
+    brand = db.get(m.Brand, share.brand_id)
+    if not brand or brand.deleted_at is not None:
+        return None, "brand_unavailable"
+    info = dict(device_info or {})
+    token = generate_device_token()
+    device_id = "abdev_" + secrets.token_hex(6)
+    device = m.FarmDevice(
+        id=device_id,
+        name=str(info.get("device_name") or "Android Helper")[:200],
+        adb_serial=str(info.get("adb_serial") or "")[:200],
+        token_sha256=hash_device_token(token),
+        helper_version=(helper_version or str(info.get("helper_version") or ""))[:32],
+        status="active", last_seen=now_cn(),
+        share_id=share.id, batch_id=batch.id,
+        model=str(info.get("model") or info.get("device_model") or "")[:120],
+        android_version=str(info.get("android_version") or "")[:32],
+        network_group=str(info.get("network_group") or "")[:64],
+        environment={},
+    )
+    db.add(device)
+    updated = db.execute(
+        update(m.FarmEnrollmentCode)
+        .where(m.FarmEnrollmentCode.id == row.id,
+               m.FarmEnrollmentCode.status == "active")
+        .values(status="used", used_at=now_cn(),
+                used_by_device_id=device_id, device_info=info)
+    )
+    if int(updated.rowcount or 0) != 1:
+        db.rollback()
+        return None, "code_already_used"
+    ensure_farm_jobs_for_batch(db, batch, share)
+    db.commit()
+    return {
+        "device": device, "device_token": token, "share": share,
+        "batch": batch, "brand": brand,
+    }, "ok"
+
+
+def claim_device_jobs(db: Session, device: m.FarmDevice,
+                      limit: int = 200) -> list[m.FarmJob]:
+    """把当前 share/batch 的未占用 job 绑定到设备，并校验平台仍有效。"""
+    if not device.batch_id:
+        return []
+    now = now_cn()
+    lease = now + timedelta(minutes=JOB_LEASE_MINUTES)
+    jobs = (
+        db.query(m.FarmJob)
+        .filter(m.FarmJob.batch_id == device.batch_id,
+                m.FarmJob.state.in_(ACTIVE_JOB_STATES))
+        .order_by(m.FarmJob.created_at.asc())
+        .limit(limit)
+        .all()
+    )
+    owned: list[m.FarmJob] = []
+    for job in jobs:
+        if job.device_id and job.device_id != device.id:
+            if job.lease_until and job.lease_until > now:
+                continue
+            if job.state in ("start_requested", "running"):
+                continue
+        job.device_id = device.id
+        job.lease_until = lease
+        owned.append(job)
+    share = db.get(m.CollectShare, device.share_id) if device.share_id else None
+    brand = db.get(m.Brand, share.brand_id) if share else None
+    prompts = {
+        p.id: p for p in db.query(m.Prompt)
+        .filter(m.Prompt.id.in_([j.prompt_id for j in owned] or ["-"])).all()
+    }
+    valid: list[m.FarmJob] = []
+    for job in owned:
+        prompt = prompts.get(job.prompt_id)
+        if not brand or not prompt:
+            job.state = "failed"
+            job.error_code = "prompt_missing"
+            job.error_message = "提问或品牌不存在"
+            continue
+        if job.platform_code not in effective_platforms_for_prompt(
+                db, brand, prompt):
+            job.state = "failed"
+            job.error_code = "platform_disabled"
+            job.error_message = "平台已停用或提问未选择该平台"
+            continue
+        valid.append(job)
+    db.commit()
+    return valid
+
+
+def batch_farm_progress(db: Session, batch_id: str) -> dict:
+    total = (
+        db.query(func.count(m.FarmJob.id))
+        .filter(m.FarmJob.batch_id == batch_id).scalar() or 0
+    )
+    completed = (
+        db.query(func.count(m.FarmJob.id))
+        .filter(m.FarmJob.batch_id == batch_id,
+                or_(m.FarmJob.state == "done",
+                    m.FarmJob.answer_id.isnot(None)))
+        .scalar() or 0
+    )
+    return {"completed": int(completed), "total": int(total)}
+
+
+def environment_status(environment: dict, platform_code: str = "") -> dict:
+    """把 Device.environment 归一成 collect 页面/App 需要的状态。"""
+    env = dict(environment or {})
+    if not env:
+        return {"status": "CHECKING_ENV", "ready": False,
+                "reason": "尚未完成环境检查"}
+    if env.get("host_online") is False:
+        return {"status": "HOST_OFFLINE", "ready": False,
+                "reason": "Windows 采集主机未连接"}
+    if env.get("adb_online") is False:
+        return {"status": "ADB_DISCONNECTED", "ready": False,
+                "reason": "ADB 未连接或设备未授权"}
+    if env.get("appium_running") is False:
+        return {"status": "APPIUM_UNAVAILABLE", "ready": False,
+                "reason": "Appium 2 未运行"}
+    if not env.get("ui2_driver") or env.get("ui2_driver") is False:
+        return {"status": "UI2_UNAVAILABLE", "ready": False,
+                "reason": "UiAutomator2 Driver 不可用"}
+    if env.get("appium_settings") is False or env.get("ui2_server") is False:
+        return {"status": "UI2_UNAVAILABLE", "ready": False,
+                "reason": "Appium Settings / UiAutomator2 Server 缺失"}
+    if env.get("session_ok") is False:
+        return {"status": "SESSION_FAILED", "ready": False,
+                "reason": "无法创建 UiAutomator2 Session"}
+    apps = env.get("apps") or {}
+    info = dict(apps.get(platform_code) or {}) if platform_code else {}
+    if platform_code and not info:
+        return {"status": "NEEDS_USER_ACTION", "ready": False,
+                "reason": "尚未检查目标 AI App"}
+    if info.get("installed") is False:
+        return {"status": "APP_MISSING", "ready": False,
+                "reason": "AI App 未安装"}
+    if info.get("version_ok") is False:
+        return {"status": "APP_VERSION_MISMATCH", "ready": False,
+                "reason": "AI App 版本不匹配"}
+    if info.get("captcha"):
+        return {"status": "CAPTCHA", "ready": False,
+                "reason": "AI App 出现验证码"}
+    if info.get("rate_limited"):
+        return {"status": "RATE_LIMITED", "ready": False,
+                "reason": "AI App 限流"}
+    if info.get("quota_insufficient"):
+        return {"status": "QUOTA_INSUFFICIENT", "ready": False,
+                "reason": "账号额度不足"}
+    if info.get("logged_in") is False:
+        return {"status": "NEEDS_LOGIN", "ready": False,
+                "reason": "AI App 未登录"}
+    if env.get("platform_enabled") is False:
+        return {"status": "PLATFORM_DISABLED", "ready": False,
+                "reason": "平台已停用"}
+    return {"status": "READY", "ready": True, "reason": ""}
+
+
+def update_device_environment(db: Session, device: m.FarmDevice,
+                              patch: dict) -> dict:
+    """手机/Host 可分别上报部分检查项；apps 字段做合并。"""
+    current = dict(device.environment or {})
+    incoming = dict(patch or {})
+    apps = dict(current.get("apps") or {})
+    apps.update(incoming.pop("apps", {}) or {})
+    current.update(incoming)
+    if apps:
+        current["apps"] = apps
+    logs = [str(x)[:300] for x in (current.get("logs") or [])]
+    if incoming.get("log"):
+        logs.append(str(incoming.get("log"))[:300])
+    current["logs"] = logs[-100:]
+    device.environment = current
+    device.environment_at = now_cn()
+    device.last_seen = now_cn()
+    for key in ("battery", "screen_on"):
+        if key in patch and patch[key] is not None:
+            setattr(device, key, patch[key])
+    db.commit()
+    return current
+
+
+def assignments_payload(db: Session, device: m.FarmDevice,
+                        base_url: str = "") -> dict:
+    jobs = claim_device_jobs(db, device)
+    share = db.get(m.CollectShare, device.share_id) if device.share_id else None
+    prompts = {
+        p.id: p for p in db.query(m.Prompt)
+        .filter(m.Prompt.id.in_([j.prompt_id for j in jobs] or ["-"])).all()
+    }
+    platforms = {
+        p.code: p for p in db.query(m.Platform)
+        .filter(m.Platform.code.in_(
+            [j.platform_code for j in jobs] or ["-"])).all()
+    }
+    collect_url = ""
+    if share and share.token:
+        collect_url = f"{base_url.rstrip('/')}/app/collect.html?token={share.token}"
+    out = []
+    for job in jobs:
+        prompt = prompts.get(job.prompt_id)
+        if not prompt:
+            continue
+        status = {
+            "assigned": "ready", "active": "ready",
+            "start_requested": "start_requested",
+            "running": "running", "done": "done", "failed": "failed",
+        }.get(job.state, job.state)
+        rule = FARM_PLATFORM_RULES.get(job.platform_code) or {}
+        out.append({
+            "job_id": job.id,
+            "batch_id": job.batch_id,
+            "prompt_id": job.prompt_id,
+            "query_str": prompt.query_str,
+            "platform_code": job.platform_code,
+            "platform_name": (platforms.get(job.platform_code).name
+                              if platforms.get(job.platform_code)
+                              else rule.get("platform_name") or job.platform_code),
+            "collect_url": collect_url,
+            "lease_until": iso_cn(job.lease_until),
+            "status": status,
+            "error_code": job.error_code or "",
+            "error_message": job.error_message or "",
+        })
+    batch_id = device.batch_id or (share.id if share else "")
+    progress = (batch_farm_progress(db, batch_id) if device.batch_id
+                else {"completed": 0, "total": 0})
+    return {"assignments": out, "batch_progress": progress}
+
+
+def environment_payload(device: m.FarmDevice, platform_code: str = "") -> dict:
+    env = dict(device.environment or {})
+    state = environment_status(env, platform_code)
+    return {
+        "device_id": device.id,
+        "device_name": device.name,
+        "model": device.model or "",
+        "android_version": device.android_version or "",
+        "helper_version": device.helper_version or "",
+        "battery": device.battery,
+        "screen_on": bool(device.screen_on) if device.screen_on is not None else None,
+        "last_seen": iso_cn(device.last_seen),
+        "environment_at": iso_cn(device.environment_at),
+        "status": state["status"],
+        "ready": state["ready"],
+        "reason": state["reason"],
+        "checks": env,
+        "logs": list(env.get("logs") or [])[-100:],
+    }
+
+
+def start_farm_job(db: Session, device: m.FarmDevice,
+                   job_id: str) -> tuple[m.FarmJob | None, str]:
+    job = db.get(m.FarmJob, job_id)
+    if not job or job.device_id != device.id:
+        return None, "job_not_found"
+    if job.state in ("done", "failed"):
+        return None, "job_finished"
+    if not job_is_active(job):
+        return None, "lease_expired"
+    share = db.get(m.CollectShare, device.share_id) if device.share_id else None
+    brand = db.get(m.Brand, share.brand_id) if share else None
+    prompt = db.get(m.Prompt, job.prompt_id)
+    if not brand or not prompt:
+        return None, "prompt_or_brand_missing"
+    if job.platform_code not in effective_platforms_for_prompt(db, brand, prompt):
+        job.state = "failed"
+        job.error_code = "platform_disabled"
+        job.error_message = "平台已停用或提问未选择该平台"
+        db.commit()
+        return None, "platform_disabled"
+    env_state = environment_status(device.environment, job.platform_code)
+    if not env_state["ready"]:
+        return None, env_state["status"]
+    job.state = "start_requested"
+    job.start_requested_at = now_cn()
+    job.attempt_count = int(job.attempt_count or 0) + 1
+    job.lease_until = now_cn() + timedelta(minutes=JOB_LEASE_MINUTES)
+    job.error_code = ""
+    job.error_message = ""
+    device.last_seen = now_cn()
+    db.commit()
+    return job, "ok"
+
+
+def host_commands_payload(db: Session, device: m.FarmDevice) -> dict:
+    """Host 轮询启动指令：只返回已由 Helper 点击开始、属于本设备的 job。"""
+    jobs = (
+        db.query(m.FarmJob)
+        .filter(m.FarmJob.device_id == device.id,
+                m.FarmJob.state == "start_requested")
+        .order_by(m.FarmJob.start_requested_at.asc())
+        .all()
+    )
+    prompts = {
+        p.id: p for p in db.query(m.Prompt)
+        .filter(m.Prompt.id.in_([j.prompt_id for j in jobs] or ["-"])).all()
+    }
+    out = []
+    for job in jobs:
+        prompt = prompts.get(job.prompt_id)
+        if not prompt:
+            continue
+        rule = dict(FARM_PLATFORM_RULES.get(job.platform_code) or {})
+        out.append({
+            "job_id": job.id,
+            "batch_id": job.batch_id,
+            "prompt_id": job.prompt_id,
+            "query_str": prompt.query_str,
+            "platform_code": job.platform_code,
+            "platform_name": rule.get("platform_name") or job.platform_code,
+            "app_package": rule.get("app_package") or "",
+            "timeout": int(rule.get("timeout") or 180),
+            "share_sheet_helper_text": rule.get("share_sheet_helper_text")
+            or "AnswerBit Helper",
+            "lease_until": iso_cn(job.lease_until),
+        })
+    return {"commands": out, "server_time": iso_cn(now_cn())}
+
+
+def update_farm_job_state(db: Session, device: m.FarmDevice, job_id: str,
+                          state: str, error_code: str = "",
+                          error_message: str = "") -> tuple[m.FarmJob | None, str]:
+    job = db.get(m.FarmJob, job_id)
+    if not job or job.device_id != device.id:
+        return None, "job_not_found"
+    state = (state or "").strip().lower()
+    if state not in ("running", "failed", "needs_login", "captcha",
+                     "rate_limited", "quota_insufficient", "cancelled"):
+        return None, "invalid_state"
+    job.state = state
+    if state == "running" and job.started_at is None:
+        job.started_at = now_cn()
+        job.lease_until = now_cn() + timedelta(minutes=JOB_LEASE_MINUTES)
+    if state != "running":
+        job.error_code = (error_code or state)[:64]
+        job.error_message = (error_message or "")[:500]
+        job.finished_at = now_cn()
+    device.last_seen = now_cn()
+    db.commit()
+    return job, "ok"
+
+
+def job_status_payload(db: Session, device: m.FarmDevice,
+                       job_id: str) -> dict | None:
+    job = db.get(m.FarmJob, job_id)
+    if not job or job.device_id != device.id:
+        return None
+    prompt = db.get(m.Prompt, job.prompt_id)
+    rule = FARM_PLATFORM_RULES.get(job.platform_code) or {}
+    return {
+        "job_id": job.id,
+        "batch_id": job.batch_id,
+        "prompt_id": job.prompt_id,
+        "query_str": prompt.query_str if prompt else "",
+        "platform_code": job.platform_code,
+        "platform_name": rule.get("platform_name") or job.platform_code,
+        "state": job.state,
+        "answer_id": job.answer_id,
+        "error_code": job.error_code or "",
+        "error_message": job.error_message or "",
+        "start_requested_at": iso_cn(job.start_requested_at),
+        "started_at": iso_cn(job.started_at),
+        "finished_at": iso_cn(job.finished_at),
+        "lease_until": iso_cn(job.lease_until),
+        "batch_progress": batch_farm_progress(db, job.batch_id),
+    }
+
+
+def recover_stale_processing(db: Session, *, minutes: int = PROCESSING_STALE_MINUTES) -> int:
+    """僵死 processing 恢复为 retryable，并清空 token；未超时的 processing 不抢占。"""
+    now = now_cn()
+    cutoff = now - timedelta(minutes=minutes)
+    result = db.execute(
+        update(m.FarmShareEvent)
+        .where(
+            m.FarmShareEvent.status == "processing",
+            m.FarmShareEvent.processing_started_at.isnot(None),
+            m.FarmShareEvent.processing_started_at < cutoff,
+        )
+        .values(
+            status="retryable",
+            processing_token=None,
+            next_retry_at=now,
+            error_message="processing lease expired",
+            updated_at=now,
+        )
+    )
+    db.commit()
+    return int(result.rowcount or 0)
+
+
+def _response(event: m.FarmShareEvent | None, status: str, *, reason: str = "",
+              processed: bool = False, http_status: int = 200,
+              retry_after_seconds: int | None = None) -> dict:
+    body = {
+        "status": status,
+        "event_id": event.id if event else None,
+        "answer_id": event.answer_id if event else None,
+        "captured_at": iso_cn(event.captured_at) if event and event.captured_at else None,
+        "processed": processed,
+        "reason": reason,
+        "_http_status": http_status,
+    }
+    if retry_after_seconds is not None:
+        body["retry_after_seconds"] = retry_after_seconds
+    return body
+
+
+def _rejected(reason: str, event: m.FarmShareEvent | None = None) -> dict:
+    return _response(event, "rejected", reason=reason)
+
+
+def _lease_lost(event: m.FarmShareEvent | None = None) -> dict:
+    return _response(event, "lease_lost", reason="processing_token_expired")
+
+
+def _retry_later(event: m.FarmShareEvent, now: datetime | None = None) -> dict:
+    now = now or now_cn()
+    if not event.next_retry_at:
+        seconds = 1
+    else:
+        seconds = max(1, int(math.ceil((event.next_retry_at - now).total_seconds())))
+    return _response(event, "retry_later", reason="retry_not_due",
+                     http_status=202, retry_after_seconds=seconds)
+
+
+def _event_by_keys(db: Session, device_id: str, url_hash: str,
+                   idempotency_key: str) -> m.FarmShareEvent | None:
+    event = None
+    if idempotency_key:
+        event = (db.query(m.FarmShareEvent)
+                 .filter(m.FarmShareEvent.idempotency_key == idempotency_key)
+                 .first())
+    if event is None and url_hash:
+        event = (db.query(m.FarmShareEvent)
+                 .filter(m.FarmShareEvent.device_id == device_id,
+                         m.FarmShareEvent.share_url_hash == url_hash)
+                 .first())
+    return event
+
+
+def _cross_job_conflict(event: m.FarmShareEvent, job: m.FarmJob | None,
+                        platform_code: str) -> bool:
+    """同一 URL 已绑定其它 job / 平台时拒绝，不自动改绑。"""
+    if job is None:
+        return False
+    if event.job_id and event.job_id != job.id:
+        return True
+    if event.prompt_id and job.prompt_id and event.prompt_id != job.prompt_id:
+        return True
+    if event.platform_code and platform_code and event.platform_code != platform_code:
+        return True
+    return False
+
+
+def _resolve_job(db: Session, device: m.FarmDevice, job_id: str) -> tuple[m.FarmJob | None, str]:
+    """返回 (job, 错误原因)。job_id 为空不是错误，表示没有绑定 job。"""
+    job_id = (job_id or "").strip()
+    if not job_id:
+        return None, ""
+    job = db.get(m.FarmJob, job_id)
+    if not job or job.device_id != device.id:
+        return None, "job_not_found"
+    if not job.prompt_id or not job.batch_id:
+        return None, "job_incomplete"
+    return job, ""
+
+
+def _acquire_job_lock(db: Session, job: m.FarmJob, event_id: str) -> bool:
+    """原子抢占 job；相同 event 重新获取时 processing_seq 自增，保证 affected_rows=1。"""
+    now = now_cn()
+    result = db.execute(
+        update(m.FarmJob)
+        .where(
+            m.FarmJob.id == job.id,
+            m.FarmJob.state.in_(ACTIVE_JOB_STATES),
+            or_(m.FarmJob.lease_until.is_(None), m.FarmJob.lease_until > now),
+            or_(m.FarmJob.processing_event_id.is_(None),
+                m.FarmJob.processing_event_id == event_id),
+        )
+        .values(
+            processing_event_id=event_id,
+            processing_seq=func.coalesce(m.FarmJob.processing_seq, 0) + 1,
+        )
+    )
+    if result.rowcount == 1:
+        db.commit()
+        db.refresh(job)
+        return True
+    db.rollback()
+    db.refresh(job)
+    return False
+
+
+def _release_job_lock(db: Session, job_id: str, event_id: str) -> bool:
+    """释放本事件的 job 锁；不 commit，由调用方与事件状态更新一起提交。"""
+    result = db.execute(
+        update(m.FarmJob)
+        .where(m.FarmJob.id == job_id,
+               m.FarmJob.processing_event_id == event_id)
+        .values(processing_event_id=None)
+    )
+    return result.rowcount == 1
+
+
+def _claim_with_job_lock(db: Session, event: m.FarmShareEvent,
+                         job: m.FarmJob) -> tuple[str | None, str]:
+    """先原子抢占 job，再领取事件。
+
+    返回 (token, "") 成功；否则 (None, reason)：
+    - job_locked: 另一个 event 持有 job 锁，或 job 已 done/失效；
+    - bind_failed: orphan 绑定失败；
+    - event_not_claimable: 事件未到期/已被其他处理者领取。
+    """
+    if not _acquire_job_lock(db, job, event.id):
+        return None, "job_locked"
+
+    if event.status == "orphan":
+        now = now_cn()
+        bound = db.execute(
+            update(m.FarmShareEvent)
+            .where(m.FarmShareEvent.id == event.id,
+                   m.FarmShareEvent.status == "orphan")
+            .values(job_id=job.id, prompt_id=job.prompt_id,
+                    platform_code=job.platform_code, updated_at=now)
+        )
+        db.commit()
+        db.refresh(event)
+        if bound.rowcount != 1 and event.job_id != job.id:
+            if event.status in ("rejected", "processed"):
+                if _release_job_lock(db, job.id, event.id):
+                    db.commit()
+                else:
+                    db.rollback()
+            return None, "bind_failed"
+
+    token = _claim(db, event)
+    if token is None:
+        db.refresh(event)
+        # 事件已进入终态时释放 job 锁，避免锁被永久占用；retryable 事件保留锁。
+        if event.status in ("rejected", "processed"):
+            if _release_job_lock(db, job.id, event.id):
+                db.commit()
+            else:
+                db.rollback()
+        return None, "event_not_claimable"
+    return token, ""
+
+
+def _job_conflict_response(db: Session, event: m.FarmShareEvent,
+                           job: m.FarmJob) -> dict:
+    """job 锁冲突：另一个事件占用 → in_progress；job done → rejected；失效 → orphan。"""
+    db.refresh(job)
+    if job.state == "done":
+        _set_status(db, event, "rejected", error="job_already_done",
+                    from_statuses=("received", "retryable", "orphan"))
+        return _rejected("job_already_done", event)
+    if not job_is_active(job):
+        # 租约失效：释放本事件可能持有的旧锁，再退回 orphan。
+        _release_job_lock(db, job.id, event.id)
+        db.commit()
+        _set_status(db, event, "orphan", job_id=None, error="job_not_active",
+                    from_statuses=("received", "retryable"))
+        return _response(event, "orphan", reason="job_not_active")
+    return _response(event, "in_progress", reason="job_processing_by_other_event",
+                     http_status=202)
+
+
+def _mark_retryable_from_failed(db: Session, event: m.FarmShareEvent) -> None:
+    now = now_cn()
+    db.execute(
+        update(m.FarmShareEvent)
+        .where(m.FarmShareEvent.id == event.id,
+               m.FarmShareEvent.status == "processing_failed")
+        .values(status="retryable", processing_token=None,
+                next_retry_at=now, updated_at=now)
+    )
+    db.commit()
+    db.refresh(event)
+
+
+def _claim(db: Session, event: m.FarmShareEvent) -> str | None:
+    """原子领取；成功返回本次 processing token，未到期/被抢占返回 None。"""
+    now = now_cn()
+    token = secrets.token_hex(16)
+    result = db.execute(
+        update(m.FarmShareEvent)
+        .where(
+            m.FarmShareEvent.id == event.id,
+            m.FarmShareEvent.status.in_(("received", "retryable", "orphan")),
+            or_(m.FarmShareEvent.next_retry_at.is_(None),
+                m.FarmShareEvent.next_retry_at <= now),
+        )
+        .values(
+            status="processing",
+            processing_token=token,
+            processing_started_at=now,
+            attempt_count=m.FarmShareEvent.attempt_count + 1,
+            next_retry_at=None,
+            updated_at=now,
+        )
+    )
+    db.commit()
+    db.refresh(event)
+    return token if result.rowcount == 1 else None
+
+
+def _claim_failure_response(db: Session, event: m.FarmShareEvent) -> dict:
+    db.refresh(event)
+    now = now_cn()
+    if event.status == "processing":
+        return _response(event, "in_progress", reason="event_processing",
+                         http_status=202)
+    if event.status == "processed":
+        return _response(event, "duplicate", processed=True,
+                         reason="event_already_processed")
+    if event.status == "retryable" and event.next_retry_at and event.next_retry_at > now:
+        return _retry_later(event, now)
+    if event.status == "rejected":
+        return _rejected(event.error_message or "rejected", event)
+    return _response(event, event.status or "retryable",
+                     reason=event.error_message or "")
+
+
+def _mark_processing_failed(db: Session, event: m.FarmShareEvent,
+                            token: str, error: str) -> m.FarmShareEvent | None:
+    """processing → processing_failed → retryable；token 不匹配返回 None。"""
+    now = now_cn()
+    backoff = retry_backoff_seconds(event.attempt_count)
+    first = db.execute(
+        update(m.FarmShareEvent)
+        .where(m.FarmShareEvent.id == event.id,
+               m.FarmShareEvent.status == "processing",
+               m.FarmShareEvent.processing_token == token)
+        .values(status="processing_failed", error_message=(error or "")[:500],
+                updated_at=now)
+    )
+    if first.rowcount != 1:
+        db.rollback()
+        return None
+    second = db.execute(
+        update(m.FarmShareEvent)
+        .where(m.FarmShareEvent.id == event.id,
+               m.FarmShareEvent.status == "processing_failed",
+               m.FarmShareEvent.processing_token == token)
+        .values(status="retryable", processing_token=None,
+                next_retry_at=now + timedelta(seconds=backoff),
+                updated_at=now)
+    )
+    if second.rowcount != 1:
+        db.rollback()
+        return None
+    db.commit()
+    db.refresh(event)
+    return event
+
+
+def _set_status(db: Session, event: m.FarmShareEvent, status: str, *,
+                job_id: str | None = None, error: str = "",
+                token: str | None = None,
+                from_statuses: tuple[str, ...] | None = None) -> bool:
+    """按状态/token 条件更新；返回是否命中（token 失效时为 False）。"""
+    now = now_cn()
+    values = {"status": status, "updated_at": now}
+    if job_id is not None:
+        values["job_id"] = job_id
+    if error:
+        values["error_message"] = error[:500]
+    if token is not None:
+        values["processing_token"] = None
+        conditions = [m.FarmShareEvent.id == event.id,
+                      m.FarmShareEvent.status == "processing",
+                      m.FarmShareEvent.processing_token == token]
+    else:
+        conditions = [m.FarmShareEvent.id == event.id]
+        if from_statuses:
+            conditions.append(m.FarmShareEvent.status.in_(from_statuses))
+    result = db.execute(update(m.FarmShareEvent).where(*conditions).values(**values))
+    if result.rowcount != 1:
+        db.rollback()
+        db.refresh(event)
+        return False
+    db.commit()
+    db.refresh(event)
+    return True
+
+
+def _persist_success(db: Session, event: m.FarmShareEvent, job: m.FarmJob,
+                     token: str, text: str, shot: dict,
+                     temp_shot: Path) -> m.FarmShareEvent:
+    """answer/citations/batch/job + event processed 同一事务；event 更新必须命中 token。"""
+    prompt = db.get(m.Prompt, job.prompt_id)
+    if not prompt:
+        raise RuntimeError("prompt_not_found")
+    brand = db.get(m.Brand, prompt.brand_id)
+    if not brand or brand.deleted_at is not None:
+        raise RuntimeError("brand_not_found")
+    batch = db.get(m.CollectShareBatch, job.batch_id)
+    if not batch:
+        raise RuntimeError("batch_not_found")
+    share = db.get(m.CollectShare, batch.share_id)
+    if not share:
+        raise RuntimeError("share_not_found")
+    if job.prompt_id not in (batch.prompt_ids or []):
+        raise RuntimeError("prompt_not_in_batch")
+
+    citation_items = shot.get("citations") or []
+    if not citation_items:
+        citation_items = shot.get("links") or []
+    citations = citations_from_items(
+        citation_items, event.share_url, job.platform_code)
+    raw = collector.RawAnswer(
+        answer_text=text[:MAX_CAPTURE_TEXT],
+        citations=citations,
+        share_url=event.share_url[:1000],
+        share_capture={
+            "status": "success",
+            "source": "helper_clipboard",
+            "event_id": event.id,
+            "job_id": job.id,
+        },
+    )
+    rec = collector.write_answer(db, brand, prompt, raw, job.platform_code)
+
+    already = collector.successful_platforms(
+        db, brand.id, [prompt.id], since=batch.created_at,
+    ).get(prompt.id, set())
+    successes = set(already) | {job.platform_code}
+    allowed = {p["code"] for p in required_platforms(db, brand.id, [prompt.id])}
+    if not allowed:
+        allowed = {job.platform_code}
+    sync_prompt_platform_results(
+        db, batch, prompt.id,
+        reported_statuses={job.platform_code: {"status": "success", "error": ""}},
+        allowed=allowed,
+        successes=successes,
+        failures=[],
+    )
+    reconcile_batch_completion(db, share, batch)
+
+    now = now_cn()
+    # job 最终更新必须命中本事件的 job 锁；未命中则整个事务回滚。
+    job_updated = db.execute(
+        update(m.FarmJob)
+        .where(m.FarmJob.id == job.id,
+               m.FarmJob.processing_event_id == event.id,
+               m.FarmJob.state.in_(ACTIVE_JOB_STATES))
+        .values(state="done", answer_id=rec.id, finished_at=now,
+                processing_event_id=None)
+    )
+    if job_updated.rowcount != 1:
+        db.rollback()
+        temp_shot.unlink(missing_ok=True)
+        raise LeaseLost(event.id)
+
+    # 事件 processed 也必须命中本事件的 processing token。
+    claimed = db.execute(
+        update(m.FarmShareEvent)
+        .where(m.FarmShareEvent.id == event.id,
+               m.FarmShareEvent.status == "processing",
+               m.FarmShareEvent.processing_token == token)
+        .values(status="processed", answer_id=rec.id, error_message="",
+                processed_at=now, next_retry_at=None,
+                processing_token=None, updated_at=now)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        temp_shot.unlink(missing_ok=True)
+        raise LeaseLost(event.id)
+
+    final_shot = SHOT_DIR / f"{rec.id}.png"
+    try:
+        os.replace(temp_shot, final_shot)
+        rec.share_thumb = f"{SHOT_URL_PREFIX}{rec.id}/share-shot.png"
+        db.commit()
+    except Exception:
+        db.rollback()
+        final_shot.unlink(missing_ok=True)
+        temp_shot.unlink(missing_ok=True)
+        raise
+    db.refresh(event)
+    return event
+
+
+def _claim_and_process(db: Session, event: m.FarmShareEvent,
+                       job: m.FarmJob) -> dict:
+    """抢占 job + 领取事件并处理；job 冲突/未到期按状态返回。"""
+    token, reason = _claim_with_job_lock(db, event, job)
+    if token is None:
+        db.refresh(event)
+        db.refresh(job)
+        if reason == "job_locked":
+            return _job_conflict_response(db, event, job)
+        return _claim_failure_response(db, event)
+    return _process_claimed(db, event, job, token)
+
+
+def _process_claimed(db: Session, event: m.FarmShareEvent,
+                     job: m.FarmJob, token: str) -> dict:
+    if not job_is_active(job):
+        if not _release_job_lock(db, job.id, event.id):
+            db.rollback()
+            return _lease_lost(event)
+        if not _set_status(db, event, "orphan", job_id=None,
+                           error="job_not_active", token=token):
+            return _lease_lost(event)
+        return _response(event, "orphan", reason="job_not_active")
+    if job.platform_code and event.platform_code and job.platform_code != event.platform_code:
+        if not _release_job_lock(db, job.id, event.id):
+            db.rollback()
+            return _lease_lost(event)
+        if not _set_status(db, event, "rejected", error="platform_mismatch", token=token):
+            return _lease_lost(event)
+        return _rejected("platform_mismatch", event)
+
+    temp_shot = SHOT_DIR / f"farm_{event.id}_{secrets.token_hex(4)}.tmp.png"
+    try:
+        # 短回答的分享页正文可能只有 100 多字（含分享页说明），仍应视为有效。
+        shot = share_shot_capture(
+            event.share_url, temp_shot, min_text_len=30,
+            platform_code=job.platform_code or "",
+            diagnostics_tag=(
+                (event.answer_id or event.id)
+                if (job.platform_code or "") == "qwen" else ""),
+        )
+    except Exception as exc:  # noqa: BLE001
+        temp_shot.unlink(missing_ok=True)
+        event = _mark_processing_failed(
+            db, event, token, f"capture_exception: {type(exc).__name__}: {exc}")
+        if event is None:
+            return _lease_lost()
+        return _response(event, "retryable", reason=event.error_message or "capture_exception")
+    if not shot.get("ok"):
+        temp_shot.unlink(missing_ok=True)
+        event = _mark_processing_failed(
+            db, event, token, f"capture_failed: {shot.get('reason') or 'unknown'}")
+        if event is None:
+            return _lease_lost()
+        return _response(event, "retryable", reason=event.error_message or "capture_failed")
+
+    text = (shot.get("text") or "").strip()
+    if len(text) < 50:
+        temp_shot.unlink(missing_ok=True)
+        event = _mark_processing_failed(db, event, token, "answer_text_too_short")
+        if event is None:
+            return _lease_lost()
+        return _response(event, "retryable", reason="answer_text_too_short")
+
+    try:
+        event = _persist_success(db, event, job, token, text, shot, temp_shot)
+    except LeaseLost:
+        db.rollback()
+        temp_shot.unlink(missing_ok=True)
+        return _lease_lost()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        temp_shot.unlink(missing_ok=True)
+        event = _mark_processing_failed(
+            db, event, token, f"persist_failed: {type(exc).__name__}: {exc}")
+        if event is None:
+            return _lease_lost()
+        return _response(event, "retryable", reason=event.error_message or "persist_failed")
+
+    log.info("farm share processed event=%s job=%s answer=%s",
+             event.id, job.id, event.answer_id)
+    return _response(event, "accepted", processed=True)
+
+
+def _ensure_captured_at(db: Session, event: m.FarmShareEvent,
+                        captured: datetime) -> datetime:
+    """历史事件 captured_at 为空时，用本次合法值补写。"""
+    if event.captured_at is None:
+        event.captured_at = captured
+        db.commit()
+        db.refresh(event)
+    return event.captured_at or captured
+
+
+def handle_share_event(
+    db: Session,
+    device: m.FarmDevice,
+    *,
+    job_id: str,
+    share_url: str,
+    source: str,
+    captured_at: str,
+    idempotency_key: str,
+    helper_version: str,
+    canary_hash: str,
+    platform_code: str = "",
+    _retry: bool = True,
+) -> dict:
+    """处理一次 Helper 回传；返回带 `_http_status` 的响应体。"""
+    recover_stale_processing(db)
+    now = now_cn()
+    key = (idempotency_key or "").strip()[:64]
+    if not key:
+        return _rejected("missing_idempotency_key")
+
+    captured = parse_captured_at(captured_at)
+    if captured is None:
+        return _rejected("invalid_captured_at")
+    log.info("farm share event device=%s job=%s captured_at=%s key=%s",
+             device.id, (job_id or "")[:64], captured_at, key[:8])
+
+    job, job_error = _resolve_job(db, device, job_id)
+    if job_error:
+        return _rejected(job_error)
+
+    requested_platform = (platform_code or "").strip().lower()
+    platform = (job.platform_code if job else requested_platform).strip().lower()
+    raw_url = (share_url or "").strip()
+    normalized = normalize_share_url(raw_url, platform)
+    if not normalized:
+        return _rejected("invalid_share_url")
+    url_hash = sha256_text(normalized)
+    if not platform:
+        platform = platform_from_url(normalized)
+    prompt_id = job.prompt_id if job else ""
+
+    existing = _event_by_keys(db, device.id, url_hash, key)
+    if existing is not None:
+        if existing.device_id != device.id:
+            return _rejected("idempotency_key_conflict")
+        if existing.share_url_hash != url_hash:
+            return _rejected("idempotency_key_conflict", existing)
+        # 已处理事件直接返回 duplicate；重试的 captured_at 不改变既有事实。
+        if existing.status == "processed":
+            if _cross_job_conflict(existing, job, platform):
+                return _rejected("share_url_already_bound_to_other_job", existing)
+            return _response(existing, "duplicate", processed=True,
+                             reason="event_already_processed")
+        if _cross_job_conflict(existing, job, platform):
+            return _rejected("share_url_already_bound_to_other_job", existing)
+
+        if existing.status == "processing":
+            return _response(existing, "in_progress", reason="event_processing",
+                             http_status=202)
+        if existing.status == "rejected":
+            return _rejected(existing.error_message or "rejected", existing)
+
+        effective_captured = _ensure_captured_at(db, existing, captured)
+        stored_job = db.get(m.FarmJob, existing.job_id) if existing.job_id else None
+        effective_job = job or stored_job
+
+        if existing.job_id and effective_job is None:
+            _set_status(db, existing, "orphan", job_id=None, error="job_not_found",
+                        from_statuses=("received", "retryable", "orphan"))
+            return _response(existing, "orphan", reason="job_not_found")
+
+        if effective_job is not None and not job_is_active(effective_job, now):
+            if effective_job.state == "done":
+                _set_status(db, existing, "rejected", error="job_already_done",
+                            from_statuses=("received", "retryable", "orphan"))
+                return _rejected("job_already_done", existing)
+            _release_job_lock(db, effective_job.id, existing.id)
+            db.commit()
+            _set_status(db, existing, "orphan", job_id=None,
+                        error="job_not_active",
+                        from_statuses=("received", "retryable"))
+            return _response(existing, "orphan", reason="job_not_active")
+
+        if existing.status == "processing_failed":
+            _mark_retryable_from_failed(db, existing)
+
+        if existing.status == "orphan":
+            if effective_job is None:
+                return _response(existing, "orphan", reason="no_active_job")
+            if existing.platform_code and effective_job.platform_code != existing.platform_code:
+                _release_job_lock(db, effective_job.id, existing.id)
+                db.commit()
+                _set_status(db, existing, "rejected", error="platform_mismatch",
+                            from_statuses=("orphan",))
+                return _rejected("platform_mismatch", existing)
+            # orphan 绑定 job 时必须用原 captured_at 重新校验 job 时间窗。
+            if not captured_at_in_job_window(effective_captured, effective_job, now):
+                _release_job_lock(db, effective_job.id, existing.id)
+                db.commit()
+                _set_status(db, existing, "rejected",
+                            error="captured_at_out_of_window",
+                            from_statuses=("orphan",))
+                return _rejected("captured_at_out_of_window", existing)
+            return _claim_and_process(db, existing, effective_job)
+
+        if existing.status not in ("received", "retryable"):
+            return _claim_failure_response(db, existing)
+
+        if effective_job is None:
+            _set_status(db, existing, "orphan", job_id=None, error="job_not_found",
+                        from_statuses=("received", "retryable"))
+            return _response(existing, "orphan", reason="job_not_found")
+        if not captured_at_in_job_window(effective_captured, effective_job, now):
+            _release_job_lock(db, effective_job.id, existing.id)
+            db.commit()
+            _set_status(db, existing, "rejected",
+                        error="captured_at_out_of_window",
+                        from_statuses=("received", "retryable"))
+            return _rejected("captured_at_out_of_window", existing)
+        return _claim_and_process(db, existing, effective_job)
+
+    # ---- 新事件 ----
+    if job is not None and job.state == "done":
+        return _rejected("job_already_done")
+    active_job = job if (job is not None and job_is_active(job, now)) else None
+    if active_job is not None:
+        if active_job.platform_code and platform and active_job.platform_code != platform:
+            return _rejected("platform_mismatch")
+        if not captured_at_in_job_window(captured, active_job, now):
+            return _rejected("captured_at_out_of_window")
+        status = "received"
+    else:
+        status = "orphan"
+        active_job = None
+        prompt_id = ""
+
+    event = m.FarmShareEvent(
+        id=_new_id("fse"),
+        device_id=device.id,
+        job_id=active_job.id if active_job else None,
+        prompt_id=prompt_id,
+        platform_code=platform,
+        share_url=normalized,
+        share_url_hash=url_hash,
+        source=(source or "clipboard")[:32],
+        status=status,
+        idempotency_key=key,
+        helper_version=(helper_version or "")[:32],
+        canary_hash=(canary_hash or "")[:64],
+        captured_at=captured,
+        attempt_count=0,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(event)
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发插入：另一个请求先写入，重读后按状态机继续
+        db.rollback()
+        existing = _event_by_keys(db, device.id, url_hash, key)
+        if existing is None:
+            return _rejected("event_conflict")
+        if not _retry:
+            return _rejected("event_conflict", existing)
+        return handle_share_event(
+            db, device, job_id=job_id, share_url=share_url, source=source,
+            captured_at=captured_at, idempotency_key=idempotency_key,
+            helper_version=helper_version, canary_hash=canary_hash,
+            platform_code=platform_code, _retry=False,
+        )
+    db.refresh(event)
+
+    if status == "orphan":
+        return _response(event, "orphan", reason="no_active_job")
+    return _claim_and_process(db, event, active_job)
+
+
+def active_job_payload(job: m.FarmJob, db: Session | None = None,
+                       device: m.FarmDevice | None = None) -> dict:
+    data = {
+        "job_id": job.id,
+        "batch_id": job.batch_id,
+        "prompt_id": job.prompt_id,
+        "platform_code": job.platform_code,
+        "lease_until": iso_cn(job.lease_until),
+        "state": job.state,
+    }
+    if db is not None:
+        prompt = db.get(m.Prompt, job.prompt_id)
+        rule = FARM_PLATFORM_RULES.get(job.platform_code) or {}
+        data.update({
+            "query_str": prompt.query_str if prompt else "",
+            "platform_name": rule.get("platform_name") or job.platform_code,
+            "batch_progress": batch_farm_progress(db, job.batch_id),
+            "readiness": environment_status(
+                (device.environment if device else {}), job.platform_code),
+            "error_code": job.error_code or "",
+            "error_message": job.error_message or "",
+        })
+    return data

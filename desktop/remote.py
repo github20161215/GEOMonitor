@@ -120,6 +120,35 @@ class RemoteClient:
             "reason": reason[:300],
         }, timeout=180)
 
+    def verification(self, verification: dict) -> dict:
+        """同步人工验证状态到服务端批次（仅状态，不含正文/Cookie/账号）。"""
+        return self._post("/desktop/verification", {
+            "fp": self.device_id,
+            "verification": verification or {},
+        }, timeout=10)
+
+    def verification_shot(self, data: bytes, *, platform: str = "",
+                          prompt_id: str = "", content_type: str = "image/png",
+                          attempt: int = 0, started_at: str = "") -> dict:
+        """上传验证码截图；服务端生成文件名并按 share/batch/fp/平台/问题归档。"""
+        try:
+            r = self.session.post(
+                self._url("/desktop/verification-shot"),
+                params={
+                    "fp": self.device_id,
+                    "platform": platform or "",
+                    "prompt_id": prompt_id or "",
+                    "attempt": int(attempt or 0),
+                    "started_at": started_at or "",
+                },
+                data=data,
+                headers={"Content-Type": content_type},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise RemoteError(f"上传验证码截图失败：{exc}") from exc
+        return self._json(r)
+
     def log_lines(self, lines: list[str]) -> dict:
         try:
             r = self._log_session.post(

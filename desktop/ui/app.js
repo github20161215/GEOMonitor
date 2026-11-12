@@ -11,6 +11,7 @@ const STATUS_TEXT = {
   connected: "已连接",
   exhausted: "已分配完",
   running: "采集中",
+  needs_verification: "等待人工验证",
   incomplete: "本批未完成",
   done: "已完成",
   failed: "风控中止",
@@ -21,6 +22,7 @@ const STATUS_CLASS = {
   connected: "ok",
   done: "ok",
   running: "run",
+  needs_verification: "warn",
   incomplete: "bad",
   failed: "bad",
   error: "bad",
@@ -92,6 +94,7 @@ function render() {
     renderLogs(s);
   }
   renderLogin(s);
+  renderVerification(s);
   renderButtons(s);
 
   const diag = $("diagnosticText");
@@ -232,6 +235,74 @@ function renderLogin(s) {
   }
 }
 
+const VERIFY_PHASE_TEXT = {
+  before_send: "发送前",
+  after_send_before_answer: "已发送、等待回答",
+  waiting_answer: "等待回答",
+  before_share: "回答完成、分享前",
+  sharing: "分享过程中",
+};
+
+function fmtRemain(seconds) {
+  const total = Math.max(0, Number(seconds || 0));
+  const mm = Math.floor(total / 60);
+  const ss = Math.floor(total % 60);
+  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+function renderVerification(s) {
+  const v = s.verification;
+  const card = $("verificationCard");
+  if (!card) return;
+  card.classList.toggle("hidden", !v);
+  if (!v) return;
+
+  const name = v.verification_platform_name || v.verification_platform || "平台";
+  $("verifyTitle").textContent = `${name}需要人工验证`;
+  $("verifyReason").textContent = v.status === "manual_paused"
+    ? "已暂停该平台，当前问题保留未完成。"
+    : "检测到滑块/验证码，采集已暂停。请在打开的浏览器窗口完成验证。";
+  $("verifyQuery").textContent = v.verification_query || "（未知问题）";
+  $("verifyPlatform").textContent = name;
+  $("verifyPhase").textContent = VERIFY_PHASE_TEXT[v.verification_phase] || v.verification_phase || "-";
+  const started = (v.verification_started_at || "").replace("T", " ").slice(11, 19);
+  $("verifyStarted").textContent = started || "-";
+  const remain = Number(
+    s.verification_remaining_secs != null
+      ? s.verification_remaining_secs
+      : (v.verification_remaining_secs || 0)
+  );
+  const closed = v.status === "waiting_verification_resume"
+    || v.verification_browser_open === false;
+  $("verifyRemain").textContent = closed ? "验证窗口已关闭" : fmtRemain(remain);
+
+  const shot = $("verifyShot");
+  const sig = v.verification_started_at || v.verification_screenshot || "";
+  if (v.verification_screenshot) {
+    if (shot.dataset.sig !== sig) {
+      shot.src = "/api/verification/screenshot?t=" + encodeURIComponent(sig);
+      shot.dataset.sig = sig;
+    }
+    shot.classList.remove("hidden");
+  } else {
+    shot.classList.add("hidden");
+  }
+
+  const msg = $("verifyCheckMsg");
+  let message = "";
+  if (v.verification_check_failed && v.verification_check_message) {
+    message = "仍未检测到验证完成：" + v.verification_check_message
+      + "。连续失败将暂停该平台并进入风控冷却。";
+  } else if (closed) {
+    message = "验证窗口已关闭：请重新打开该平台窗口完成验证，或点「暂停该平台」。";
+  }
+  msg.textContent = message;
+  msg.classList.toggle("hidden", !message);
+
+  $("verifyCheckBtn").disabled = closed;
+  $("verifyFocusBtn").disabled = closed;
+}
+
 function renderButtons(s) {
   const connectBtn = $("connectBtn");
   connectBtn.disabled = CONNECTING;
@@ -251,12 +322,14 @@ function renderButtons(s) {
   } else {
     startBtn.classList.remove("hidden");
     stopBtn.classList.add("hidden");
+    const verifying = !!s.verification;
     const cooling = (s.platforms || []).some((p) => p.chat_url && Number(p.risk_cooldown || 0) > 0);
-    const can = s.connected && s.all_configured && !s.login_running && !cooling;
+    const can = s.connected && s.all_configured && !s.login_running && !cooling && !verifying;
     startBtn.disabled = !can;
     if (!s.connected) startBtn.textContent = "请先连接任务";
     else if (s.login_running) startBtn.textContent = "请先完成登录保存";
     else if (!s.all_configured) startBtn.textContent = "请先完成全部平台登录";
+    else if (verifying) startBtn.textContent = "请先处理人工验证";
     else if (cooling) startBtn.textContent = "有平台风控冷却，请重新登录或稍后再试";
     else if (s.status === "incomplete") startBtn.textContent = "补采未完成项";
     else startBtn.textContent = "开始采集";
@@ -355,6 +428,41 @@ async function doQuit() {
   window.close();
 }
 
+/* ---------- 人工验证 ---------- */
+async function doVerifyFocus() {
+  try {
+    const r = await api("/api/verification/focus", {});
+    if (r && r.ok === false) toast(r.detail || "验证窗口已关闭");
+    else toast("已切到验证窗口，请完成滑块/验证码");
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function doVerifyCheck() {
+  try {
+    const r = await api("/api/verification/check", {});
+    if (r && r.ok === false) toast(r.detail || "验证窗口已关闭");
+    else toast("正在检查验证结果…");
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function doVerifyPause() {
+  if (!confirm("暂停该平台？当前问题保留未完成，平台会进入风控冷却。")) return;
+  try {
+    await api("/api/verification/pause", {});
+    toast("已暂停该平台");
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function doVerifyNotify() {
+  try {
+    await api("/api/notification/repeat", {});
+    toast("已再次发送人工验证通知");
+  } catch (e) { toast(e.message); }
+}
+
 /* ---------- 绑定 ---------- */
 $("connectBtn").onclick = doConnect;
 $("linkInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doConnect(); });
@@ -362,6 +470,10 @@ $("saveLoginBtn").onclick = doSaveLogin;
 $("cancelLoginBtn").onclick = doCancelLogin;
 $("startBtn").onclick = doStart;
 $("stopBtn").onclick = doStop;
+$("verifyFocusBtn").onclick = doVerifyFocus;
+$("verifyCheckBtn").onclick = doVerifyCheck;
+$("verifyPauseBtn").onclick = doVerifyPause;
+$("verifyNotifyBtn").onclick = doVerifyNotify;
 $("quitBtn").onclick = doQuit;
 $("log").addEventListener("scroll", () => {
   const box = $("log");

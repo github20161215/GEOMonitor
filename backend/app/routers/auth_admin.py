@@ -91,8 +91,9 @@ def _resolve_token(request: Request, db: Session) -> m.AdminUser:
     auth = request.headers.get("Authorization", "")
     token = auth[7:].strip() if auth.startswith("Bearer ") else ""
     if not token and (request.url.path.endswith("/share-shot.png")
-                      or request.url.path.endswith("/answer-shot.png")):
-        # 分享页截图下发：<img> 标签带不了 Authorization 头，仅此路径允许 ?t=<token>
+                      or request.url.path.endswith("/answer-shot.png")
+                      or request.url.path.endswith("/verification-shot")):
+        # <img> 标签带不了 Authorization 头：仅截图类路径允许 ?t=<token>
         token = (request.query_params.get("t") or "").strip()
     info = TOKENS.get(token)
     if not info or info["exp"] < now_cn():

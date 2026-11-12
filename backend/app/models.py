@@ -887,3 +887,122 @@ class McpOperationLog(Base):
     duration_ms = Column(Integer, default=0)
     ip = Column(String(100), default="")
     created_at = Column(DateTime, default=now_cn, index=True)
+
+
+# --------------------------------------------------------------------------
+# Farm / Android Helper（2026-11-11）：设备令牌 + job + 分享事件状态机
+# --------------------------------------------------------------------------
+class FarmDevice(Base):
+    """安卓采集设备：明文令牌只在 provisioning/enrollment 时输出一次，库内只存 SHA-256。"""
+    __tablename__ = "farm_devices"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(200), default="")
+    adb_serial = Column(String(200), default="")
+    token_sha256 = Column(String(64), unique=True, index=True, nullable=False)
+    helper_version = Column(String(32), default="")
+    status = Column(String(20), default="active", index=True)
+    last_seen = Column(DateTime, nullable=True)
+    # 扫码绑定后，设备只处理该 share/batch 的任务
+    share_id = Column(String(32), ForeignKey("collect_shares.id"), index=True)
+    batch_id = Column(String(32), ForeignKey("collect_share_batches.id"), index=True)
+    model = Column(String(120), default="")
+    android_version = Column(String(32), default="")
+    battery = Column(Integer, nullable=True)
+    screen_on = Column(Integer, nullable=True)   # 0/1
+    network_group = Column(String(64), default="")
+    remark = Column(String(300), default="")
+    # Host/Appium/UiAutomator2/AI App 最近一次环境检查结果
+    environment = Column(JSON, default=dict)
+    environment_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class FarmJob(Base):
+    """一次「批次 × 提问 × 平台」的分享捕获任务（一个 tuple 只允许一个 job）。"""
+    __tablename__ = "farm_jobs"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "prompt_id", "platform_code",
+                         name="uq_farm_jobs_batch_prompt_platform"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    batch_id = Column(String(32), ForeignKey("collect_share_batches.id"),
+                      index=True, nullable=False)
+    prompt_id = Column(String(32), ForeignKey("prompts.id"),
+                       index=True, nullable=False)
+    platform_code = Column(String(50), default="deepseek", index=True, nullable=False)
+    device_id = Column(String(64), ForeignKey("farm_devices.id"), index=True)
+    state = Column(String(20), default="active", index=True)
+    lease_until = Column(DateTime, nullable=True)
+    answer_id = Column(String(32), nullable=True)
+    # 扫码一键化：Helper 点击开始采集 → Host 领取启动指令 → Appium 执行
+    start_requested_at = Column(DateTime, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    attempt_count = Column(Integer, default=0)
+    error_code = Column(String(64), default="")
+    error_message = Column(String(500), default="")
+    # job 级处理锁：同一 job 同时只允许一个 event 进入 processing
+    processing_event_id = Column(String(32), nullable=True)
+    # 每次获取锁自增，保证相同 event 重新获取时 affected_rows=1（MySQL 同值 UPDATE 不计行）
+    processing_seq = Column(Integer, default=0)
+    created_at = Column(DateTime, default=now_cn)
+    finished_at = Column(DateTime, nullable=True)
+
+
+class FarmEnrollmentCode(Base):
+    """Helper 扫码绑定：只存 code 的 SHA-256，5 分钟一次性有效。"""
+    __tablename__ = "farm_enrollment_codes"
+
+    id = Column(String(32), primary_key=True)
+    code_hash = Column(String(64), unique=True, index=True, nullable=False)
+    share_id = Column(String(32), ForeignKey("collect_shares.id"),
+                      index=True, nullable=False)
+    batch_id = Column(String(32), ForeignKey("collect_share_batches.id"),
+                      index=True, nullable=True)
+    status = Column(String(20), default="active", index=True)  # active/used/revoked
+    created_by = Column(String(100), default="")
+    created_at = Column(DateTime, default=now_cn)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    used_by_device_id = Column(String(64), nullable=True)
+    device_info = Column(JSON, default=dict)
+
+
+class FarmShareEvent(Base):
+    """Helper 回传的分享事件。
+
+    status 状态机：received / processing / processed / processing_failed /
+    retryable / orphan / rejected。只有 processed 的重复请求返回 duplicate。
+    """
+    __tablename__ = "farm_share_events"
+    __table_args__ = (
+        UniqueConstraint("device_id", "share_url_hash", name="uq_farm_share_device_url"),
+        UniqueConstraint("idempotency_key", name="uq_farm_share_idem"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    device_id = Column(String(64), ForeignKey("farm_devices.id"), index=True)
+    job_id = Column(String(64), ForeignKey("farm_jobs.id"), nullable=True, index=True)
+    prompt_id = Column(String(32), default="", index=True)
+    platform_code = Column(String(50), default="", index=True)
+    share_url = Column(String(1000), default="")
+    share_url_hash = Column(String(64), index=True, nullable=False)
+    source = Column(String(32), default="clipboard")
+    status = Column(String(24), default="received", index=True)
+    idempotency_key = Column(String(64), index=True, nullable=False)
+    helper_version = Column(String(32), default="")
+    canary_hash = Column(String(64), default="")
+    # Helper 首次读取 URL 的时间（北京时间 naive）；重试必须沿用原值
+    captured_at = Column(DateTime, nullable=True)
+    answer_id = Column(String(32), nullable=True)
+    attempt_count = Column(Integer, default=0)
+    error_message = Column(String(500), default="")
+    next_retry_at = Column(DateTime, nullable=True)
+    processing_started_at = Column(DateTime, nullable=True)
+    # 每次领取 processing 时生成；旧处理者不能用旧 token 提交 processed/failed
+    processing_token = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=now_cn)
+    updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+    processed_at = Column(DateTime, nullable=True)

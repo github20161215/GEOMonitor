@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- chat bubble -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,26h44a10,10 0 0 1 10,10v28a10,10 0 0 1 -10,10h-22l-12,10v-10h-10a10,10 0 0 1 -10,-10v-28a10,10 0 0 1 10,-10z" />
+
+    <!-- share nodes and links -->
+    <path
+        android:strokeColor="#176B87"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M46.5,48L61.5,40.5M46.5,52L61.5,59.5" />
+    <path
+        android:fillColor="#176B87"
+        android:pathData="M42,44.5a5.5,5.5 0 1,0 0,11a5.5,5.5 0 1,0 0,-11z" />
+    <path
+        android:fillColor="#2CB1A6"
+        android:pathData="M66,32.5a5.5,5.5 0 1,0 0,11a5.5,5.5 0 1,0 0,-11z" />
+    <path
+        android:fillColor="#176B87"
+        android:pathData="M66,56.5a5.5,5.5 0 1,0 0,11a5.5,5.5 0 1,0 0,-11z" />
+</vector>

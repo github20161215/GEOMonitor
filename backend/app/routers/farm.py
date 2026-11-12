@@ -1,0 +1,276 @@
+"""Farm / Android Helper 最小接口。
+
+- GET  /api/farm/devices/{device_id}/active-job
+- POST /api/farm/share-events
+- POST /api/farm/devices/{device_id}/helper-heartbeat
+
+鉴权：Authorization: Bearer <device_token>，服务端只存令牌 SHA-256。
+"""
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from .. import models as m
+from ..database import get_db
+from ..farm_auth import authenticate_device
+from ..farm_service import (
+    active_job_payload,
+    assignments_payload,
+    environment_payload,
+    get_active_job,
+    handle_share_event,
+    host_commands_payload,
+    job_status_payload,
+    redeem_enrollment_code,
+    start_farm_job,
+    update_device_environment,
+    update_farm_job_state,
+)
+from ..timeutil import now_cn
+
+router = APIRouter(prefix="/api/farm", tags=["farm"])
+log = logging.getLogger("farm")
+
+
+class EnrollBody(BaseModel):
+    enrollment_code: str
+    device_name: str = ""
+    android_version: str = ""
+    helper_version: str = ""
+    app_versions: dict = {}
+    model: str = ""
+    adb_serial: str = ""
+    network_group: str = ""
+
+
+class EnvironmentCheckBody(BaseModel):
+    host_online: bool | None = None
+    adb_online: bool | None = None
+    appium_running: bool | None = None
+    ui2_driver: str | bool | None = None
+    appium_settings: bool | None = None
+    ui2_server: bool | None = None
+    session_ok: bool | None = None
+    ime: str = ""
+    platform_enabled: bool | None = None
+    apps: dict = {}
+    battery: int | None = None
+    screen_on: bool | None = None
+    log: str = ""
+
+
+class DeviceActionBody(BaseModel):
+    device_id: str
+
+
+class JobStateBody(BaseModel):
+    device_id: str
+    state: str
+    error_code: str = ""
+    error_message: str = ""
+
+
+def _server_base(request: Request) -> str:
+    return str(request.base_url).rstrip("/")
+
+
+@router.post("/enroll")
+def enroll(payload: EnrollBody, request: Request, db: Session = Depends(get_db)):
+    """Helper 扫码兑换：创建设备、返回一次性 device_token 和服务器地址。"""
+    result, reason = redeem_enrollment_code(
+        db, payload.enrollment_code,
+        {
+            "device_name": payload.device_name,
+            "android_version": payload.android_version,
+            "model": payload.model,
+            "adb_serial": payload.adb_serial,
+            "network_group": payload.network_group,
+            "app_versions": payload.app_versions,
+        },
+        helper_version=payload.helper_version,
+    )
+    if not result:
+        status = 410 if reason in ("enrollment_code_expired",
+                                   "code_already_used") else 400
+        return JSONResponse(status_code=status, content={"detail": reason})
+    device = result["device"]
+    return {
+        "ok": True,
+        "server_base_url": _server_base(request),
+        "device_id": device.id,
+        "device_token": result["device_token"],
+        "share_id": result["share"].id,
+        "batch_id": result["batch"].id,
+        "brand_id": result["share"].brand_id,
+        "device_name": device.name,
+    }
+
+
+class ShareEventBody(BaseModel):
+    device_id: str
+    job_id: str = ""
+    share_url: str
+    source: str = "clipboard"
+    captured_at: str = ""
+    idempotency_key: str
+    helper_version: str = ""
+    canary_hash: str = ""
+    # 可选：无 job 的 orphan 事件用 URL 推断平台；有 job 时以 job 为准
+    platform_code: str = ""
+
+
+class HeartbeatBody(BaseModel):
+    helper_version: str = ""
+    battery: int | None = None
+    screen_on: bool | None = None
+    trigger: str = ""
+    captured_at: str = ""
+
+
+@router.get("/devices/{device_id}/active-job")
+def active_job(
+    device_id: str,
+    authorization: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    device = authenticate_device(db, device_id, authorization)
+    job = get_active_job(db, device.id)
+    if not job:
+        return Response(status_code=204)
+    return active_job_payload(job, db=db, device=device)
+
+
+@router.post("/share-events")
+def share_event(
+    payload: ShareEventBody,
+    authorization: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    device = authenticate_device(db, payload.device_id, authorization)
+    result = handle_share_event(
+        db,
+        device,
+        job_id=payload.job_id,
+        share_url=payload.share_url,
+        source=payload.source,
+        captured_at=payload.captured_at,
+        idempotency_key=payload.idempotency_key,
+        helper_version=payload.helper_version,
+        canary_hash=payload.canary_hash,
+        platform_code=payload.platform_code,
+    )
+    http_status = int(result.pop("_http_status", 200))
+    log.info("farm share response device=%s http=%s status=%s reason=%s event=%s",
+             device.id, http_status, result.get("status"),
+             result.get("reason"), result.get("event_id"))
+    return JSONResponse(status_code=http_status, content=result)
+
+
+@router.post("/devices/{device_id}/helper-heartbeat")
+def helper_heartbeat(
+    device_id: str,
+    payload: HeartbeatBody,
+    authorization: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    device = authenticate_device(db, device_id, authorization)
+    device.helper_version = (payload.helper_version or device.helper_version or "")[:32]
+    device.last_seen = now_cn()
+    device.status = "active"
+    db.commit()
+    log.info("farm heartbeat device=%s trigger=%s battery=%s",
+             device.id, (payload.trigger or "")[:32], payload.battery)
+    return {
+        "ok": True,
+        "device_id": device.id,
+        "server_time": now_cn().replace(tzinfo=None).isoformat(),
+        "trigger": (payload.trigger or "")[:32],
+    }
+
+
+@router.get("/devices/{device_id}/assignments")
+def assignments(device_id: str, request: Request,
+                authorization: str = Header(default=""),
+                db: Session = Depends(get_db)):
+    """只返回绑定到当前设备 share/batch 的任务，含 query/平台/批次进度。"""
+    device = authenticate_device(db, device_id, authorization)
+    device.last_seen = now_cn()
+    db.commit()
+    data = assignments_payload(db, device, base_url=_server_base(request))
+    platform_code = (data["assignments"][0]["platform_code"]
+                     if data.get("assignments") else "")
+    data["device"] = environment_payload(device, platform_code=platform_code)
+    return data
+
+
+@router.get("/devices/{device_id}/environment")
+def get_environment(device_id: str, platform_code: str = "",
+                    authorization: str = Header(default=""),
+                    db: Session = Depends(get_db)):
+    device = authenticate_device(db, device_id, authorization)
+    return environment_payload(device, platform_code=platform_code)
+
+
+@router.post("/devices/{device_id}/environment/check")
+def check_environment(device_id: str, payload: EnvironmentCheckBody,
+                      authorization: str = Header(default=""),
+                      db: Session = Depends(get_db)):
+    """Helper 或 Host 上报环境检查；apps 字段按平台合并。"""
+    device = authenticate_device(db, device_id, authorization)
+    patch = payload.model_dump(exclude_none=True)
+    update_device_environment(db, device, patch)
+    return environment_payload(device)
+
+
+@router.post("/jobs/{job_id}/start")
+def start_job(job_id: str, payload: DeviceActionBody,
+              authorization: str = Header(default=""),
+              db: Session = Depends(get_db)):
+    device = authenticate_device(db, payload.device_id, authorization)
+    job, reason = start_farm_job(db, device, job_id)
+    if not job:
+        status = 409 if reason in (
+            "platform_disabled", "lease_expired", "job_finished") else 400
+        return JSONResponse(status_code=status, content={
+            "detail": reason, "status": reason,
+        })
+    return {"ok": True, "job_id": job.id, "state": job.state,
+            "status": "start_requested"}
+
+
+@router.get("/jobs/{job_id}/status")
+def job_status(job_id: str, device_id: str,
+               authorization: str = Header(default=""),
+               db: Session = Depends(get_db)):
+    device = authenticate_device(db, device_id, authorization)
+    data = job_status_payload(db, device, job_id)
+    if not data:
+        return JSONResponse(status_code=404, content={"detail": "job_not_found"})
+    return data
+
+
+@router.post("/jobs/{job_id}/state")
+def set_job_state(job_id: str, payload: JobStateBody,
+                  authorization: str = Header(default=""),
+                  db: Session = Depends(get_db)):
+    """Host/Helper 回报 running/failed/captcha/needs_login 等状态。"""
+    device = authenticate_device(db, payload.device_id, authorization)
+    job, reason = update_farm_job_state(
+        db, device, job_id, payload.state,
+        error_code=payload.error_code, error_message=payload.error_message)
+    if not job:
+        return JSONResponse(status_code=400, content={"detail": reason})
+    return {"ok": True, "job_id": job.id, "state": job.state}
+
+
+@router.get("/devices/{device_id}/host-commands")
+def host_commands(device_id: str, authorization: str = Header(default=""),
+                  db: Session = Depends(get_db)):
+    """Host 轮询 start_requested 任务；返回平台 App 包名/超时/分享目标。"""
+    device = authenticate_device(db, device_id, authorization)
+    return host_commands_payload(db, device)

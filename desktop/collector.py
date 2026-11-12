@@ -256,7 +256,20 @@ DOMESTIC_DIRECT_BYPASS = ";".join((
     "tencent.com", "*.tencent.com", "qq.com", "*.qq.com",
 ))
 
-RISK_COOLDOWN_STEPS = (10 * 60, 60 * 60, 4 * 60 * 60)
+# 风控冷却阶梯：第 1 次 10 分钟、第 2 次 2 小时、连续第 3 次当天停止该平台。
+# -1 表示冷却到本地时间次日 0 点。
+RISK_COOLDOWN_STEPS = (10 * 60, 2 * 60 * 60, -1)
+
+
+def _seconds_until_tomorrow(now: float | None = None) -> int:
+    """距离本地时间次日 0 点的秒数（至少 60 秒）。"""
+    now = time.time() if now is None else now
+    local = time.localtime(now)
+    tomorrow = time.mktime((
+        local.tm_year, local.tm_mon, local.tm_mday + 1,
+        0, 0, 0, 0, 0, -1,
+    ))
+    return max(60, int(tomorrow - now))
 
 # 与 backend/app/collector_browser.py 保持一致的回答区兜底链
 ANSWER_FALLBACKS = [
@@ -602,6 +615,16 @@ class LocalCollector:
         self.last_stream_summary: list[dict] = []
         self._captcha_grace_used = False   # 每条提问只给一次人工过码窗口
         self._verified_logins: set[str] = set()
+        # 人工接管：由桌面引擎注入。签名见 _check_captcha 调用处；
+        # 返回 verified | paused | timeout，回调期间不得关闭 page/context/browser。
+        self.captcha_wait = None
+        self.verification_timeout_secs = 300.0
+        # 最近一次人工验证耗时：等待回答的总超时需要顺延，避免验证 5 分钟后
+        # 把本该完整的回答误判成超时截断。
+        self.last_verification_wait_secs = 0.0
+        self._current_phase = ""            # before_send | after_send_before_answer | ...
+        self._current_prompt_id = ""
+        self._current_query = ""
 
     # ---- 档案与登录态 ----
     def profile_dir(self, platform: str) -> str:
@@ -681,6 +704,8 @@ class LocalCollector:
             strikes = 0
         strikes = min(len(RISK_COOLDOWN_STEPS), max(1, strikes + 1))
         cooldown = RISK_COOLDOWN_STEPS[strikes - 1]
+        if cooldown < 0:
+            cooldown = _seconds_until_tomorrow(now)
         blocked_until = now + cooldown
         with open(self.risk_state_path(platform), "w", encoding="utf-8") as f:
             json.dump({
@@ -1072,6 +1097,10 @@ class LocalCollector:
         cfg = {**cfg, "chat_url": self.chat_url_for(cfg)}
         code = cfg["code"]
         name = cfg.get("name") or code
+        self._current_platform = code
+        self._current_phase = "before_send"
+        self._current_prompt_id = ""
+        self._current_query = ""
         target_url = cfg.get("chat_url") or ""
         self.profile_dir(code)
         deadline = time.time() + timeout
@@ -1204,6 +1233,10 @@ class LocalCollector:
         """
         code = (cfg.get("code") or "").strip()
         name = cfg.get("name") or code or "平台"
+        self._current_platform = code
+        self._current_phase = "before_send"
+        self._current_prompt_id = ""
+        self._current_query = ""
         target_url = self.chat_url_for(cfg)
         if not target_url:
             raise LoginExpiredError(f"开跑前校验失败：{name} 未配置对话页地址")
@@ -1242,7 +1275,8 @@ class LocalCollector:
                 pass
 
     # ---- 单条提问 ----
-    def ask(self, page, cfg: dict, text: str, first: bool = False, phase_cb=None) -> tuple[str, list[str]]:
+    def ask(self, page, cfg: dict, text: str, first: bool = False, phase_cb=None,
+            prompt_id: str = "") -> tuple[str, list[str]]:
         cfg = {**cfg, "chat_url": self.chat_url_for(cfg)}
         sel = self.selectors_for(cfg)
         self.last_complete = True
@@ -1257,8 +1291,11 @@ class LocalCollector:
         self.last_stream_summary = []
         self._current_platform = (cfg.get("code") or "").strip()
         self._current_query = text
+        self._current_prompt_id = prompt_id or ""
+        self._current_phase = "before_send"
         self._stream_diag_saved = False
         self._captcha_grace_used = False
+        self.last_verification_wait_secs = 0.0
         target_url = cfg.get("chat_url") or ""
         ready_timeout = int(cfg.get("ready_timeout") or 20)
         started = time.time()
@@ -1267,6 +1304,12 @@ class LocalCollector:
         def set_phase(name: str) -> None:
             nonlocal phase
             phase = name
+            self._current_phase = {
+                "typing": "before_send",
+                "waiting_answer": "waiting_answer",
+                "reporting": "before_share",
+                "gap": "before_send",
+            }.get(name, name)
             if phase_cb:
                 try:
                     phase_cb(name)
@@ -1313,13 +1356,25 @@ class LocalCollector:
             self._dismiss_transient_overlays(page, sel)
             input_ctx = self._fill_input(page, sel, text)
             time.sleep(random.uniform(0.8, 2.4))
+            # 发送前最后一检：验证码可能出现在填写之后。验证通过后按“发送前”
+            # 规则重新确认输入内容，再发送一次（不重复发送）。
+            self._check_captcha(page, "发送提问前", sel, phase="before_send")
+            try:
+                pending_text = self._read_input(
+                    input_ctx["locator"], input_ctx["editable"]).strip()
+            except Exception:  # noqa: BLE001
+                pending_text = ""
+            if pending_text != (text or "").strip():
+                input_ctx = self._fill_input(page, sel, text)
             self._send(page, sel, input_ctx=input_ctx,
                        code=(cfg.get("code") or "").strip())
             set_phase("waiting_answer")
+            self._current_phase = "after_send_before_answer"
             self._check_quota(page, "发送后")
             self._wait_answer(page, sel, int(cfg.get("timeout") or 120), snap, text,
                               capture=capture)
-            self._check_captcha(page, "抓取回答时", sel)
+            self._current_phase = "before_share"
+            self._check_captcha(page, "抓取回答时", sel, phase="before_share")
 
             answer = self._extract_answer(
                 page, sel, text, snap, capture=capture,
@@ -1727,10 +1782,56 @@ class LocalCollector:
                 return f"「{hit}」"
         return ""
 
-    def _check_captcha(self, page, where: str, sel: dict | None = None) -> None:
+    def _check_captcha(self, page, where: str, sel: dict | None = None,
+                       phase: str = "") -> None:
+        """检测验证码并按“暂停 → 真人验证 → 从当前阶段继续”处理。
+
+        引擎注入 captcha_wait 时，检测到验证码会阻塞等待用户处理：
+        - verified：原调用点直接返回，不关闭 page/context，不重复发送问题；
+        - paused / timeout：抛 CaptchaError，由引擎记录冷却并跳过该平台。
+        未注入回调时保留旧的固定 grace 等待逻辑（兼容独立运行/测试）。
+        """
         hit = self._captcha_hit(page)
         if not hit:
             return
+        verification_phase = phase or self._current_phase or "waiting_answer"
+        wait_cb = getattr(self, "captcha_wait", None)
+        if callable(wait_cb):
+            try:
+                timeout = float((sel or {}).get("verification_timeout_secs")
+                                or getattr(self, "verification_timeout_secs", 300) or 300)
+            except (TypeError, ValueError):
+                timeout = 300.0
+            try:
+                outcome = wait_cb(
+                    platform_code=self._current_platform or "",
+                    prompt_id=self._current_prompt_id or "",
+                    query=self._current_query or "",
+                    phase=verification_phase,
+                    reason=hit,
+                    page=page,
+                    sel=sel or {},
+                    timeout=timeout,
+                )
+            except Exception as exc:  # noqa: BLE001 接管接口异常按风控失败处理
+                raise CaptchaError(
+                    f"{where}检测到平台风控（{hit}），人工接管失败：{exc}"
+                ) from exc
+            if outcome == "verified":
+                self.log("人工验证已完成，从当前阶段继续采集")
+                return
+            reason_text = {
+                "paused": "用户已暂停该平台",
+                "stopped": "用户停止采集",
+            }.get(outcome, "人工验证窗口已超时")
+            err = CaptchaError(
+                f"{where}检测到平台风控（{hit}），{reason_text}"
+            )
+            try:
+                err.verification_outcome = outcome  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            raise err
         try:
             grace = float((sel or {}).get("captcha_grace_secs") or 0)
         except (TypeError, ValueError):
@@ -2264,7 +2365,19 @@ class LocalCollector:
             tick += 1
             if tick % 3 == 0:
                 self._check_login(page, sel)
-                self._check_captcha(page, "发送提问后", sel)
+                self._check_captcha(
+                    page, "发送提问后", sel,
+                    phase=("waiting_answer" if seen else "after_send_before_answer"),
+                )
+                try:
+                    extra = float(getattr(self, "last_verification_wait_secs", 0) or 0)
+                except (TypeError, ValueError):
+                    extra = 0.0
+                if extra > 0:
+                    self.last_verification_wait_secs = 0.0
+                    deadline += extra
+                    answer_start_deadline += extra
+                    self.log(f"人工验证耗时 {int(extra)} 秒，回答等待超时已顺延")
                 self._check_quota(page, "等待回答时")
             if capture is not None:
                 try:
@@ -2277,7 +2390,17 @@ class LocalCollector:
                     terminal_consumed = True
                     # 流结束前再确认一次风控/登录/额度，避免把验证码页当完成
                     self._check_login(page, sel)
-                    self._check_captcha(page, "抓取回答时", sel)
+                    self._check_captcha(page, "抓取回答时", sel,
+                                        phase="waiting_answer")
+                    try:
+                        extra = float(getattr(self, "last_verification_wait_secs", 0) or 0)
+                    except (TypeError, ValueError):
+                        extra = 0.0
+                    if extra > 0:
+                        self.last_verification_wait_secs = 0.0
+                        deadline += extra
+                        answer_start_deadline += extra
+                        self.log(f"人工验证耗时 {int(extra)} 秒，回答等待超时已顺延")
                     self._check_quota(page, "等待回答时")
                     self._consume_stream(capture, sel)
                     try:
@@ -2676,14 +2799,29 @@ class LocalCollector:
 
         分享操作限定在本轮最后一条 assistant 回答容器内；失败时返回空字符串，
         不影响正文和信源入库，元数据写入 last_share_capture 供服务端统计。
+        分享过程中触发验证码时：暂停采集等待真人验证，验证通过后重新执行一次
+        分享链接获取（不重新发送问题）。
         """
-        capturer = ShareUrlCapturer(
-            page, platform_code, sel, target_url,
-            log=self.log,
-            captcha_check=lambda: self._captcha_hit(page),
-            clipboard_read=lambda: self._clipboard_text(page),
-        )
-        result = capturer.capture()
+        result = None
+        for attempt in range(2):
+            self._current_phase = "sharing"
+            capturer = ShareUrlCapturer(
+                page, platform_code, sel, target_url,
+                log=self.log,
+                captcha_check=lambda: self._captcha_hit(page),
+                clipboard_read=lambda: self._clipboard_text(page),
+            )
+            result = capturer.capture()
+            if result.status == "captcha" and attempt == 0:
+                # 分享阶段的中转：人工验证后重试一次分享，正文和来源保持已抓取结果。
+                try:
+                    self._check_captcha(page, "获取分享链接时", sel,
+                                        phase="sharing")
+                except CaptchaError:
+                    self.last_share_capture = result.to_meta()
+                    raise
+                continue
+            break
         self.last_share_capture = result.to_meta()
         if result.errors:
             self.log("分享链接抓取：" + "；".join(result.errors[:3]))

@@ -49,6 +49,7 @@ _PUBLIC_PREFIXES = (
     "/api/audit",         # 后台接口，自带 guard 鉴权
     "/api/mcp",           # MCP 令牌鉴权
     "/api/collect-share",  # 分配采集公开分享链接
+    "/api/farm",          # Android Helper 设备令牌鉴权
 )
 
 # 不强制携带 brand_id 的接口（内部自行按 portal_brand_ids() 过滤）

@@ -126,9 +126,33 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("prompts", "category", "VARCHAR(20) DEFAULT ''"),
     ("prompts", "classification_id", "INT DEFAULT 0"),
     ("answer_records", "sentiment_score", "FLOAT NULL"),
+    # ---- Farm Helper（2026-11-11）：原始采集时间 + processing 租约 token ----
+    ("farm_share_events", "captured_at", "DATETIME NULL"),
+    ("farm_share_events", "processing_token", "VARCHAR(64) NULL"),
+    # ---- Farm Helper（2026-11-11）：同一 job 的 event 级互斥锁 ----
+    ("farm_jobs", "processing_event_id", "VARCHAR(32) NULL"),
+    ("farm_jobs", "processing_seq", "INT DEFAULT 0"),
+    # ---- Helper 扫码一键化（2026-11-12）：设备绑定/环境、任务启动状态 ----
+    ("farm_devices", "share_id", "VARCHAR(32) NULL"),
+    ("farm_devices", "batch_id", "VARCHAR(32) NULL"),
+    ("farm_devices", "model", "VARCHAR(120) DEFAULT ''"),
+    ("farm_devices", "android_version", "VARCHAR(32) DEFAULT ''"),
+    ("farm_devices", "battery", "INT NULL"),
+    ("farm_devices", "screen_on", "TINYINT(1) NULL"),
+    ("farm_devices", "network_group", "VARCHAR(64) DEFAULT ''"),
+    ("farm_devices", "remark", "VARCHAR(300) DEFAULT ''"),
+    ("farm_devices", "environment", "JSON NULL"),
+    ("farm_devices", "environment_at", "DATETIME NULL"),
+    ("farm_jobs", "start_requested_at", "DATETIME NULL"),
+    ("farm_jobs", "started_at", "DATETIME NULL"),
+    ("farm_jobs", "attempt_count", "INT DEFAULT 0"),
+    ("farm_jobs", "error_code", "VARCHAR(64) DEFAULT ''"),
+    ("farm_jobs", "error_message", "VARCHAR(500) DEFAULT ''"),
 ]
 
 INDEXES: list[tuple[str, str, str]] = [
+    ("farm_devices", "ix_farm_devices_share_id", "share_id"),
+    ("farm_devices", "ix_farm_devices_batch_id", "batch_id"),
     ("product_cards", "ix_product_cards_prompt_id", "prompt_id"),
     # 归属过滤常用：按管理员查自己名下的风格画像/素材/文章/回答
     ("style_profiles", "ix_style_profiles_owner", "owner_admin_id"),
@@ -219,11 +243,102 @@ def _migrate_brand_category_scope(conn) -> list[str]:
     return done
 
 
+def _migrate_farm_tables(conn) -> list[str]:
+    """Farm / Android Helper 新表（幂等：表已存在则跳过）。"""
+    from . import models as m
+
+    done: list[str] = []
+    existing = set(inspect(conn).get_table_names())
+    # 全新库还没建 prompts / collect_share_batches 时，farm_jobs 的 FK 无法创建；
+    # 交给紧随其后的 Base.metadata.create_all() 按依赖顺序建全部表。
+    if not {"prompts", "collect_share_batches"} <= existing:
+        return done
+    for table in (m.FarmDevice.__table__, m.FarmJob.__table__,
+                  m.FarmShareEvent.__table__, m.FarmEnrollmentCode.__table__):
+        if table.name in existing:
+            continue
+        table.create(bind=conn, checkfirst=True)
+        done.append(f"CREATE TABLE `{table.name}`")
+    return done
+
+
+FARM_JOB_UNIQUE_NAME = "uq_farm_jobs_batch_prompt_platform"
+
+
+def _migrate_farm_job_unique(conn) -> list[str]:
+    """farm_jobs UNIQUE(batch_id, prompt_id, platform_code)。
+
+    先检查 NULL/空值和重复 tuple；有冲突时只输出明确冲突并跳过
+    唯一索引，不删除/修改历史数据。MySQL/SQLite 均可重复执行。
+    """
+    done: list[str] = []
+    if "farm_jobs" not in set(inspect(conn).get_table_names()):
+        return done
+    cols = _existing_columns(conn, "farm_jobs")
+    if not {"batch_id", "prompt_id", "platform_code"} <= cols:
+        return done
+
+    conflicts: list[str] = []
+    dirty = conn.execute(text(
+        "SELECT id, batch_id, prompt_id, platform_code FROM farm_jobs "
+        "WHERE batch_id IS NULL OR batch_id = '' "
+        "OR prompt_id IS NULL OR prompt_id = '' "
+        "OR platform_code IS NULL OR platform_code = ''"
+    )).mappings().all()
+    if dirty:
+        conflicts.append(f"null_or_empty={len(dirty)} rows=" +
+                         str([dict(r) for r in dirty[:10]]))
+    dups = conn.execute(text(
+        "SELECT batch_id, prompt_id, platform_code, COUNT(*) AS cnt "
+        "FROM farm_jobs GROUP BY batch_id, prompt_id, platform_code "
+        "HAVING COUNT(*) > 1"
+    )).mappings().all()
+    if dups:
+        conflicts.append(f"duplicates={len(dups)} groups=" +
+                         str([dict(r) for r in dups[:10]]))
+    if conflicts:
+        message = "SKIP UNIQUE farm_jobs(batch_id,prompt_id,platform_code): " + \
+                  "; ".join(conflicts)
+        log.error("%s", message)
+        return [message]
+
+    unique_names = {
+        c.get("name") for c in inspect(conn).get_unique_constraints("farm_jobs")
+    }
+    has_unique = (FARM_JOB_UNIQUE_NAME in unique_names
+                  or FARM_JOB_UNIQUE_NAME in _existing_indexes(conn, "farm_jobs"))
+    if engine.dialect.name == "mysql":
+        col_info = {c["name"]: c for c in inspect(conn).get_columns("farm_jobs")}
+        for name, ddl in (
+            ("batch_id", "VARCHAR(32) NOT NULL"),
+            ("prompt_id", "VARCHAR(32) NOT NULL"),
+            ("platform_code", "VARCHAR(50) NOT NULL"),
+        ):
+            if col_info.get(name, {}).get("nullable", True):
+                sql = f"ALTER TABLE `farm_jobs` MODIFY COLUMN `{name}` {ddl}"
+                conn.execute(text(sql))
+                done.append(sql)
+        if not has_unique:
+            sql = (f"ALTER TABLE `farm_jobs` ADD UNIQUE INDEX "
+                   f"`{FARM_JOB_UNIQUE_NAME}` "
+                   f"(`batch_id`, `prompt_id`, `platform_code`)")
+            conn.execute(text(sql))
+            done.append(sql)
+    else:
+        if not has_unique:
+            sql = (f"CREATE UNIQUE INDEX IF NOT EXISTS `{FARM_JOB_UNIQUE_NAME}` "
+                   f"ON `farm_jobs` (`batch_id`, `prompt_id`, `platform_code`)")
+            conn.execute(text(sql))
+            done.append(sql)
+    return done
+
+
 def upgrade() -> list[str]:
     """执行迁移，返回实际执行的语句列表（用于日志/幂等验证）。"""
     done: list[str] = []
     added: set[tuple[str, str]] = set()
     with engine.begin() as conn:
+        done.extend(_migrate_farm_tables(conn))
         for table, column, ddl in COLUMNS:
             cols = _existing_columns(conn, table)
             if not cols:  # 表不存在，交给 create_all
@@ -265,6 +380,7 @@ def upgrade() -> list[str]:
             conn.execute(text(sql))
             done.append(sql)
         done.extend(_migrate_brand_category_scope(conn))
+        done.extend(_migrate_farm_job_unique(conn))
         for table, name, column in INDEXES:
             if name in _existing_indexes(conn, table):
                 continue

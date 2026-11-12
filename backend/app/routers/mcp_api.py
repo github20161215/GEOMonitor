@@ -28,6 +28,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -36,6 +37,7 @@ from sqlalchemy.orm import Session
 
 from .. import collector
 from .. import models as m
+from ..collect_batch import should_replace_citations
 from ..database import get_db
 from .. import vs_standard as vs
 from ..timeutil import now_cn
@@ -1424,6 +1426,24 @@ def update_record_judgement(answer_id: str, payload: RecordJudgementIn,
         return {"ok": True, "record": d}
 
 
+_PLATFORM_URL_TOKENS = (
+    ("doubao", "doubao.com"), ("deepseek", "deepseek.com"),
+    ("kimi", "kimi.com"), ("kimi", "moonshot.cn"),
+    ("qwen", "qianwen.com"), ("qwen", "qianwen.my.cn"),
+    ("qwen", "qwen.ai"), ("qwen", "tongyi.com"),
+    ("yuanbao", "yuanbao.tencent.com"), ("yuanbao", "yb.tencent.com"),
+)
+
+
+def _platform_from_url(url: str) -> str:
+    """按分享链接域名推断平台代码；识别不了返回空串。"""
+    host = (urlparse(url).hostname or "").lower()
+    for code, token in _PLATFORM_URL_TOKENS:
+        if host == token or host.endswith("." + token):
+            return code
+    return ""
+
+
 @mcp_router.post("/records/share-collect")
 def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_auth)):
     """从公开分享页采集问答与信源、截整页图，并更新已有记录或新建记录。
@@ -1435,19 +1455,6 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
     - share_url + prompt_id 模式：新建记录；相同品牌和分享链接已存在时复用原记录。
     """
     ctx.ensure("records")
-    from urllib.parse import urlparse
-
-    def platform_from_url(url: str) -> str:
-        host = (urlparse(url).hostname or "").lower()
-        for code, token in (
-            ("doubao", "doubao.com"), ("deepseek", "deepseek.com"),
-            ("kimi", "kimi.com"), ("qwen", "qianwen.com"),
-            ("qwen", "qianwen.my.cn"), ("yuanbao", "yuanbao.tencent.com"),
-            ("yuanbao", "yb.tencent.com"),
-        ):
-            if host == token or host.endswith("." + token):
-                return code
-        return ""
 
     with _traced(ctx, "record_share_collect", "records", "share_collect",
                  {"answer_id": payload.answer_id, "prompt_id": payload.prompt_id,
@@ -1497,7 +1504,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             if rec:
                 mode = "existing_share_url"
 
-        inferred_platform = platform_from_url(url)
+        inferred_platform = _platform_from_url(url)
         explicit_platform = payload.platform_code.strip()
         if explicit_platform in ("manual", "share"):
             explicit_platform = ""
@@ -1527,8 +1534,16 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             raise HTTPException(429, "该分享链接已有采集任务在执行，请稍后重试")
         tmp_name = f"share_collect_{uuid.uuid4().hex}.png"
         tmp_shot = SHOT_DIR / tmp_name
+        diagnostics_tag = ""
+        if (platform_code or "") == "qwen":
+            diagnostics_tag = (
+                rec.id if rec else (payload.answer_id or f"share-{uuid.uuid4().hex[:8]}")
+            )
         try:
-            shot = share_shot_capture(url, tmp_shot)
+            shot = share_shot_capture(
+                url, tmp_shot, platform_code=platform_code or "",
+                diagnostics_tag=diagnostics_tag,
+            )
         except Exception:
             tmp_shot.unlink(missing_ok=True)
             raise
@@ -1545,22 +1560,45 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             ctx.db.query(m.Citation).filter(m.Citation.answer_id == rec.id).count()
             if rec else 0
         )
+        # 截图服务已做解析/解中转/过滤/去重；这里再做一次与全站一致的归一化兜底。
+        citation_items = shot.get("citations") or []
+        if not citation_items:
+            # 兼容截图服务的异常分支：只有旧 links 时仍按原逻辑处理
+            citation_items = [{"url": u, "title": ""} for u in (shot.get("links") or [])]
         citations = []
         seen = set()
         share_host = (urlparse(url).hostname or "").lower()
-        for link in shot.get("links") or []:
-            raw_link = str(link or "").strip()
+        for item in citation_items[:200]:
+            raw_link = str((item or {}).get("url") or "").strip()
             key, host = collector.normalize_citation_url(
                 raw_link, own_host=share_host, platform_code=platform_code)
             # 分享页自身 URL 不进入 citations（own_host 已过滤同域，这里再显式兜底）
             if not key or raw_link == url or key in seen:
                 continue
             seen.add(key)
+            title = str((item or {}).get("title") or "").strip()
+            if not title or title.startswith(("http://", "https://")):
+                title = host
             citations.append(collector.Citation(
-                domain=host[:200], url=key[:1000], title=host[:500]))
+                domain=host[:200], url=key[:1000], title=title[:500]))
             # 分享页采集保留全部去重信源；全局 MAX_CITATIONS 仅用于普通采集通道。
             if len(citations) >= 200:
                 break
+
+        citation_expected_count = shot.get("citation_expected_count")
+        citation_extracted_count = len(citations)
+        citation_status = shot.get("citation_status") or (
+            "complete" if citations else "empty")
+        citation_warning = shot.get("citation_warning") or ""
+        # 截图服务异常分支只回传 links 时，按实际提取结果修正 empty。
+        if citation_status == "empty" and citations:
+            citation_status, citation_warning = "complete", ""
+        if citation_status not in ("complete", "empty"):
+            log.warning(
+                "分享页信源提取不完整 url=%s status=%s expected=%s extracted=%s",
+                url, citation_status, citation_expected_count,
+                citation_extracted_count,
+            )
 
         citations_replaced = False
         share_capture_meta = {
@@ -1570,6 +1608,10 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             "adapter": platform_code or "share",
             "share_id": "",
             "errors": [],
+            "citation_status": citation_status,
+            "citation_expected_count": citation_expected_count,
+            "citation_extracted_count": citation_extracted_count,
+            "citation_extra_count": int(shot.get("citation_extra_count") or 0),
         }
         if rec is None:
             raw = collector.RawAnswer(
@@ -1597,7 +1639,7 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
                 "share_capture": share_capture_meta,
             }
             # 信源只做增量升级：只有新提取数量更多时才整体替换，避免少量结果覆盖原列表。
-            if len(citations) > stored_citation_count:
+            if should_replace_citations(len(citations), stored_citation_count):
                 ctx.db.query(m.Citation).filter(m.Citation.answer_id == rec.id).delete()
                 for c in citations:
                     ctx.db.add(m.Citation(
@@ -1637,6 +1679,12 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
                 len(citations) if citations_replaced else stored_citation_count
             ),
             "citations_replaced": citations_replaced,
+            "citation_expected_count": citation_expected_count,
+            "citation_extracted_count": citation_extracted_count,
+            "citation_extra_count": int(shot.get("citation_extra_count") or 0),
+            "citation_status": citation_status,
+            "citation_warning": citation_warning,
+            "citation_diagnostics": shot.get("diagnostics_dir") or "",
             "is_complete": bool(rec.is_complete),
             "screenshot_ok": screenshot_ok,
             "source_toggle_clicked": bool(shot.get("source_toggle_clicked")),

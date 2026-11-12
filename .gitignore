@@ -14,6 +14,7 @@ backend/.env.*
 # Runtime data and logs
 data/
 backend/data/
+data/farm_device_token.txt
 backend/*.log
 *.log
 *.pid
@@ -26,6 +27,10 @@ backend/*.log
 desktop/build/
 desktop/dist/
 desktop/_*/
+android/helper/.gradle/
+android/helper/build/
+android/helper/app/build/
+android/helper/local.properties
 *.exe
 *.pkg
 *.spec.bak
@@ -59,6 +64,14 @@ tasks.md
 
 # One-off tests, probes and generated reports
 scripts/test_*.py
+# 正式回归测试：必须纳入版本管理（只忽略一次性探针/临时产物）
+!scripts/test_qwen_share_citations.py
+!scripts/test_share_citations_platforms.py
+!scripts/test_desktop_verification.py
+!scripts/test_desktop_verification_ui.py
+!scripts/test_desktop_verification_sync.py
+!scripts/test_verification_shot_upload.py
+!scripts/test_verification_shot_http.py
 scripts/probe_*.py
 scripts/verify_share_url_public.py
 _acc_*.py

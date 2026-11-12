@@ -112,6 +112,21 @@ class AppHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             self._send_json(self.engine.state())
             return
+        if path == "/api/verification/screenshot":
+            shot = self.engine.verification_screenshot_path()
+            if shot:
+                ctype = mimetypes.guess_type(shot)[0] or "image/png"
+                with open(shot, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self._send_json({"detail": "没有验证码截图"}, 404)
+            return
         name = "index.html" if path in ("", "/") else path.lstrip("/")
         if self._send_file(name):
             return
@@ -120,6 +135,7 @@ class AppHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         path = urlparse(self.path).path
         body = self._read_json()
+        result = {"ok": True}
         try:
             if path == "/api/connect":
                 self.engine.connect(str(body.get("link") or ""))
@@ -135,6 +151,14 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.engine.start_collect()
             elif path == "/api/stop":
                 self.engine.stop()
+            elif path == "/api/verification/focus":
+                result = self.engine.verification_focus()
+            elif path == "/api/verification/check":
+                result = self.engine.verification_check()
+            elif path == "/api/verification/pause":
+                result = self.engine.verification_pause()
+            elif path == "/api/notification/repeat":
+                result = self.engine.notification_repeat()
             elif path == "/api/quit":
                 self.quit_event.set()
             else:
@@ -143,7 +167,7 @@ class AppHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._send_json({"detail": str(exc)}, 400)
             return
-        self._send_json({"ok": True})
+        self._send_json(result if isinstance(result, dict) else {"ok": True})
 
 
 def find_browser() -> str | None:

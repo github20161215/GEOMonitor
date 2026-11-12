@@ -14,12 +14,12 @@ import re
 import shutil
 import threading
 import secrets
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func
@@ -29,15 +29,29 @@ from app.timeutil import now_cn
 
 from .. import answer_quality
 from .. import collector
-from .. import failures as failures_svc
 from .. import models as m
 from ..batch_lifecycle import (
     release_previous_day_ai_batches,
     release_previous_day_assignment_batches,
     start_of_today,
 )
+from ..collect_batch import (
+    ACTIVE_BATCH_STATUSES,
+    citations_from_links as _citations_from_links,
+    reconcile_batch_completion as _reconcile_core,
+    required_platforms,
+    sync_prompt_platform_results,
+)
 from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..database import get_db, SessionLocal
+from ..farm_service import (
+    FARM_PLATFORM_RULES,
+    batch_farm_progress as _farm_batch_progress,
+    create_enrollment_code as _farm_create_enrollment_code,
+    ensure_farm_jobs_for_batch as _farm_ensure_jobs,
+    environment_payload as _farm_environment_payload,
+    get_active_job as _farm_get_active_job,
+)
 from .auth_admin import guard, get_current_admin
 
 router = APIRouter(prefix="/api/collect-share", tags=["collect-share"])
@@ -46,7 +60,11 @@ admin_router = APIRouter(prefix="/api/admin", dependencies=[Depends(guard)], tag
 BATCH_SIZE = 3          # 每人每批分配的提问数
 MIN_SHARE = 1           # 创建分享要求的最少勾选数（1 条即可）
 COOLDOWN = timedelta(minutes=10)   # 风控中止后的重试冷却时间
-ACTIVE_BATCH_STATUSES = ("assigned", "running", "incomplete", "failed")
+
+# 人工验证码截图：按 share/batch/fingerprint/平台/问题 分目录保存，默认保留 7 天。
+VERIFICATION_SHOT_ROOT = Path(__file__).resolve().parents[2] / "data" / "verification_shots"
+VERIFICATION_SHOT_MAX_BYTES = 5 * 1024 * 1024
+VERIFICATION_SHOT_RETENTION_SECS = 7 * 24 * 60 * 60
 
 # 进行中的采集线程：batch_id -> None（仅用于防止同批重复启动）
 _RUNNING: set[str] = set()
@@ -98,61 +116,22 @@ def _batch_row(b: m.CollectShareBatch, prompts: dict[str, str] | None = None) ->
     }
 
 
+def _reconcile_batch_completion(
+    db: Session, share: m.CollectShare, batch: m.CollectShareBatch,
+) -> bool:
+    """兼容原调用面：可见平台走本模块的 _required_platforms（可被测试/调用方替换）。"""
+    return _reconcile_core(
+        db, share, batch,
+        required_fn=lambda: _required_platforms(db, share, batch.prompt_ids or []),
+    )
+
+
 def _success_ids(batch: m.CollectShareBatch) -> set[str]:
     prompt_ids = set(batch.prompt_ids or [])
     if batch.status == "done":
         return prompt_ids
     results = batch.prompt_results or {}
     return {pid for pid in prompt_ids if results.get(pid) == "success"}
-
-
-def _reconcile_batch_completion(
-    db: Session, share: m.CollectShare, batch: m.CollectShareBatch,
-) -> bool:
-    """按当前启用平台范围重新结算未完成批次。
-
-    平台从品牌/提问配置中移除后，不应继续因为该平台的历史失败而锁住 query。
-    """
-    if not batch or batch.status not in ACTIVE_BATCH_STATUSES:
-        return False
-    from ..collector import successful_platforms, resolve_prompt_platforms
-
-    brand = db.get(m.Brand, share.brand_id)
-    prompt_ids = list(batch.prompt_ids or [])
-    prompts = {
-        p.id: p
-        for p in db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()
-    }
-    visible = {p["code"] for p in _required_platforms(db, share, prompt_ids)}
-    # 只认本批次创建之后产生的成功回答：历史采集不算完成
-    # （否则隔天新建分享会被历史数据瞬间判成「已完成」，小部件领不到任何任务）
-    done_map = successful_platforms(db, share.brand_id, prompt_ids,
-                                    since=batch.created_at)
-    results = dict(batch.prompt_results or {})
-    changed = False
-    for pid in prompt_ids:
-        prompt = prompts.get(pid)
-        if not prompt or not brand:
-            continue
-        allowed = [
-            code for code in resolve_prompt_platforms(db, brand, prompt)
-            if code in visible
-        ]
-        if allowed and set(allowed) <= done_map.get(pid, set()):
-            if results.get(pid) != "success":
-                results[pid] = "success"
-                changed = True
-    if changed:
-        batch.prompt_results = results
-    if prompt_ids and all(results.get(pid) == "success" for pid in prompt_ids):
-        batch.status = "done"
-        batch.done_at = now_cn()
-        batch.log = (batch.log or [])[-200:] + [
-            f"[{now_cn().strftime('%H:%M:%S')}] "
-            "按当前启用平台重新结算：所有 query 均已成功，分配数据已释放"
-        ]
-        changed = True
-    return changed
 
 
 def _prompt_result(stats: dict | None) -> str:
@@ -255,6 +234,12 @@ def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
         created_at=now_cn(),
     )
     db.add(locked_batch)
+    db.flush()
+    # 一键化：分享创建即生成 每条 query × 有效平台 的 FarmJob（平台不一致不生成）。
+    try:
+        _farm_ensure_jobs(db, locked_batch, x)
+    except Exception as exc:  # noqa: BLE001 任务生成失败不阻断分享创建
+        log.warning("创建 FarmJob 失败 share=%s: %s", x.id, exc)
     admin = get_current_admin()
     if replaced_unclaimed:
         db.add(m.AuditLog(
@@ -335,6 +320,7 @@ def list_shares(brand_id: str | None = None, db: Session = Depends(get_db)):
                     "status": b.status,
                     "prompt_ids": b.prompt_ids or [],
                     "prompt_results": b.prompt_results or {},
+                    "verification": _verification_payload(b, s),
                     "success": len(_success_ids(b)),
                     "created_at": b.created_at.isoformat() if b.created_at else None,
                     "done_at": b.done_at.isoformat() if b.done_at else None,
@@ -515,6 +501,135 @@ def _active_batch(db: Session, share_id: str, fp: str) -> Optional[m.CollectShar
             .first())
 
 
+@router.get("/{token}/android/status")
+def android_status(token: str, request: Request, db: Session = Depends(get_db)):
+    """collect 页面「安卓 App 采集」Tab：返回本分享的绑定/环境/任务状态。"""
+    s = _get_share(db, token)
+    batch = (
+        db.query(m.CollectShareBatch)
+        .filter(m.CollectShareBatch.share_id == s.id)
+        .order_by(m.CollectShareBatch.created_at.asc())
+        .first()
+    )
+    if batch:
+        try:
+            _farm_ensure_jobs(db, batch, s)
+        except Exception as exc:  # noqa: BLE001 状态页不阻断
+            log.warning("android status 补建 FarmJob 失败: %s", exc)
+    device = (
+        db.query(m.FarmDevice)
+        .filter(m.FarmDevice.share_id == s.id,
+                m.FarmDevice.status == "active")
+        .order_by(m.FarmDevice.last_seen.desc())
+        .first()
+    )
+    base = str(request.base_url).rstrip("/")
+    collect_url = f"{base}/app/collect.html?token={token}"
+    progress = ({"completed": 0, "total": 0} if not batch
+                else _farm_batch_progress(db, batch.id))
+    if not device:
+        return {
+            "status": "WAITING_ENROLLMENT", "online": False,
+            "share": {"id": s.id, "note": s.note or ""},
+            "batch": ({"id": batch.id, "progress": progress} if batch else None),
+            "device": None, "environment": None, "current_job": None,
+            "logs": [], "collect_url": collect_url,
+        }
+    online = bool(device.last_seen and
+                  (now_cn() - device.last_seen).total_seconds() < 90)
+    current = None
+    job = _farm_get_active_job(db, device.id)
+    platform_code = job.platform_code if job else ""
+    if not platform_code and batch:
+        first_job = (db.query(m.FarmJob)
+                     .filter(m.FarmJob.batch_id == batch.id)
+                     .order_by(m.FarmJob.created_at.asc()).first())
+        platform_code = first_job.platform_code if first_job else ""
+    env = _farm_environment_payload(device, platform_code=platform_code)
+    if job:
+        prompt = db.get(m.Prompt, job.prompt_id)
+        current = {
+            "job_id": job.id, "prompt_id": job.prompt_id,
+            "query_str": prompt.query_str if prompt else "",
+            "platform_code": job.platform_code,
+            "platform_name": (FARM_PLATFORM_RULES.get(job.platform_code) or {})
+            .get("platform_name") or job.platform_code,
+            "state": job.state, "started_at": (
+                job.started_at.isoformat() if job.started_at else None),
+            "error_code": job.error_code or "",
+            "error_message": job.error_message or "",
+        }
+    env_status = env.get("status") or ("ENROLLED" if online else "HOST_OFFLINE")
+    if not online:
+        env_status = "HOST_OFFLINE"
+    elif progress["total"] and progress["completed"] >= progress["total"]:
+        env_status = "COMPLETED"
+    return {
+        "status": env_status,
+        "online": online,
+        "share": {"id": s.id, "note": s.note or ""},
+        "batch": ({"id": batch.id, "progress": progress} if batch else None),
+        "device": env,
+        "environment": env,
+        "current_job": current,
+        "logs": env.get("logs") or [],
+        "collect_url": collect_url,
+    }
+
+
+@router.post("/{token}/android/enrollment-code")
+def android_enrollment_code(token: str, request: Request,
+                            db: Session = Depends(get_db)):
+    """生成 5 分钟一次性绑定码和二维码（绑定当前 share/batch）。"""
+    s = _get_share(db, token)
+    batch = (
+        db.query(m.CollectShareBatch)
+        .filter(m.CollectShareBatch.share_id == s.id)
+        .order_by(m.CollectShareBatch.created_at.asc())
+        .first()
+    )
+    if not batch:
+        raise HTTPException(400, "该分享还没有批次，无法生成绑定码")
+    try:
+        _farm_ensure_jobs(db, batch, s)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("生成绑定码前补建 FarmJob 失败: %s", exc)
+    # 同一分享只保留最新一个活动绑定码，避免旧码长期可用。
+    db.query(m.FarmEnrollmentCode).filter(
+        m.FarmEnrollmentCode.share_id == s.id,
+        m.FarmEnrollmentCode.status == "active",
+    ).update({"status": "revoked"}, synchronize_session=False)
+    db.commit()
+    code, row = _farm_create_enrollment_code(
+        db, s, batch, created_by="collect-page")
+    from urllib.parse import quote
+    enroll_url = (
+        f"{str(request.base_url).rstrip('/')}/app/helper-enroll"
+        f"?code={quote(code)}"
+    )
+    qr_png = ""
+    try:
+        import base64
+        import io
+
+        import qrcode
+        image = qrcode.make(enroll_url)
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        qr_png = "data:image/png;base64," + base64.b64encode(
+            buf.getvalue()).decode("ascii")
+    except Exception as exc:  # noqa: BLE001 无 qrcode 时仍返回链接
+        log.warning("生成绑定二维码失败: %s", exc)
+    return {
+        "ok": True,
+        "enrollment_url": enroll_url,
+        "qr_png": qr_png,
+        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+        "batch_id": batch.id,
+        "job_total": _farm_batch_progress(db, batch.id)["total"],
+    }
+
+
 @router.get("/capabilities")
 def share_capabilities():
     """公开能力探测：网页版工作台据此决定是否展示「继续用网页版」。
@@ -683,27 +798,6 @@ class DesktopPromptResult(BaseModel):
     platforms: list[DesktopPlatformResult] = []
 
 
-def _citations_from_links(links: list[str], chat_url: str,
-                          platform_code: str = "") -> list:
-    """把本机回传的外链归一成 Citation；平台自身域名不算引用信源。
-
-    按完整 URL 去重，同域名下的不同文章全部保留；最多 200 条。
-    """
-    own = (urlparse(chat_url or "").hostname or "").lower()
-    seen: set[str] = set()
-    out = []
-    for url in (links or [])[:400]:
-        key, host = collector.normalize_citation_url(
-            url, own_host=own, platform_code=platform_code)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        out.append(collector.Citation(domain=host, url=key, title=host))
-        if len(out) >= collector.MAX_CITATIONS:
-            break
-    return out
-
-
 @router.post("/{token}/desktop/result")
 def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depends(get_db)):
     """桌面组件回传一条提问在各平台的采集结果：服务端统一解析品牌提及并入库。"""
@@ -799,34 +893,19 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
                 "error": (pr.error or "未抓到回答")[:500],
             }
 
-    if any(kind == "failed" for _, kind, _ in failures):
-        prompt_status = "failed"
-    elif failures:
-        prompt_status = "skipped"
-    elif allowed and allowed <= successes:
-        prompt_status = "success"
-    else:
-        prompt_status = "failed"
-
-    results = dict(batch.prompt_results or {})
-    results[payload.prompt_id] = prompt_status
-    batch.prompt_results = results
-    platform_results = dict(batch.platform_results or {})
-    prompt_platforms = dict(platform_results.get(payload.prompt_id) or {})
-    prompt_platforms.update(reported_statuses)
-    platform_results[payload.prompt_id] = prompt_platforms
-    batch.platform_results = platform_results
+    prompt_status = sync_prompt_platform_results(
+        db, batch, payload.prompt_id,
+        reported_statuses=reported_statuses,
+        allowed=allowed,
+        successes=successes,
+        failures=failures,
+    )
     line = (
         f"[{now_cn().strftime('%H:%M:%S')}] 提问 {payload.prompt_id[-8:]}："
         f"{prompt_status}（成功平台 {len(successes)} 个"
         + (f"，失败 {len(failures)} 个" if failures else "") + "）"
     )
     batch.log = (batch.log or [])[-200:] + [line]
-
-    for code, kind, err in failures:
-        cat = failures_svc.classify(err)
-        if cat in failures_svc.HARD_STOP:
-            failures_svc.record_issue(db, brand, code, cat, err)
 
     db.commit()
 
@@ -900,6 +979,305 @@ def desktop_log(token: str, payload: DesktopLogBody, db: Session = Depends(get_d
     return {"ok": True, "count": len(lines)}
 
 
+class DesktopVerificationBody(BaseModel):
+    fp: str
+    verification: dict = {}
+
+
+_VERIFICATION_FIELDS = {
+    "status", "verification_platform", "verification_platform_name",
+    "verification_prompt_id", "verification_query", "verification_type",
+    "verification_reason", "verification_phase", "verification_started_at",
+    "verification_deadline_at", "verification_remaining_secs",
+    "verification_screenshot", "verification_attempt",
+    "verification_browser_open", "verification_check_failed",
+    "verification_check_message", "verification_result", "resolved_at",
+}
+
+
+@router.post("/{token}/desktop/verification")
+def desktop_verification(token: str, payload: DesktopVerificationBody,
+                         db: Session = Depends(get_db)):
+    """桌面端同步人工验证状态；只接收白名单字段，不接收正文/Cookie/账号。
+
+    状态存进批次 platform_results 的保留键 __verification__，不新增数据库列；
+    后台「分配采集 · 统计」据此展示「等待人工验证」。
+    """
+    fp = _norm_fp(payload.fp)
+    s = _get_share(db, token)
+    batch = _active_batch(db, s.id, fp)
+    if not batch:
+        return {"ok": False}
+    verification = dict(payload.verification or {})
+    platform_results = dict(batch.platform_results or {})
+    clean: dict = {}
+    for key in _VERIFICATION_FIELDS:
+        if key in verification and verification[key] is not None:
+            value = verification[key]
+            if isinstance(value, (int, float, bool)):
+                clean[key] = value
+            else:
+                clean[key] = str(value)[:500]
+    if clean:
+        # 合并而不是整体替换：保留服务端上传的截图路径/上传时间。
+        merged = dict(platform_results.get("__verification__") or {})
+        if (clean.get("status") == "needs_verification"
+                and merged.get("verification_started_at")
+                != clean.get("verification_started_at")):
+            # 新的一次验证：旧截图仍在磁盘供审计，但不再作为本次验证的预览图。
+            for _key in ("verification_screenshot_server",
+                         "verification_screenshot_uploaded_at",
+                         "verification_screenshot_attempt",
+                         "verification_screenshot_started_at"):
+                merged.pop(_key, None)
+        merged.update(clean)
+        platform_results["__verification__"] = merged
+        status = clean.get("status") or "needs_verification"
+        if status == "resolved":
+            line = (f"[{now_cn().strftime('%H:%M:%S')}] 人工验证已结束："
+                    f"{clean.get('verification_result') or 'unknown'}")
+        else:
+            line = (
+                f"[{now_cn().strftime('%H:%M:%S')}] 检测到人工验证"
+                f"（{clean.get('verification_platform_name') or clean.get('verification_platform') or '平台'} · "
+                f"{clean.get('verification_type') or 'verification'}）：采集已暂停，等待真人处理"
+            )
+        batch.log = (batch.log or [])[-200:] + [line]
+    else:
+        platform_results.pop("__verification__", None)
+    batch.platform_results = platform_results
+    db.commit()
+    return {"ok": True}
+
+
+# ---- 验证码截图上传/预览：服务端生成文件名，桌面端只传二进制 ----
+def _safe_segment(value, default: str = "na", limit: int = 80) -> str:
+    text = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(value or "")).strip("._-")
+    return (text or default)[:limit]
+
+
+def _verification_shot_dir(share_id: str, batch_id: str, fp: str,
+                           platform: str, prompt_id: str) -> Path:
+    return (VERIFICATION_SHOT_ROOT
+            / _safe_segment(share_id)
+            / _safe_segment(batch_id)
+            / _safe_segment(fp, limit=32)
+            / _safe_segment(platform, default="platform")
+            / _safe_segment(prompt_id, default="prompt"))
+
+
+def _image_suffix(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    return ""
+
+
+def _media_type_for(path: Path) -> str:
+    return "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+
+
+def _int_or(value, default: int = 1) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _shot_from_meta(ver: dict) -> Path | None:
+    """只返回“当前 attempt”的截图；旧 attempt/无当前元数据一律不展示。"""
+    if not ver:
+        return None
+    rel = str(ver.get("verification_screenshot_server") or "").strip()
+    if not rel:
+        return None
+    current_attempt = _int_or(ver.get("verification_attempt"), 1)
+    # 兼容旧数据：没有 screenshot_attempt 视为 attempt 1。
+    saved_attempt = _int_or(ver.get("verification_screenshot_attempt"), 1)
+    if saved_attempt != current_attempt:
+        return None
+    current_started = str(ver.get("verification_started_at") or "")
+    saved_started = str(ver.get("verification_screenshot_started_at") or "")
+    if saved_started and current_started and saved_started != current_started:
+        return None
+    try:
+        root = VERIFICATION_SHOT_ROOT.resolve()
+        path = (root / rel).resolve()
+        path.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return path if path.is_file() else None
+
+
+def _cleanup_verification_shots(share_id: str) -> int:
+    """删除超过保留期的截图，避免磁盘无限增长；默认 7 天。"""
+    root = VERIFICATION_SHOT_ROOT / _safe_segment(share_id)
+    if not root.exists():
+        return 0
+    cutoff = time.time() - VERIFICATION_SHOT_RETENTION_SECS
+    removed = 0
+    for path in root.rglob("*"):
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    for folder in sorted((p for p in root.rglob("*") if p.is_dir()),
+                         key=lambda p: len(p.parts), reverse=True):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
+def _verification_payload(batch: m.CollectShareBatch,
+                          share: m.CollectShare) -> dict:
+    """批次验证状态 + 后台可预览/下载的服务端截图地址。"""
+    ver = dict((batch.platform_results or {}).get("__verification__") or {})
+    if not ver:
+        return {}
+    # 只按当前 attempt 的元数据返回；不再回退到 batch 下最新文件。
+    path = _shot_from_meta(ver)
+    if path is not None:
+        base = (f"/api/admin/collect-assign/batches/{batch.id}"
+                f"/verification-shot?brand_id={share.brand_id}")
+        ver["shot_url"] = base
+        ver["shot_download_url"] = base + "&download=1"
+    return ver
+
+
+@router.post("/{token}/desktop/verification-shot")
+async def desktop_verification_shot(token: str, request: Request, fp: str,
+                                    platform: str = "", prompt_id: str = "",
+                                    attempt: int = 0, started_at: str = "",
+                                    db: Session = Depends(get_db)):
+    """桌面端上传验证码截图（PNG/JPEG，≤5MB）。
+
+    身份沿用分配采集 token + 设备指纹；文件名由服务端生成，客户端不能传路径。
+    截图按 share/batch/fingerprint/平台/问题 分目录保存，文件名带 attempt，
+    并与 verification_started_at 绑定；旧 attempt 不会作为当前截图展示。
+    默认保留 7 天。
+    """
+    fp_norm = _norm_fp(fp)
+    s = _get_share(db, token)
+    batch = _active_batch(db, s.id, fp_norm)
+    if not batch:
+        raise HTTPException(404, "没有进行中的批次")
+    # 上传必须绑定当前人工验证状态，防止任意活动批次被替换截图。
+    verification = ((batch.platform_results or {}).get("__verification__") or {})
+    status = verification.get("status") or ""
+    if status not in ("needs_verification", "waiting_verification_resume",
+                      "manual_paused"):
+        raise HTTPException(409, "no_active_verification")
+    if (platform or "") != (verification.get("verification_platform") or ""):
+        raise HTTPException(409, "verification_platform_mismatch")
+    if (prompt_id or "") != (verification.get("verification_prompt_id") or ""):
+        raise HTTPException(409, "verification_prompt_mismatch")
+    if prompt_id and prompt_id not in (batch.prompt_ids or []):
+        raise HTTPException(400, "提问不在本批任务里")
+    current_attempt = _int_or(verification.get("verification_attempt"), 1)
+    current_started = str(verification.get("verification_started_at") or "")
+    if attempt and int(attempt) != current_attempt:
+        raise HTTPException(409, "verification_attempt_mismatch")
+    if started_at and current_started and started_at != current_started:
+        raise HTTPException(409, "verification_started_at_mismatch")
+    try:
+        declared_size = int(request.headers.get("content-length") or 0)
+    except (TypeError, ValueError):
+        declared_size = 0
+    if declared_size > VERIFICATION_SHOT_MAX_BYTES:
+        raise HTTPException(413, "验证码截图超过 5MB")
+    # 流式读取并限制总大小，避免 chunked/无 content-length 的超大请求占满内存。
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > VERIFICATION_SHOT_MAX_BYTES:
+            raise HTTPException(413, "验证码截图超过 5MB")
+        chunks.append(chunk)
+    body = b"".join(chunks)
+    if len(body) > VERIFICATION_SHOT_MAX_BYTES:
+        raise HTTPException(413, "验证码截图超过 5MB")
+    suffix = _image_suffix(body)
+    if not suffix:
+        raise HTTPException(415, "仅支持 PNG/JPEG 格式的验证码截图")
+    folder = _verification_shot_dir(
+        s.id, batch.id, fp_norm, platform, prompt_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    filename = (
+        f"{time.strftime('%Y%m%d-%H%M%S')}-attempt-{current_attempt}"
+        f"-{secrets.token_hex(4)}{suffix}"
+    )
+    final_path = folder / filename
+    tmp_path = folder / f"{filename}.tmp"
+    tmp_path.write_bytes(body)
+    os.replace(tmp_path, final_path)
+    rel = final_path.relative_to(VERIFICATION_SHOT_ROOT).as_posix()
+    platform_results = dict(batch.platform_results or {})
+    ver = dict(platform_results.get("__verification__") or {})
+    ver["verification_screenshot_server"] = rel
+    ver["verification_screenshot_uploaded_at"] = now_cn().isoformat()
+    ver["verification_screenshot_attempt"] = current_attempt
+    ver["verification_screenshot_started_at"] = current_started
+    platform_results["__verification__"] = ver
+    batch.platform_results = platform_results
+    batch.log = (batch.log or [])[-200:] + [
+        f"[{now_cn().strftime('%H:%M:%S')}] 已收到验证码截图："
+        f"{platform or '平台'} · {prompt_id[-8:] if prompt_id else '-'}"
+    ]
+    db.commit()
+    _cleanup_verification_shots(s.id)
+    return {"ok": True, "bytes": len(body), "filename": filename,
+            "attempt": current_attempt,
+            "url": f"/api/collect-share/{token}/desktop/verification-shot?fp={fp_norm}"}
+
+
+@router.get("/{token}/desktop/verification-shot")
+def get_desktop_verification_shot(token: str, fp: str,
+                                  db: Session = Depends(get_db)):
+    """桌面端/远程查看最近一次验证码截图（token + 指纹身份）。"""
+    fp_norm = _norm_fp(fp)
+    s = _get_share(db, token)
+    batch = _active_batch(db, s.id, fp_norm)
+    if not batch:
+        raise HTTPException(404, "没有进行中的批次")
+    # 必须先清理过期文件，再查找当前 attempt 截图；否则唯一截图过期时会把
+    # 已删除的文件交给 FileResponse，导致 500。
+    _cleanup_verification_shots(s.id)
+    ver = (batch.platform_results or {}).get("__verification__") or {}
+    path = _shot_from_meta(ver)
+    if path is None:
+        raise HTTPException(404, "当前验证还没有验证码截图")
+    return FileResponse(path, media_type=_media_type_for(path),
+                        headers={"Cache-Control": "no-store"})
+
+
+@admin_router.get("/collect-assign/batches/{batch_id}/verification-shot")
+def admin_verification_shot(batch_id: str, brand_id: str | None = None,
+                            download: int = 0, db: Session = Depends(get_db)):
+    """后台预览/下载人工验证截图；按品牌隔离。"""
+    batch = db.get(m.CollectShareBatch, batch_id)
+    if not batch:
+        raise HTTPException(404, "批次不存在")
+    share = db.get(m.CollectShare, batch.share_id)
+    if not share:
+        raise HTTPException(404, "分享不存在")
+    _assert_brand_scope(share, brand_id)
+    _cleanup_verification_shots(share.id)
+    ver = (batch.platform_results or {}).get("__verification__") or {}
+    path = _shot_from_meta(ver)
+    if path is None:
+        raise HTTPException(404, "当前验证还没有验证码截图")
+    if download:
+        return FileResponse(path, media_type=_media_type_for(path),
+                            filename=path.name)
+    return FileResponse(path, media_type=_media_type_for(path),
+                        headers={"Cache-Control": "no-store"})
+
+
 # 安装包下载：网页版工作台「下载桌面组件」入口
 def _installer_path() -> Path:
     env = (os.getenv("GEO_DESKTOP_INSTALLER") or "").strip()
@@ -943,7 +1321,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.29",
+        "version": "0.1.30",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""
@@ -1264,43 +1642,8 @@ def stop_batch(token: str, payload: StopBody, db: Session = Depends(get_db)):
 # 浏览器采集配置：按指纹逐平台登录（登录窗口在采集服务器屏幕上弹出）
 # --------------------------------------------------------------------------
 def _required_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) -> list[dict]:
-    """批次实际会采集的平台：各提问勾选 > 品牌默认 collect_platforms > 品牌启用平台。"""
-    prompts = db.query(m.Prompt).filter(m.Prompt.id.in_(prompt_ids or [])).all()
-    codes: list[str] = []
-    for p in prompts:
-        for x in (p.platforms or []):
-            if x and x not in codes:
-                codes.append(x)
-    if not codes:
-        brand = db.get(m.Brand, s.brand_id)
-        for x in (getattr(brand, "collect_platforms", None) or []):
-            if x and x not in codes:
-                codes.append(x)
-    if not codes:
-        for c in (db.query(m.BrandPlatformConfig)
-                  .filter(m.BrandPlatformConfig.brand_id == s.brand_id,
-                          m.BrandPlatformConfig.enabled.is_(True))
-                  .all()):
-            if c.platform_code not in codes:
-                codes.append(c.platform_code)
-
-    platform_rows = db.query(m.Platform).filter(m.Platform.code.in_(codes or ["-"])).all()
-    cfg_rows = db.query(m.BrandPlatformConfig).filter(
-        m.BrandPlatformConfig.brand_id == s.brand_id,
-        m.BrandPlatformConfig.platform_code.in_(codes or ["-"]),
-    ).all()
-    # 停用（全局平台或该品牌的平台配置）后，新小助手不再收到该平台；
-    # 历史回答记录不受影响（平台行与回答记录都保留）。
-    enabled_codes = {p.code for p in platform_rows if p.enabled}
-    disabled_codes = {c.platform_code for c in cfg_rows if not c.enabled}
-    codes = [c for c in codes if c in enabled_codes and c not in disabled_codes]
-    names = {p.code: p.name for p in platform_rows}
-    cfgs = {c.platform_code: (c.execution_config or {}) for c in cfg_rows}
-    out = []
-    for code in codes:
-        out.append({"code": code, "name": names.get(code, code),
-                    "chat_url": (cfgs.get(code) or {}).get("chat_url", "")})
-    return out
+    """批次实际会采集的平台（规则见 app.collect_batch.required_platforms）。"""
+    return required_platforms(db, s.brand_id, prompt_ids)
 
 
 

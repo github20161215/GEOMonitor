@@ -6,10 +6,13 @@ import json
 import math
 import os
 import random
+import subprocess
 import threading
 import time
 import uuid
 from collections import deque
+from datetime import datetime
+from pathlib import Path
 
 try:  # 支持 python -m desktop.main 与 PyInstaller 单文件两种运行方式
     from .collector import (
@@ -56,7 +59,8 @@ class Engine:
             self._save_cfg()
 
         self._logs: deque[str] = deque(maxlen=500)
-        self._status = "idle"        # idle | connected | exhausted | running | incomplete | done | failed | stopped | error
+        # idle | connected | exhausted | running | needs_verification | incomplete | done | failed | stopped | error
+        self._status = "idle"
         self._error = ""
         self._remote: RemoteClient | None = None
         self._share: dict = {}
@@ -85,6 +89,21 @@ class Engine:
         self._phase = ""            # typing | waiting_answer | reporting | gap
         self._last_diagnostic = ""
 
+        # ---- 人工验证接管（NEEDS_VERIFICATION）----
+        self._verification: dict = {}
+        self._verification_deadline = 0.0
+        self._verification_page = None
+        self._verification_sel: dict = {}
+        self._verification_check_event: threading.Event | None = None
+        self._verification_pause_event: threading.Event | None = None
+        self._verification_focus_event: threading.Event | None = None
+        self._verification_state_path = os.path.join(
+            app_dir, "verification_state.json")
+        self._verification_attempts_path = os.path.join(
+            app_dir, "verification_attempts.json")
+        self._verification_attempts: dict[str, int] = self._load_verification_attempts()
+        self._verification_notified = False
+
         # 日志同步：RemoteClient.log_lines() 每 10–15 秒批量上报，失败下轮重试
         self._pending_logs: deque[str] = deque(maxlen=500)
         self._log_lock = threading.Lock()
@@ -97,6 +116,9 @@ class Engine:
             self.log,
             failures_root=os.path.join(app_dir, "failures"),
         )
+        # 检测到验证码时阻塞等待真人处理；期间不关闭 page/context/browser。
+        self._collector.captcha_wait = self._captcha_wait
+        self._restore_verification_state()
         self.log("采集小组件已启动，登录态只保存在本机")
 
     # ---- 配置 ----
@@ -216,6 +238,11 @@ class Engine:
                 "current_prompt_id": self._current_prompt_id,
                 "phase": self._phase,
                 "last_diagnostic": self._last_diagnostic,
+                "verification": dict(self._verification) if self._verification else None,
+                "verification_remaining_secs": (
+                    max(0, int(self._verification_deadline - time.time()))
+                    if self._verification and self._verification_deadline else 0
+                ),
                 "progress": dict(self._progress),
                 "countdown": self._countdown,
                 "logs": list(self._logs)[-160:],
@@ -418,6 +445,10 @@ class Engine:
         with self._lock:
             if not self._batch or not self._remote:
                 raise RuntimeError("请先连接任务")
+            if self._verification:
+                raise RuntimeError(
+                    "还有未完成的人工验证：请先完成验证并点「我已验证完成」，"
+                    "或点「暂停该平台」后再开始采集")
             if self._collecting:
                 raise RuntimeError("采集已在进行中")
             if self._login_running():
@@ -500,6 +531,497 @@ class Engine:
                 self._last_diagnostic = diag
             return f"{type(exc).__name__}: {exc}；诊断包：{diag}"[:800]
         return f"{type(exc).__name__}: {exc}"[:400]
+
+    # ---- 人工验证接管：检测到验证码 → 暂停 → 真人验证 → 从当前阶段继续 ----
+    @staticmethod
+    def _verification_type(reason: str) -> str:
+        text = (reason or "").lower()
+        if "滑块" in reason or "拖动" in reason:
+            return "slider"
+        if "选" in reason or "图片" in reason:
+            return "image_select"
+        if "captcha" in text or "nocaptcha" in text:
+            return "captcha"
+        return "verification"
+
+    def _captcha_wait(self, *, platform_code: str, prompt_id: str, query: str,
+                      phase: str, reason: str, page, sel: dict | None = None,
+                      timeout: float = 300.0) -> str:
+        """Collector 的阻塞式接管回调：返回 verified | paused | timeout。
+
+        回调期间不关闭 page/context/browser；所有 Playwright 调用都在采集线程
+        （本回调线程）里执行，HTTP 线程只设置 Event，避免 sync API 跨线程。
+        """
+        name = next(
+            (p.get("name") or platform_code for p in self._platforms
+             if p.get("code") == platform_code),
+            platform_code or "平台",
+        )
+        now = time.time()
+        wait_started = now
+        deadline = now + max(2.0, float(timeout or 300))
+        shot_path = self._save_verification_shot(page, platform_code)
+        started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        batch_id = (self._batch or {}).get("id") or ""
+        attempt_key = f"{batch_id}|{platform_code}|{prompt_id}"
+        with self._lock:
+            attempt = int(self._verification_attempts.get(attempt_key) or 0) + 1
+            self._verification_attempts[attempt_key] = attempt
+        self._save_verification_attempts()
+        prev_status = self._status
+        with self._lock:
+            self._status = "needs_verification"
+            self._verification_deadline = deadline
+            self._verification_page = page
+            self._verification_sel = dict(sel or {})
+            self._verification_check_event = threading.Event()
+            self._verification_pause_event = threading.Event()
+            self._verification_focus_event = threading.Event()
+            self._verification = {
+                "status": "needs_verification",
+                "verification_platform": platform_code,
+                "verification_platform_name": name,
+                "verification_prompt_id": prompt_id,
+                "verification_query": query,
+                "verification_type": self._verification_type(reason),
+                "verification_reason": reason,
+                "verification_phase": phase,
+                "verification_started_at": started_at,
+                "verification_deadline_at": datetime.fromtimestamp(deadline).astimezone().isoformat(timespec="seconds"),
+                "verification_remaining_secs": int(deadline - now),
+                "verification_screenshot": shot_path,
+                "verification_attempt": attempt,
+                "verification_check_count": 0,
+                "verification_browser_open": True,
+                "verification_check_failed": False,
+                "verification_check_message": "",
+            }
+        self.log(
+            f"检测到 {name} 平台验证码（{reason}）：采集已暂停，请人工完成验证"
+            f"（最多 {int(deadline - now)} 秒）"
+        )
+        self._persist_verification()
+        sync_thread = self._sync_verification_remote(dict(self._verification))
+        self._upload_verification_shot(
+            shot_path, platform_code, prompt_id, wait_for=sync_thread,
+            attempt=attempt, started_at=started_at)
+        try:
+            self._notify_verification(name, query)
+        except Exception as exc:  # noqa: BLE001 通知失败不得影响暂停/倒计时/问题锁
+            self.log(f"人工验证通知失败（不影响暂停）：{exc}")
+        self._safe_bring_front(page)
+
+        result = "timeout"
+        try:
+            while time.time() < deadline:
+                if self._stop_event.is_set():
+                    result = "stopped"
+                    break
+                pause_evt = self._verification_pause_event
+                if pause_evt is not None and pause_evt.is_set():
+                    result = "paused"
+                    break
+                focus_evt = self._verification_focus_event
+                if focus_evt is not None and focus_evt.is_set():
+                    focus_evt.clear()
+                    self._safe_bring_front(page)
+                check_evt = self._verification_check_event
+                if check_evt is not None and check_evt.is_set():
+                    check_evt.clear()
+                    ok, why = self._verification_page_ok(page, sel or {})
+                    with self._lock:
+                        if self._verification:
+                            self._verification["verification_check_count"] = int(
+                                self._verification.get("verification_check_count") or 0) + 1
+                            self._verification["verification_check_failed"] = not ok
+                            self._verification["verification_check_message"] = why
+                    if ok:
+                        result = "verified"
+                        break
+                    self.log(f"仍未检测到验证完成：{why}")
+                # 用户完成滑块后验证码会自动消失；无需再点按钮也能继续。
+                # 页面有可用选择器时同时确认登录态/输入框恢复正常，避免把
+                # “验证码消失但页面被拦截”误判为验证通过。
+                try:
+                    if not self._collector._captcha_hit(page):
+                        if sel:
+                            ok, _why = self._verification_page_ok(page, sel)
+                            if not ok:
+                                with self._lock:
+                                    if self._verification:
+                                        self._verification[
+                                            "verification_remaining_secs"] = max(
+                                                0, int(deadline - time.time()))
+                                self._stop_event.wait(1.0)
+                                continue
+                        result = "verified"
+                        break
+                except Exception:  # noqa: BLE001 页面被关闭/上下文暂不可用
+                    with self._lock:
+                        if self._verification:
+                            self._verification["verification_browser_open"] = False
+                with self._lock:
+                    if self._verification:
+                        self._verification["verification_remaining_secs"] = max(
+                            0, int(deadline - time.time()))
+                self._stop_event.wait(1.0)
+        finally:
+            if result == "verified":
+                try:
+                    self._collector.last_verification_wait_secs = max(
+                        0.0, time.time() - wait_started)
+                except Exception:  # noqa: BLE001
+                    pass
+                self.log("人工验证已完成，继续当前问题（不重复发送）")
+            elif result == "paused":
+                self.log("已暂停该平台：当前问题保留未完成，批次不解锁")
+            elif result == "stopped":
+                self.log("已停止采集：人工验证未完成，当前问题保留未完成")
+            else:
+                self.log("人工验证超时：当前平台进入风控冷却，当前问题保留未完成")
+            snapshot = dict(self._verification)
+            with self._lock:
+                self._verification = {}
+                self._verification_deadline = 0
+                self._verification_page = None
+                self._verification_sel = {}
+                self._verification_check_event = None
+                self._verification_pause_event = None
+                self._verification_focus_event = None
+                if self._status == "needs_verification":
+                    self._status = "running" if self._collecting else prev_status
+            self._persist_verification()
+            self._sync_verification_remote(snapshot, outcome=result)
+        return result
+
+    def _verification_page_ok(self, page, sel: dict) -> tuple[bool, str]:
+        """“我已验证完成”的完整检查：验证码、登录态、输入框、额度。"""
+        try:
+            if self._collector._captcha_hit(page):
+                return False, "验证码/滑块仍然可见，请完成验证后再试"
+        except Exception:  # noqa: BLE001
+            return False, "验证窗口已关闭或页面不可用"
+        if sel:
+            try:
+                self._collector._check_login(page, sel)
+            except LoginExpiredError:
+                return False, "登录态已失效，请重新登录后再试"
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if not self._collector._input_available(page, sel):
+                    return False, "当前平台输入框尚未恢复"
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._collector._check_quota(page, "验证完成后")
+        except QuotaExceededError:
+            return False, "账号额度不足，请充值或换号后再试"
+        except Exception:  # noqa: BLE001
+            pass
+        return True, ""
+
+    def _save_verification_shot(self, page, platform_code: str) -> str:
+        try:
+            folder = os.path.join(self.app_dir, "verification")
+            os.makedirs(folder, exist_ok=True)
+            name = f"{platform_code or 'platform'}-{time.strftime('%Y%m%d-%H%M%S')}.png"
+            path = os.path.join(folder, name)
+            page.screenshot(path=path, full_page=False)
+            return path
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _upload_verification_shot(self, path: str, platform_code: str,
+                                  prompt_id: str, wait_for=None,
+                                  attempt: int = 0, started_at: str = "") -> None:
+        """把验证码截图上传服务端，供远程管理员预览/下载。
+
+        上传失败只记日志，不影响暂停、浏览器保持、倒计时和当前问题锁。
+        服务端要求先有 needs_verification 状态，所以上传线程先等状态同步线程；
+        若仍遇到 no_active_verification，短暂重试。
+        """
+        remote = self._remote
+        if remote is None or not path:
+            return
+        try:
+            data = Path(path).read_bytes()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"读取验证码截图失败（不影响暂停）：{exc}")
+            return
+        if len(data) > 5 * 1024 * 1024:
+            self.log("验证码截图超过 5MB，已跳过上传（本地截图保留）")
+            return
+        suffix = Path(path).suffix.lower()
+        content_type = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+
+        def worker() -> None:
+            if wait_for is not None:
+                try:
+                    wait_for.join(timeout=12)
+                except Exception:  # noqa: BLE001
+                    pass
+            for try_no in range(3):
+                try:
+                    resp = remote.verification_shot(
+                        data, platform=platform_code, prompt_id=prompt_id,
+                        content_type=content_type,
+                        attempt=attempt, started_at=started_at,
+                    )
+                    self.log(
+                        "验证码截图已上传服务端："
+                        f"{resp.get('filename') or resp.get('bytes') or 'ok'}")
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    # 状态同步略慢时服务端会先返回 409；重试两次。
+                    if try_no < 2 and "no_active_verification" in str(exc):
+                        time.sleep(1.0)
+                        continue
+                    self.log(f"验证码截图上传失败（不影响暂停）：{exc}")
+                    return
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _safe_bring_front(page) -> None:
+        try:
+            page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def verification_focus(self) -> dict:
+        if not self._verification:
+            raise RuntimeError("当前没有等待人工验证的任务")
+        evt = self._verification_focus_event
+        if evt is not None:
+            evt.set()
+            return {"ok": True}
+        raise RuntimeError("验证窗口已关闭：请重新登录/打开该平台窗口，或点「暂停该平台」")
+
+    def verification_check(self) -> dict:
+        if not self._verification:
+            raise RuntimeError("当前没有等待人工验证的任务")
+        evt = self._verification_check_event
+        if evt is not None:
+            evt.set()
+            return {"ok": True, "checking": True}
+        return {"ok": False,
+                "detail": "验证窗口已关闭：请重新打开该平台窗口，或点「暂停该平台」"}
+
+    def verification_pause(self) -> dict:
+        if not self._verification:
+            raise RuntimeError("当前没有等待人工验证的任务")
+        evt = self._verification_pause_event
+        if evt is not None:
+            evt.set()
+            with self._lock:
+                if self._verification:
+                    self._verification["status"] = "manual_paused"
+            return {"ok": True}
+        # 程序重启后恢复的验证记录：没有采集线程，直接落冷却并清除。
+        platform = self._verification.get("verification_platform") or ""
+        if platform:
+            self._collector.record_risk_hit(platform)
+        with self._lock:
+            self._verification = {}
+            if self._status == "needs_verification":
+                self._status = "connected" if self._batch else "idle"
+        self._persist_verification()
+        self._sync_verification_remote({}, outcome="paused")
+        self.log(f"已暂停 {platform or '该平台'} 并进入风控冷却")
+        return {"ok": True}
+
+    def verification_screenshot_path(self) -> str:
+        path = (self._verification or {}).get("verification_screenshot") or ""
+        return path if path and os.path.isfile(path) else ""
+
+    def notification_repeat(self) -> dict:
+        if not self._verification:
+            raise RuntimeError("当前没有需要通知的人工验证")
+        name = (self._verification.get("verification_platform_name")
+                or self._verification.get("verification_platform") or "平台")
+        self._notify_verification(name, self._verification.get("verification_query") or "")
+        return {"ok": True}
+
+    def _notify_verification(self, name: str, query: str) -> None:
+        """只在 Windows 右下角弹一次人工操作提示；不调用远程通知渠道。
+
+        用户已确认：只需要桌面右下角弹窗，不做企业微信/飞书/Webhook。
+        弹窗失败不影响暂停、倒计时和当前问题锁。
+        """
+        threading.Thread(
+            target=self._windows_notify_worker, args=(name,),
+            daemon=True,
+        ).start()
+
+    def _windows_notify_worker(self, name: str) -> None:
+        if os.name != "nt":
+            return
+        safe_name = "".join(
+            ch for ch in str(name or "平台")
+            if ch not in "<>&'\"\n\r\t"
+        )[:40] or "平台"
+        title = "AnswerBit 需要人工验证"
+        body = f"{safe_name}触发了滑块/验证码，采集已暂停。请打开采集浏览器完成验证。"
+        # 优先用 Windows Toast：实机已验证会出现在屏幕右下角；
+        # WinRT XML 类型必须显式加载，否则 New-Object 会失败。
+        toast = (
+            "$ErrorActionPreference='Stop';"
+            "try {"
+            "[Windows.UI.Notifications.ToastNotificationManager, "
+            "Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null;"
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, "
+            "ContentType=WindowsRuntime] | Out-Null;"
+            "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;"
+            "$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\">"
+            f"<text>{title}</text><text>{body}</text>"
+            "</binding></visual></toast>');"
+            "$t = [Windows.UI.Notifications.ToastNotification]::new($xml);"
+            "$notifier = [Windows.UI.Notifications.ToastNotificationManager]"
+            "::CreateToastNotifier('Microsoft.Windows.Shell.RunDialog');"
+            "if ($null -eq $notifier) { exit 2 }"
+            "$notifier.Show($t);"
+            "exit 0"
+            "} catch { exit 1 }"
+        )
+        if self._run_hidden_powershell(toast, timeout=15):
+            return
+        # Toast 不可用时退回系统托盘气泡（右下角）；气泡失败会显式返回非 0。
+        balloon = (
+            "$ErrorActionPreference='Stop';"
+            "try {"
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "Add-Type -AssemblyName System.Drawing;"
+            "$n = New-Object System.Windows.Forms.NotifyIcon;"
+            "if ($null -eq $n) { exit 2 }"
+            "$n.Icon = [System.Drawing.SystemIcons]::Warning;"
+            f"$n.BalloonTipTitle = '{title}';"
+            f"$n.BalloonTipText = '{body}';"
+            "$n.Visible = $true;"
+            "$n.ShowBalloonTip(10000);"
+            "if (-not $n.Visible) { exit 3 }"
+            "$end = (Get-Date).AddSeconds(11);"
+            "while ((Get-Date) -lt $end) {"
+            "  [System.Windows.Forms.Application]::DoEvents();"
+            "  Start-Sleep -Milliseconds 100;"
+            "}"
+            "$n.Dispose();"
+            "exit 0"
+            "} catch { exit 1 }"
+        )
+        if self._run_hidden_powershell(balloon, timeout=20):
+            return
+        try:
+            self.log("右下角弹窗发送失败（Toast 和托盘气泡均失败）；"
+                     "已保留组件内提示卡")
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _run_hidden_powershell(script: str, *, timeout: int = 15) -> bool:
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive",
+                 "-WindowStyle", "Hidden", "-Command", script],
+                capture_output=True, timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return proc.returncode == 0
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _load_verification_attempts(self) -> dict:
+        """读取每个 批次|平台|问题 的验证 attempt 计数（重启后继续递增）。"""
+        try:
+            with open(self._verification_attempts_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            out = {}
+            for key, value in data.items():
+                try:
+                    out[str(key)] = int(value)
+                except (TypeError, ValueError):
+                    continue
+            return out
+        except FileNotFoundError:
+            return {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _save_verification_attempts(self) -> None:
+        try:
+            with open(self._verification_attempts_path, "w", encoding="utf-8") as f:
+                json.dump(self._verification_attempts, f,
+                          ensure_ascii=False, indent=2)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _persist_verification(self) -> None:
+        """风险/验证状态持久化：重启后仍能看到未完成验证，不自动发下一条。"""
+        try:
+            if self._verification:
+                data = dict(self._verification)
+                data["status"] = "waiting_verification_resume"
+                with open(self._verification_state_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            else:
+                try:
+                    os.remove(self._verification_state_path)
+                except FileNotFoundError:
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _restore_verification_state(self) -> None:
+        try:
+            with open(self._verification_state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(data, dict) or not data:
+            return
+        data["status"] = "waiting_verification_resume"
+        data["verification_browser_open"] = False
+        data["verification_remaining_secs"] = 0
+        self._verification = data
+        self._status = "needs_verification"
+        self._verification_deadline = 0
+        self.log(
+            "发现未完成的人工验证记录：验证窗口已关闭；"
+            "请重新打开该平台窗口完成验证，或点「暂停该平台」"
+        )
+
+    def _sync_verification_remote(self, verification: dict,
+                                  outcome: str = ""):
+        """把验证状态同步到服务端批次（失败只记日志，不影响暂停/采集）。
+
+        返回同步线程，供截图上传线程等待“状态先落库”。
+        """
+        remote = self._remote
+        if remote is None:
+            return None
+        payload = dict(verification or {})
+        if outcome:
+            payload.update({
+                "status": "resolved",
+                "verification_result": outcome,
+                "resolved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            })
+        elif not payload:
+            return None
+
+        def worker() -> None:
+            try:
+                remote.verification(payload)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"同步人工验证状态失败：{exc}")
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        return thread
 
     def _gap_seconds(self, platforms: list[dict]) -> float:
         los, his = [], []
@@ -638,6 +1160,7 @@ class Engine:
                             text, links = self._collector.ask(
                                 page, p, prompt_text, first=first.get(code, False),
                                 phase_cb=lambda name, _pid=pid: self._set_phase(_pid, name),
+                                prompt_id=pid,
                             )
                             first[code] = False
                             add_result({
@@ -659,16 +1182,33 @@ class Engine:
                                    else "（未确认生成完成，已要求补采）")
                             )
                         except CaptchaError as exc:
+                            outcome = getattr(exc, "verification_outcome", "")
+                            if outcome == "paused":
+                                reason_text = "人工暂停平台：验证码未处理，本批跳过该平台"
+                            elif outcome == "timeout":
+                                reason_text = "人工验证超时：本批跳过该平台并进入风控冷却"
+                            elif outcome == "stopped":
+                                reason_text = "用户停止采集：验证未完成"
+                            else:
+                                reason_text = self._failure_text(exc)
                             add_result({"platform": code, "status": "failed",
-                                            "error": self._failure_text(exc)})
+                                            "error": reason_text})
                             self.log(f"  ⚠ {name} 触发风控：{exc}")
-                            cooldown = self._collector.record_risk_hit(code)
-                            minutes = max(1, math.ceil(cooldown / 60))
-                            skip_batch[code] = f"风控冷却中（约 {minutes} 分钟），请稍后重试或重新登录"
-                            self.log(
-                                f"  本批踢掉 {name}，继续其它平台；"
-                                f"该平台冷却约 {minutes} 分钟"
+                            if outcome == "stopped":
+                                # 用户主动停止不算风控命中，不记冷却/连击。
+                                cooldown = self._collector.risk_cooldown_remaining(code)
+                            else:
+                                cooldown = self._collector.record_risk_hit(code)
+                            minutes = max(1, math.ceil(cooldown / 60)) if cooldown else 0
+                            skip_batch[code] = (
+                                f"{reason_text}"
+                                + (f"；风控冷却中（约 {minutes} 分钟）" if minutes else "")
                             )
+                            if minutes:
+                                self.log(
+                                    f"  本批踢掉 {name}，继续其它平台；"
+                                    f"该平台冷却约 {minutes} 分钟"
+                                )
                             if code in contexts:
                                 try:
                                     contexts[code].close()

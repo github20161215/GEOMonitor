@@ -38,6 +38,23 @@
       <p class="hint error" id="loginError"></p>
     </section>
 
+    <section class="card verify-card hidden" id="verificationCard">
+      <h2><span class="step">!</span>需要人工验证</h2>
+      <p class="verify-title" id="verifyTitle">平台需要人工验证</p>
+      <p class="hint" id="verifyReason">检测到滑块/验证码，采集已暂停。请在打开的浏览器窗口完成验证。</p>
+      <img id="verifyShot" class="verify-shot hidden" alt="验证码截图">
+      <div class="verify-meta">
+        <div>当前问题：<b id="verifyQuery">-</b></div>
+        <div>平台：<b id="verifyPlatform">-</b> · 阶段：<b id="verifyPhase">-</b></div>
+        <div>开始时间：<b id="verifyStarted">-</b> · 剩余处理时间：<b id="verifyRemain">-</b></div>
+      </div>
+      <p class="hint error hidden" id="verifyCheckMsg"></p>
+      <button class="btn primary block" id="verifyFocusBtn">打开验证窗口</button>
+      <button class="btn block" id="verifyCheckBtn">我已验证完成</button>
+      <button class="btn danger block" id="verifyPauseBtn">暂停该平台</button>
+      <button class="linkbtn" id="verifyNotifyBtn">重新通知</button>
+    </section>
+
     <section class="card hidden" id="cardRun">
       <h2><span class="step">3</span>开始采集</h2>
       <div id="promptList" class="prompts"></div>

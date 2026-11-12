@@ -1039,17 +1039,44 @@ async function renderAssignStats(body) {
   const brandList = (d.list || []).filter(s => s.brand_id === BRAND_ID); // 兜底：只展示当前品牌
   const batchStatusText = { assigned: "已领取", running: "采集中", incomplete: "已停止", failed: "风控中止", released: "已释放", done: "已完成" };
   const rows = brandList.map(s => {
-    const activeBatches = (s.batches_detail || []).filter(b => ["assigned", "running", "incomplete", "failed"].includes(b.status));
+    const activeBatches = (s.batches_detail || []).filter(b =>
+      ["assigned", "running", "incomplete", "failed"].includes(b.status)
+      || (b.verification && b.verification.shot_url));
     const batchRows = activeBatches.map(b => {
       const pending = Math.max(0, (b.prompt_ids || []).length - Number(b.success || 0));
       const fp = (b.fingerprint || "").slice(0, 12);
+      const v = b.verification || {};
+      const vActive = !!v.status && v.status !== "resolved";
+      const authQ = TOKEN ? "&t=" + encodeURIComponent(TOKEN) : "";
+      const shot = v.shot_url
+        ? `<div style="margin-top:5px">
+            <a href="${withAppRoot(v.shot_url)}${authQ}" target="_blank">
+              <img src="${withAppRoot(v.shot_url)}${authQ}" alt="验证码截图"
+                style="max-width:220px;max-height:140px;border:1px solid #fcd34d;border-radius:6px;display:block;margin-bottom:3px">
+            </a>
+            <a href="${withAppRoot(v.shot_download_url || v.shot_url)}${authQ}" target="_blank"
+              style="font-size:11px;color:#2563eb">下载截图</a>
+          </div>`
+        : "";
+      const vLine = v.status === "resolved"
+        ? `<div style="font-size:11.5px;color:#64748b;background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;padding:5px 9px;margin:5px 0 2px">
+            人工验证已结束（${esc(v.verification_result || "unknown")}）${shot}
+          </div>`
+        : (vActive
+          ? `<div style="font-size:11.5px;color:#b45309;background:#fffbeb;border:1px dashed #fcd34d;border-radius:7px;padding:5px 9px;margin:5px 0 2px">
+              ⚠ 等待人工验证 · ${esc(v.verification_platform_name || v.verification_platform || "")}
+              ${v.verification_query ? " · 问题：" + esc(v.verification_query) : ""}
+              ${v.verification_remaining_secs != null ? " · 剩余 " + Number(v.verification_remaining_secs) + " 秒" : ""}
+              ${shot}
+            </div>`
+          : "");
       return `<div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px dashed #e2e8f0;font-size:12px">
         <span class="code" title="${esc(b.fingerprint || "")}">指纹 ${esc(fp)}…</span>
         <span class="tag">${esc(batchStatusText[b.status] || b.status)}</span>
         <span>成功 ${Number(b.success || 0)} / 待处理 ${pending}</span>
         <button class="btn" style="margin-left:auto;padding:3px 10px;font-size:11.5px" ${b.status === "running" ? "disabled" : ""}
           onclick="releaseAssignBatch('${esc(b.id)}','${esc(s.id)}',this)">释放指纹锁</button>
-      </div>`;
+      </div>${vLine}`;
     }).join("");
     return `
     <div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:10px">

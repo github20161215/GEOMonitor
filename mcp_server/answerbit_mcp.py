@@ -550,7 +550,11 @@ def answerbit_record_share_collect(
     模式二：传 prompt_id + share_url，新建回答记录。
       - 相同品牌和分享链接已存在时，自动更新已有记录，避免重复。
     分享页成功提取正文后会标记 is_complete=true；信源收集全部可识别链接，不使用普通采集的 3 条上限。
-    自动展开“N 个网页 / N 篇资料”折叠来源，并排除平台自身域名下的静态资源链接。
+    自动展开“共参考 N 篇资料 / N 篇来源”折叠来源，优先从页面 XHR/fetch 接口 JSON
+    提取信源，DOM 兜底，并解析千问中转链接里的真实目标地址。
+    返回 citation_status：complete / partial / empty / extract_failed；
+    页面声明有来源但提取为 0 时 citation_status=extract_failed 并附 citation_warning，
+    不再静默当作普通成功，调用方应检查该字段。
     信源按增量升级：新提取数量大于已入库数量时才整体替换，否则保留原列表。
     只自动生成分享页整页截图；问答对话长图仍由用户在后台手动生成。
     一次调用可能耗时 10~30 秒，客户端超时建议 ≥60 秒。

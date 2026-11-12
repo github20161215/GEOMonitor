@@ -9,6 +9,7 @@ from .config import APP_NAME, APP_ROOT_PATH
 from .database import Base, engine, SessionLocal
 from .routers import router, admin_router, auth_router, managers_router, audit_router
 from .routers import collect_share_router, collect_share_admin_router
+from .routers import farm_router
 from .routers import mcp_router, mcp_admin_router
 from .routers import portal_router, portal_admin_router, portal_gate
 
@@ -32,6 +33,8 @@ app.include_router(managers_router)
 # 分配采集：公开分享接口 + 带守卫的管理端接口（先于 /app /admin 静态挂载注册）
 app.include_router(collect_share_router)
 app.include_router(collect_share_admin_router)
+# Android Helper：设备令牌鉴权（/api/farm），不走后台/门户登录
+app.include_router(farm_router)
 # MCP / Skill 接入：令牌鉴权（/api/mcp）+ 后台令牌管理（/api/admin/mcp）
 app.include_router(mcp_router)
 app.include_router(mcp_admin_router)
