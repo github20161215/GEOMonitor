@@ -97,7 +97,26 @@ docs/tasks_codex.md
 
 ## 7. 提交状态
 
-本次按 Codex 返工要求提交到 `geosystba`（提交信息：`feat: finalize Helper 0.2.1 and Android farm host agent`）。提交包含正式源码、Helper 文档和本报告；联调辅助脚本保留在工作区，不纳入正式提交。未部署生产、未上传安装包。
+本次按 Codex 返工要求提交到 `geosystba`：
+
+```text
+commit  1cf0a0c
+message feat: finalize Helper 0.2.1 and Android farm host agent
+```
+
+提交包含正式源码与本报告；`android/helper/README.md` 已在工作区更新，但该文件被 `geosystba` 分支的 `.gitignore` 排除（提交 `6d669c6` 的策略），未纳入提交。联调辅助脚本保留在工作区，不纳入正式提交。
+
+提交后重新构建：
+
+```text
+./android/helper/gradlew -p android/helper testDebugUnitTest assembleDebug
+BUILD SUCCESSFUL in 22s
+versionCode=3 / versionName=0.2.1
+SIZE=888157
+SHA256=2070cf4ea17f33520204eccbe4d9e05ecc84bf71d1751eb19b2d98abd9b82504
+```
+
+未部署生产、未上传安装包。
 
 ## 8. Codex 返工执行结果（2026-11-12 17:26）
 
@@ -181,9 +200,10 @@ android/helper/app/src/main/res/values/strings.xml
 backend/app/main.py
 backend/app/migrate.py
 scripts/farm_host_agent.py
-android/helper/README.md
 docs/tasks_codex.md
 ```
+
+`android/helper/README.md` 已更新版本/哈希和扫码唯一入口说明，但被 `geosystba` 的 `.gitignore` 排除，未纳入提交。
 
 保留在工作区、不纳入正式提交：
 
