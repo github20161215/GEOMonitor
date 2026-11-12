@@ -2,7 +2,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .config import APP_NAME, APP_ROOT_PATH
@@ -67,6 +67,15 @@ if ADMIN_DIR.exists():
     app.mount("/admin", SafeStaticFiles(directory=str(ADMIN_DIR), html=True), name="admin")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
 if FRONTEND_DIR.exists():
+    @app.get("/app/helper-enroll")
+    def helper_enroll_page():
+        """扫码绑定页使用无扩展名 URL（二维码固定格式）。"""
+        return FileResponse(
+            FRONTEND_DIR / "helper-enroll.html",
+            media_type="text/html",
+            headers={"Cache-Control": "no-store"},
+        )
+
     app.mount("/app", SafeStaticFiles(directory=str(FRONTEND_DIR), html=True), name="app")
 ORIGINAL_DIR = FRONTEND_DIR / "original"
 if ORIGINAL_DIR.exists():

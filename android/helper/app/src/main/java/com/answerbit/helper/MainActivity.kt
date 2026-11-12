@@ -21,7 +21,6 @@ import android.util.Log
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
-import android.widget.EditText
 import android.widget.TextView
 import org.json.JSONObject
 import java.io.IOException
@@ -37,9 +36,6 @@ class MainActivity : Activity() {
     private lateinit var queue: FailureQueue
     private lateinit var statusText: TextView
     private lateinit var resultText: TextView
-    private lateinit var serverInput: EditText
-    private lateinit var deviceInput: EditText
-    private lateinit var tokenInput: EditText
     private lateinit var queueText: TextView
     private lateinit var taskQuery: TextView
     private lateinit var taskPlatform: TextView
@@ -79,9 +75,6 @@ class MainActivity : Activity() {
 
         statusText = findViewById(R.id.statusText)
         resultText = findViewById(R.id.resultText)
-        serverInput = findViewById(R.id.serverInput)
-        deviceInput = findViewById(R.id.deviceInput)
-        tokenInput = findViewById(R.id.tokenInput)
         queueText = findViewById(R.id.queueText)
         taskQuery = findViewById(R.id.taskQuery)
         taskPlatform = findViewById(R.id.taskPlatform)
@@ -91,8 +84,6 @@ class MainActivity : Activity() {
         getTaskButton = findViewById(R.id.getTaskButton)
         checkEnvButton = findViewById(R.id.checkEnvButton)
 
-        findViewById<Button>(R.id.saveButton).setOnClickListener { saveConfig() }
-        findViewById<Button>(R.id.testButton).setOnClickListener { testConnection() }
         findViewById<Button>(R.id.captureButton).setOnClickListener {
             preparationForManualCapture()
             maybeRunPending()
@@ -105,7 +96,6 @@ class MainActivity : Activity() {
         startButton.setOnClickListener { startCollection() }
         startButton.isEnabled = false
 
-        loadConfigToUi()
         updateQueueLabel()
         handleIntent(intent)
     }
@@ -238,7 +228,6 @@ class MainActivity : Activity() {
                 }
                 config.save(result.serverBaseUrl, result.deviceId, result.deviceToken)
                 runOnUiThread {
-                    loadConfigToUi()
                     showStatus("绑定成功")
                     showResult(
                         "OK enrolled\nserver=${result.serverBaseUrl}\n" +
@@ -539,7 +528,7 @@ class MainActivity : Activity() {
             try {
                 val data = api.getAssignments()
                 val pick = data.assignments.firstOrNull {
-                    it.status in ("ready", "start_requested", "running")
+                    it.status in setOf("ready", "start_requested", "running")
                 } ?: data.assignments.firstOrNull()
                 currentAssignment = pick
                 runOnUiThread { updateTaskUi(data, pick, manual) }
@@ -720,59 +709,6 @@ class MainActivity : Activity() {
             out.put(code, info)
         }
         return out
-    }
-
-    // ------------------------------------------------------------------
-    // 配置 / 连接测试
-    // ------------------------------------------------------------------
-    private fun saveConfig(): Boolean {
-        val server = serverInput.text.toString().trim()
-        if (!server.startsWith("http://", ignoreCase = true) &&
-            !server.startsWith("https://", ignoreCase = true)
-        ) {
-            showResult("E_SERVER_URL")
-            return false
-        }
-        val device = deviceInput.text.toString().trim()
-        if (device.isEmpty()) {
-            showResult("E_DEVICE_ID")
-            return false
-        }
-        val token = tokenInput.text.toString().trim()
-        if (token.isEmpty() && !config.hasToken()) {
-            showResult("E_DEVICE_TOKEN")
-            return false
-        }
-        config.save(server, device, token)
-        tokenInput.setText("")
-        loadConfigToUi()
-        showStatus("配置已保存")
-        return true
-    }
-
-    private fun loadConfigToUi() {
-        serverInput.setText(config.serverBaseUrl)
-        deviceInput.setText(config.deviceId)
-        tokenInput.hint = if (config.hasToken()) "已保存 ${config.maskedToken()}" else "设备令牌"
-    }
-
-    private fun testConnection() {
-        if (!saveConfig()) return
-        showStatus("测试连接…")
-        Thread {
-            try {
-                val job = api.getActiveJob()
-                if (job == null) {
-                    showStatus("连接成功（当前无活动 job）")
-                } else {
-                    showStatus("连接成功\njob=${job.jobId}\nplatform=${job.platformCode}")
-                }
-            } catch (exc: ApiException) {
-                showStatus(if (exc.code == 401) "E_AUTH" else "连接失败 HTTP ${exc.code}")
-            } catch (_: IOException) {
-                showStatus("E_NETWORK")
-            }
-        }.start()
     }
 
     // ------------------------------------------------------------------

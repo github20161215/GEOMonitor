@@ -38,8 +38,6 @@ class HelperConfig(context: Context) {
 
     fun hasToken(): Boolean = deviceToken.isNotEmpty()
 
-    fun maskedToken(): String = ShareUrl.maskToken(deviceToken)
-
     fun setCanaryHash(jobId: String, hash: String) {
         if (jobId.isBlank()) {
             prefs.edit().putString(KEY_CANARY_LATEST, hash).apply()
@@ -69,6 +67,6 @@ class HelperConfig(context: Context) {
         private const val KEY_CANARY_LATEST = "canary_hash_latest"
         private const val KEY_CANARY_PREFIX = "canary_hash_"
         const val DEFAULT_SERVER = "https://geo.zs-sy.com/geomonitor"
-        const val HELPER_VERSION = "0.2.0"
+        const val HELPER_VERSION = "0.2.1"
     }
 }

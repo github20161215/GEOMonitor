@@ -251,7 +251,7 @@ def _migrate_farm_tables(conn) -> list[str]:
     existing = set(inspect(conn).get_table_names())
     # 全新库还没建 prompts / collect_share_batches 时，farm_jobs 的 FK 无法创建；
     # 交给紧随其后的 Base.metadata.create_all() 按依赖顺序建全部表。
-    if not {"prompts", "collect_share_batches"} <= existing:
+    if not {"prompts", "collect_share_batches", "collect_shares"} <= existing:
         return done
     for table in (m.FarmDevice.__table__, m.FarmJob.__table__,
                   m.FarmShareEvent.__table__, m.FarmEnrollmentCode.__table__):
