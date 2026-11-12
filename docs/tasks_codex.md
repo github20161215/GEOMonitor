@@ -226,3 +226,23 @@ backend/scripts/e2e_capture_proxy.py
 - APK 仍为 debug 签名，未做正式分发签名。
 - 千问真实验证码不专门制造，留待后续真实采集自然触发，不作为本轮阻塞项。
 - 未迁移生产数据库、未上传 APK、未部署生产。
+
+## 10. 协作边界（用户明确要求）
+
+`docs/backlog/` 是用户记录排队需求的地方。Claude 和 Codex 都不要：
+
+- 删除、清空、移动其中的文件；
+- 改写其中的需求内容；
+- 把其中的删除/修改自动当作本轮交付的阻塞项或修复项。
+
+除非用户在当轮明确点名某个 backlog 文件。此前第 5 节涉及的
+`claude_滑动风控验收.md`、`千问信源问题.md` 已按 Codex 要求恢复；
+后续不再由 Claude 主动清理 backlog。
+
+协作通道保持分开：
+
+```text
+docs/tasks_claude.md      Codex → Claude 的需求/返工
+docs/tasks_codex.md       Claude → Codex 的交付反馈
+docs/backlog/             用户排队的原始需求，Claude/Codex 不改
+```
