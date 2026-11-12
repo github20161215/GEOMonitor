@@ -217,3 +217,12 @@ backend/scripts/e2e_capture_proxy.py
 ```
 
 以上均为本地联调辅助脚本，不含 token、Cookie、账号密码；正式 Host Agent 为 `scripts/farm_host_agent.py`。
+
+## 9. 验收边界 / 风险
+
+- 当前仅对 DeepSeek 做了真机端到端验证；豆包、千问、Kimi、元宝未做原生 App 真机校准。
+- DeepSeek 的分享/复制坐标绑定 HONOR BSN-AN00（1280×2788）；换分辨率、系统字体或 App 版本后需重新标定。
+- 无线 ADB 在 Honor 上会因息屏/IP 切换断开；正式采集建议 USB ADB。
+- APK 仍为 debug 签名，未做正式分发签名。
+- 千问真实验证码不专门制造，留待后续真实采集自然触发，不作为本轮阻塞项。
+- 未迁移生产数据库、未上传 APK、未部署生产。
