@@ -383,23 +383,62 @@ CREATE TABLE citations (
 );
 
 CREATE TABLE product_cards (
-	id VARCHAR(32) NOT NULL, 
-	brand_id VARCHAR(32), 
-	answer_id VARCHAR(32), 
-	platform_code VARCHAR(50), 
-	product_id VARCHAR(32), 
-	product_name VARCHAR(300), 
-	brand_name VARCHAR(200), 
-	shop_name VARCHAR(200), 
-	price FLOAT, 
-	position INTEGER, 
-	card_type VARCHAR(50), 
-	exposure_count INTEGER, 
-	created_at DATETIME, 
-	PRIMARY KEY (id), 
-	FOREIGN KEY(brand_id) REFERENCES brands (id), 
-	FOREIGN KEY(answer_id) REFERENCES answer_records (id), 
-	FOREIGN KEY(product_id) REFERENCES products (id)
+	id VARCHAR(32) NOT NULL,
+	brand_id VARCHAR(32),
+	answer_id VARCHAR(32),
+	platform_code VARCHAR(50),
+	product_id VARCHAR(32),
+	product_name VARCHAR(300),
+	brand_name VARCHAR(200),
+	shop_name VARCHAR(200),
+	price FLOAT,
+	position INTEGER,
+	card_type VARCHAR(50),
+	exposure_count INTEGER,
+	created_at DATETIME,
+	pid VARCHAR(64),
+	sku_id VARCHAR(64),
+	shop_id VARCHAR(64),
+	image_url VARCHAR(512),
+	product_url VARCHAR(1000) DEFAULT '',
+	raw JSON NULL,
+	price_label VARCHAR(32),
+	sales_text VARCHAR(64),
+	promo_tags VARCHAR(512),
+	shop_label VARCHAR(64),
+	sku_detail VARCHAR(255),
+	coupon_text VARCHAR(255),
+	widget VARCHAR(64),
+	prompt_id VARCHAR(32),
+	group_id VARCHAR(32),
+	first_seen_at DATETIME,
+	last_seen_at DATETIME,
+	source VARCHAR(32),
+	owner_admin_id INTEGER,
+	owner_admin_name VARCHAR(64),
+	updated_at DATETIME,
+	PRIMARY KEY (id),
+	FOREIGN KEY(brand_id) REFERENCES brands (id),
+	FOREIGN KEY(answer_id) REFERENCES answer_records (id),
+	FOREIGN KEY(product_id) REFERENCES products (id),
+	FOREIGN KEY(prompt_id) REFERENCES prompts (id),
+	FOREIGN KEY(group_id) REFERENCES prompt_groups (id)
+);
+CREATE TABLE IF NOT EXISTS product_card_answers (
+	id VARCHAR(32) NOT NULL,
+	card_id VARCHAR(32),
+	answer_id VARCHAR(32),
+	prompt_id VARCHAR(32),
+	group_id VARCHAR(32),
+	platform_code VARCHAR(50),
+	position INTEGER,
+	created_at DATETIME,
+	PRIMARY KEY (id),
+	CONSTRAINT uq_product_card_answer UNIQUE (card_id, answer_id),
+	FOREIGN KEY(card_id) REFERENCES product_cards (id) ON DELETE CASCADE,
+	FOREIGN KEY(answer_id) REFERENCES answer_records (id) ON DELETE CASCADE,
+	FOREIGN KEY(prompt_id) REFERENCES prompts (id),
+	FOREIGN KEY(group_id) REFERENCES prompt_groups (id)
 );
 -- Farm / Android Helper（2026-11-11）
 CREATE TABLE IF NOT EXISTS farm_devices (
@@ -427,6 +466,21 @@ CREATE TABLE IF NOT EXISTS farm_devices (
   KEY ix_farm_devices_status (status),
   KEY ix_farm_devices_share_id (share_id),
   KEY ix_farm_devices_batch_id (batch_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS farm_host_tokens (
+  id VARCHAR(32) NOT NULL,
+  device_id VARCHAR(64) NOT NULL,
+  token_sha256 CHAR(64) NOT NULL,
+  scope VARCHAR(200) NOT NULL DEFAULT 'host',
+  created_by VARCHAR(100) DEFAULT '',
+  created_at DATETIME NULL,
+  expires_at DATETIME NOT NULL,
+  last_used_at DATETIME NULL,
+  revoked_at DATETIME NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_farm_host_tokens_hash (token_sha256),
+  KEY ix_farm_host_tokens_device (device_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS farm_jobs (

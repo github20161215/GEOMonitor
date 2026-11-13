@@ -34,6 +34,7 @@ except ModuleNotFoundError:  # 兼容只把 backend/ 加入 sys.path 的脚本/�
 
 from . import collector
 from . import models as m
+from . import product_card_service
 from .collect_batch import (
     citations_from_items,
     reconcile_batch_completion,
@@ -947,6 +948,21 @@ def _set_status(db: Session, event: m.FarmShareEvent, status: str, *,
     return True
 
 
+def _write_product_cards(db: Session, brand: m.Brand, prompt: m.Prompt,
+                         rec: m.AnswerRecord, platform_code: str,
+                         cards: list[dict]) -> int:
+    """把分享页解析出的商品卡写入 product_cards（委托公共商品卡服务）。
+
+    保留本函数作为 Farm 侧包装：既有测试会 monkeypatch 它模拟卡片写失败。
+    合并语义与原子性（SAVEPOINT 整批回滚）由 product_card_service 统一实现。
+    """
+    stats = product_card_service.write_product_cards(
+        db, brand=brand, prompt=prompt, rec=rec,
+        platform_code=platform_code, cards=cards, source="farm",
+    )
+    return int(stats.get("total") or 0)
+
+
 def _persist_success(db: Session, event: m.FarmShareEvent, job: m.FarmJob,
                      token: str, text: str, shot: dict,
                      temp_shot: Path) -> m.FarmShareEvent:
@@ -983,6 +999,13 @@ def _persist_success(db: Session, event: m.FarmShareEvent, job: m.FarmJob,
         },
     )
     rec = collector.write_answer(db, brand, prompt, raw, job.platform_code)
+    try:
+        _write_product_cards(
+            db, brand, prompt, rec, job.platform_code,
+            shot.get("product_cards") or [],
+        )
+    except Exception as exc:  # noqa: BLE001 卡片失败不影响正文入库
+        log.warning("farm product card write failed job=%s: %s", job.id, exc)
 
     already = collector.successful_platforms(
         db, brand.id, [prompt.id], since=batch.created_at,

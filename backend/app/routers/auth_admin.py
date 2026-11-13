@@ -57,6 +57,7 @@ PERM_MAP: list[tuple[str, str]] = [
     ("/ai-gen-configs", "aigen"),
     ("/curiosity-questions", "collect"),
     # 分配采集设置专用权限；必须放在宽泛的 /collector -> collect 之前
+    ("/farm", "collect"),
     ("/collector/browser", "browser"),
     ("/collector/platforms", "browser"),
     ("/collector/try", "browser"),

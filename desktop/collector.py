@@ -2811,6 +2811,20 @@ class LocalCollector:
             return
         raise AnswerTimeoutError(f"等待回答超时（{int(timeout)} 秒），未检测到本轮新回答正文")
 
+    @staticmethod
+    def _merge_dom_fragments(texts: list[str]) -> str:
+        """按 DOM 顺序聚合同一轮回答片段，并去除父/子节点的重复文本。"""
+        uniq: list[str] = []
+        for raw in texts or []:
+            text = (raw or "").strip()
+            if not text:
+                continue
+            if any(text in kept for kept in uniq):
+                continue
+            uniq = [kept for kept in uniq if kept not in text]
+            uniq.append(text)
+        return "\n\n".join(uniq)
+
     def _clean_answer(self, text: str, query: str = "") -> str:
         query = (query or "").strip()
         kept = []
@@ -2875,6 +2889,7 @@ class LocalCollector:
                     indices = range(max(0, total - 3), total)
                 else:
                     continue
+                yuanbao_fragments: list[str] = []
                 for idx in indices:
                     if self._is_user_node(scope, target, idx):
                         continue
@@ -2882,10 +2897,26 @@ class LocalCollector:
                     cleaned = self._clean_answer(raw, query)
                     if len(cleaned) < 20 or self._is_echo(cleaned, query):
                         continue
+                    if platform_code == "yuanbao":
+                        # 元宝可能把一轮回答拆成多个 markdown 节点；先收集，
+                        # 循环结束后聚合成完整正文，避免只取到 108/199 字片段。
+                        yuanbao_fragments.append(cleaned)
+                        continue
                     dropped = max(0, len(raw.splitlines()) - len(cleaned.splitlines()))
                     score = len(cleaned) / (1 + dropped * 0.8) + max(0, idx - before) * 0.5
                     if score > best_score:
                         best, best_score = cleaned, score
+                if platform_code == "yuanbao" and yuanbao_fragments:
+                    merged = self._merge_dom_fragments(yuanbao_fragments)
+                    if len(merged) >= 20 and not self._is_echo(merged, query):
+                        score = len(merged) + 100  # 聚合后的同轮正文优先
+                        if score > best_score:
+                            best, best_score = merged, score
+                            if len(yuanbao_fragments) > 1:
+                                self.log(
+                                    f"元宝正文由 {len(yuanbao_fragments)} 个 DOM 节点聚合"
+                                    f"（{len(merged)} 字）"
+                                )
         if best:
             return self._prefer_stream_answer(best, query)
         # 最后兜底：新增消息节点（比 main 更精确，但仍排在回答区之后）

@@ -619,9 +619,28 @@ def quality(db: Session, brand_id: str) -> dict:
 
 
 def unlinked_card_count(db: Session, brand_id: str) -> int:
-    """未关联到回答记录的商品卡数量（漏斗不可计算的部分）。"""
-    return int(
-        db.query(m.ProductCard)
-        .filter(m.ProductCard.brand_id == brand_id, m.ProductCard.answer_id.is_(None))
-        .count()
-    )
+    """未关联到回答记录的商品卡数量（漏斗不可计算的部分）。
+
+    关联判定以 product_card_answers 出现记录为准（P0-A）；迁移前/手工写入、
+    没有出现记录的历史卡回退到 product_cards.answer_id。
+    """
+    linked_ids = {
+        cid for (cid,) in (
+            db.query(m.ProductCardAnswer.card_id)
+            .join(m.ProductCard, m.ProductCardAnswer.card_id == m.ProductCard.id)
+            .filter(m.ProductCard.brand_id == brand_id)
+            .all()
+        ) if cid
+    }
+    linked_ids |= {
+        cid for (cid,) in (
+            db.query(m.ProductCard.id)
+            .filter(m.ProductCard.brand_id == brand_id,
+                    m.ProductCard.answer_id.isnot(None))
+            .all()
+        ) if cid
+    }
+    query = db.query(m.ProductCard).filter(m.ProductCard.brand_id == brand_id)
+    if linked_ids:
+        query = query.filter(~m.ProductCard.id.in_(linked_ids))
+    return int(query.count())

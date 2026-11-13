@@ -708,6 +708,8 @@ class ProductCard(Base):
     sku_id = Column(String(64), default="")
     shop_id = Column(String(64), default="")
     image_url = Column(String(512), default="")
+    product_url = Column(String(1000), default="")        # 商品详情/下单链接
+    raw = Column(JSON, default=dict)                      # 平台商品卡完整原始数据（含未展示字段）
     price_label = Column(String(32), default="")          # 券后价 / 原价 / 补贴价
     sales_text = Column(String(64), default="")           # 已售3万+
     promo_tags = Column(String(512), default="")          # 促销标签，逗号分隔
@@ -730,6 +732,32 @@ class ProductCard(Base):
     owner_admin_id = Column(Integer, default=0)
     owner_admin_name = Column(String(64), default="")
     updated_at = Column(DateTime, nullable=True)
+
+
+class ProductCardAnswer(Base):
+    """商品卡 × 回答的出现记录。
+
+    product_cards 按「品牌+平台+pid（无 pid 用商品名+店铺）」去重，只保留商品实体的
+    最新快照；同一商品出现在多条回答里时，用本表保留每次出现的归属，
+    否则后一次采集会覆盖 answer_id，导致先前回答被误判为「不含商品卡」。
+    """
+
+    __tablename__ = "product_card_answers"
+    __table_args__ = (
+        UniqueConstraint("card_id", "answer_id", name="uq_product_card_answer"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    # 卡片/回答被清理时出现记录随之删除，避免 MySQL 外键 RESTRICT 阻塞既有删除逻辑
+    card_id = Column(String(32), ForeignKey("product_cards.id", ondelete="CASCADE"),
+                     index=True)
+    answer_id = Column(String(32), ForeignKey("answer_records.id", ondelete="CASCADE"),
+                       index=True)
+    prompt_id = Column(String(32), ForeignKey("prompts.id"), nullable=True, index=True)
+    group_id = Column(String(32), ForeignKey("prompt_groups.id"), nullable=True)
+    platform_code = Column(String(50), default="")
+    position = Column(Integer, default=0)
+    created_at = Column(DateTime, default=now_cn)
 
 
 class AuditLog(Base):
@@ -917,6 +945,29 @@ class FarmDevice(Base):
     environment_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=now_cn)
     updated_at = Column(DateTime, default=now_cn, onupdate=now_cn)
+
+
+class FarmHostToken(Base):
+    """Host Agent 专用短时令牌（与 Helper 的 device_token 分离）。
+
+    - 明文前缀 abht_，只在生成时返回一次，库内只存 SHA-256；
+    - scope 固定 host，只允许 host-commands / environment/check / job state；
+    - 默认 8 小时，最长 24 小时；可单独吊销。
+    """
+    __tablename__ = "farm_host_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_sha256", name="uq_farm_host_tokens_hash"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    device_id = Column(String(64), index=True, nullable=False)
+    token_sha256 = Column(String(64), nullable=False)
+    scope = Column(String(200), default="host")
+    created_by = Column(String(100), default="")
+    created_at = Column(DateTime, default=now_cn)
+    expires_at = Column(DateTime, nullable=False)
+    last_used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
 
 
 class FarmJob(Base):

@@ -116,6 +116,15 @@ class HelperApi(private val config: HelperConfig) {
         )
     }
 
+    /** 用采集链接里的 share token 生成一次性绑定码（公开接口，不需要设备 token）。 */
+    fun createEnrollmentCode(serverBaseUrl: String, shareToken: String): String {
+        val base = ShareUrl.normalizeBaseUrl(serverBaseUrl)
+        val url = "$base/api/collect-share/${pathSegment(shareToken)}/android/enrollment-code"
+        val response = requestRaw("POST", url, "{}", 20_000)
+        if (response.code !in 200..299) throw ApiException(response.code, response.body)
+        return JSONObject(response.body).optString("enrollment_url", "")
+    }
+
     fun getAssignments(): AssignmentsResult {
         val response = request(
             "GET", apiUrl("/devices/${pathSegment(config.deviceId)}/assignments"),

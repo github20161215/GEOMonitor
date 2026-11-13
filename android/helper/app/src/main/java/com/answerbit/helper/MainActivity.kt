@@ -22,6 +22,8 @@ import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.TextView
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -44,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var startButton: Button
     private lateinit var getTaskButton: Button
     private lateinit var checkEnvButton: Button
+    private lateinit var scanButton: Button
+    private val REQ_SCAN = 1001
     private var currentAssignment: Assignment? = null
     private var jobPollCount = 0
 
@@ -83,6 +87,11 @@ class MainActivity : Activity() {
         startButton = findViewById(R.id.startButton)
         getTaskButton = findViewById(R.id.getTaskButton)
         checkEnvButton = findViewById(R.id.checkEnvButton)
+        scanButton = findViewById(R.id.scanButton)
+        findViewById<TextView>(R.id.versionText).text = runCatching {
+            getString(R.string.version_label) + " " +
+                packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrDefault(getString(R.string.version_label))
 
         findViewById<Button>(R.id.captureButton).setOnClickListener {
             preparationForManualCapture()
@@ -93,6 +102,7 @@ class MainActivity : Activity() {
         }
         getTaskButton.setOnClickListener { refreshTask(manual = true) }
         checkEnvButton.setOnClickListener { checkEnvironment() }
+        scanButton.setOnClickListener { startQrScan() }
         startButton.setOnClickListener { startCollection() }
         startButton.isEnabled = false
 
@@ -129,6 +139,21 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_SCAN) return
+        if (resultCode != RESULT_OK) {
+            showStatus("已取消扫码")
+            return
+        }
+        val contents = data?.getStringExtra(Intents.Scan.RESULT).orEmpty()
+        if (contents.isBlank()) {
+            showResult("E_SCAN_EMPTY\n没有读到二维码内容")
+            return
+        }
+        handleScannedText(contents)
     }
 
     override fun onResume() {
@@ -204,8 +229,66 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 应用内扫码绑定：扫采集页二维码，自动获取采集链接并绑定设备
+    // ------------------------------------------------------------------
+    private fun startQrScan() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt(getString(R.string.scan_prompt))
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+            setBarcodeImageEnabled(false)
+        }
+        startActivityForResult(options.createScanIntent(this), REQ_SCAN)
+    }
+
+    private fun handleScannedText(raw: String) {
+        when (val target = ScanPayload.parse(raw, config.serverBaseUrl)) {
+            is ScanTarget.Enroll -> {
+                showStatus("已识别绑定码，正在绑定…")
+                runEnrollment(target.code, target.server)
+            }
+            is ScanTarget.CollectLink -> {
+                showStatus("已识别采集链接，正在获取绑定码…")
+                createEnrollmentAndBind(target.server, target.token)
+            }
+            is ScanTarget.Invalid -> {
+                showResult("E_SCAN_INVALID\n${target.reason}\n$raw")
+            }
+        }
+    }
+
+    /** 扫到 collect.html?token=... 时，先向服务端换一次性绑定码，再走 enroll。 */
+    private fun createEnrollmentAndBind(server: String, token: String) {
+        Thread {
+            try {
+                val enrollmentUrl = api.createEnrollmentCode(server, token)
+                val code = Uri.parse(enrollmentUrl).getQueryParameter("code").orEmpty()
+                if (code.isBlank()) throw ApiException(0, "empty_enrollment_code")
+                runOnUiThread { showStatus("已获取绑定码，正在绑定…") }
+                runEnrollment(code, server)
+            } catch (exc: ApiException) {
+                runOnUiThread {
+                    showResult("E_SCAN_TOKEN_${exc.code}\n${exc.body.take(300)}")
+                }
+            } catch (exc: Exception) {
+                runOnUiThread {
+                    showResult(
+                        "E_SCAN_TOKEN\n" +
+                            (exc.message?.take(300) ?: exc.javaClass.simpleName)
+                    )
+                }
+            }
+        }.start()
+    }
+
     private fun deriveServer(uri: Uri): String {
-        if (uri.scheme == "answerbit") return config.serverBaseUrl
+        if (uri.scheme == "answerbit") {
+            // 网页/二维码显式带上 server 时优先使用；未带才回退到本机已保存配置。
+            val explicit = uri.getQueryParameter("server").orEmpty().trim()
+            return explicit.ifBlank { config.serverBaseUrl }
+        }
         val prefix = (uri.path ?: "").substringBefore("/app/helper-enroll")
         val port = if (uri.port > 0) ":${uri.port}" else ""
         return "${uri.scheme}://${uri.host}$port$prefix"
@@ -243,6 +326,13 @@ class MainActivity : Activity() {
                 runOnUiThread { showResult("E_ENROLL_TIMEOUT") }
             } catch (_: IOException) {
                 runOnUiThread { showResult("E_ENROLL_NETWORK") }
+            } catch (exc: Exception) {
+                runOnUiThread {
+                    showResult(
+                        "E_ENROLL\n" +
+                            (exc.message?.take(300) ?: exc.javaClass.simpleName)
+                    )
+                }
             }
         }.start()
     }
@@ -330,24 +420,27 @@ class MainActivity : Activity() {
         var queuedJobId = pendingJobId
         var queuedPlatform = pendingPlatform
 
-        showStatus("已读取剪贴板，查询 active job…")
+        showStatus("已读取剪贴板，准备回传…")
         Thread {
             try {
-                val job = api.getActiveJob()
-                if (job == null) {
-                    enqueue(key, "", candidate, pendingPlatform, "no_active_job", capturedAt)
-                    showResult("E_QUEUED (orphan)\nno_active_job")
-                    return@Thread
+                // Host 通过 CAPTURE/CANARY 下发 job_id + platform 时以它为准。
+                // 不能再查 getActiveJob 覆盖：服务端 active job 可能因 created_at
+                // 相同而返回另一条任务，导致刚采集的分享被误判为平台不匹配。
+                var jobId = pendingJobId
+                var platform = pendingPlatform
+                if (jobId.isBlank() || platform.isBlank()) {
+                    // 手动剪贴板回传没有 Host 下发的 job_id，才回退到 active job。
+                    val job = api.getActiveJob()
+                    if (job == null) {
+                        enqueue(key, "", candidate, pendingPlatform, "no_active_job", capturedAt)
+                        showResult("E_QUEUED (orphan)\nno_active_job")
+                        return@Thread
+                    }
+                    if (jobId.isBlank()) jobId = job.jobId
+                    if (platform.isBlank()) platform = job.platformCode
                 }
-                queuedJobId = job.jobId
-                val platform = job.platformCode.ifBlank { pendingPlatform }
+                queuedJobId = jobId
                 queuedPlatform = platform
-                if (pendingPlatform.isNotBlank() && platform.isNotBlank() &&
-                    !pendingPlatform.equals(platform, ignoreCase = true)
-                ) {
-                    showResult("E_PLATFORM_MISMATCH\njob=$platform intent=$pendingPlatform")
-                    return@Thread
-                }
                 val url = urls.firstOrNull { ShareUrl.isPublicShareUrl(it, platform) }
                 if (url == null) {
                     showResult("E_PLATFORM_MISMATCH")
@@ -355,12 +448,12 @@ class MainActivity : Activity() {
                     return@Thread
                 }
                 val result = api.postShareEvent(
-                    jobId = job.jobId,
+                    jobId = jobId,
                     shareUrl = url,
                     source = pendingSource,
                     capturedAt = capturedAt,
                     idempotencyKey = key,
-                    canaryHash = config.canaryHash(job.jobId),
+                    canaryHash = config.canaryHash(jobId),
                     platformCode = platform,
                 )
                 when (result.status) {
@@ -377,7 +470,7 @@ class MainActivity : Activity() {
                         Log.i(TAG, "CAPTURE_REJECTED reason=${result.reason}")
                     }
                     "retry_later" -> {
-                        enqueue(key, job.jobId, url, platform,
+                        enqueue(key, jobId, url, platform,
                             "retry_later:${result.retryAfterSeconds}s", capturedAt)
                         showResult("E_QUEUED (retry_later ${result.retryAfterSeconds}s)")
                     }
@@ -386,11 +479,11 @@ class MainActivity : Activity() {
                         showResult("E_QUEUED (orphan)\n${result.reason}")
                     }
                     "retryable", "in_progress" -> {
-                        enqueue(key, job.jobId, url, platform, result.status, capturedAt)
+                        enqueue(key, jobId, url, platform, result.status, capturedAt)
                         showResult("E_QUEUED (${result.status})\n${result.reason}")
                     }
                     else -> {
-                        enqueue(key, job.jobId, url, platform, result.status, capturedAt)
+                        enqueue(key, jobId, url, platform, result.status, capturedAt)
                         showResult("E_QUEUED (${result.status})")
                     }
                 }

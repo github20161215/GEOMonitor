@@ -17,7 +17,11 @@ from sqlalchemy.orm import Session
 
 from .. import models as m
 from ..database import get_db
-from ..farm_auth import authenticate_device
+from ..farm_auth import (
+    authenticate_device,
+    authenticate_device_or_host,
+    authenticate_host,
+)
 from ..farm_service import (
     active_job_payload,
     assignments_payload,
@@ -220,8 +224,13 @@ def get_environment(device_id: str, platform_code: str = "",
 def check_environment(device_id: str, payload: EnvironmentCheckBody,
                       authorization: str = Header(default=""),
                       db: Session = Depends(get_db)):
-    """Helper 或 Host 上报环境检查；apps 字段按平台合并。"""
-    device = authenticate_device(db, device_id, authorization)
+    """Helper 或 Host 上报环境检查；apps 字段按平台合并。
+
+    这是唯一同时接受 device_token 与 Host Token 的接口：
+    - `abht_` → authenticate_host；
+    - `abfh_` / device_token → authenticate_device（不依赖兼容开关）。
+    """
+    device, _host = authenticate_device_or_host(db, device_id, authorization)
     patch = payload.model_dump(exclude_none=True)
     update_device_environment(db, device, patch)
     return environment_payload(device)
@@ -258,8 +267,8 @@ def job_status(job_id: str, device_id: str,
 def set_job_state(job_id: str, payload: JobStateBody,
                   authorization: str = Header(default=""),
                   db: Session = Depends(get_db)):
-    """Host/Helper 回报 running/failed/captcha/needs_login 等状态。"""
-    device = authenticate_device(db, payload.device_id, authorization)
+    """Host 回报 running/failed/captcha/needs_login 等状态（Host-only）。"""
+    device, _host = authenticate_host(db, payload.device_id, authorization)
     job, reason = update_farm_job_state(
         db, device, job_id, payload.state,
         error_code=payload.error_code, error_message=payload.error_message)
@@ -272,5 +281,5 @@ def set_job_state(job_id: str, payload: JobStateBody,
 def host_commands(device_id: str, authorization: str = Header(default=""),
                   db: Session = Depends(get_db)):
     """Host 轮询 start_requested 任务；返回平台 App 包名/超时/分享目标。"""
-    device = authenticate_device(db, device_id, authorization)
+    device, _host = authenticate_host(db, device_id, authorization)
     return host_commands_payload(db, device)

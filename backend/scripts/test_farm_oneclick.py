@@ -20,6 +20,8 @@ from unittest.mock import patch
 
 _TMP = tempfile.mkdtemp(prefix="farm_oneclick_")
 os.environ["DATABASE_URL"] = f"sqlite:///{(Path(_TMP) / 'farm.db').as_posix()}"
+# 本测试仍用 device_token 模拟 Host；生产默认关闭该兼容分支
+os.environ["FARM_ALLOW_DEVICE_TOKEN_FOR_HOST"] = "1"
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))

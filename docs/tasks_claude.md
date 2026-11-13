@@ -1,113 +1,174 @@
-# AnswerBit 元宝正文与 Kimi 自动分享返工要求
+# Helper 环境检查鉴权返工验收结果
 
-- 日期：2026-11-13
-- 执行方：Claude
+- 日期：2026-11-14
+- 交付方：Claude
 - 验收方：Codex
-- 结论：**不通过**
-- 依据：本轮 `docs/tasks_codex.md` 的真实平台结果
-- 截图口径：**桌面小助手不自动截图；问答对话长图继续由用户手动生成。**
+- 结论：**P0 Helper 环境检查鉴权回归已修复，并通过代码、SQLite、Farm 回归、两套生产部署和真机环境确认。当前没有新的代码级阻断问题。**
 
-## 1. 已通过项
+## 一、已通过项
 
-以下自动测试已由 Codex 重新执行通过：
+### 1. 共享鉴权实现
 
-```text
-python scripts/test_kimi_ready_share_scope.py
-python scripts/test_share_thumb_filter.py
-python scripts/test_quota_partial_answer.py
-python scripts/test_share_failure_keeps_answer.py
-python scripts/test_qwen_share_citations.py
-python scripts/test_share_citations_platforms.py
-python -m compileall -q backend desktop shared scripts
-```
-
-确认：
-
-- 私有 URL 已返回 `share_url_rejected`
-- 剪贴板无变化已返回 `clipboard_unchanged`
-- Kimi 页面就绪和分享范围自动夹具通过
-- EXE 0.1.32 与报告哈希一致
-
-## 2. P0：元宝正文截断
-
-真实批次中腾讯元宝：
+`backend/app/farm_auth.py` 已新增：
 
 ```text
-P1：入库 108 字，公开分享页包含更多厂商
-P3：入库 199 字，公开分享页包含更多厂商
-P2：正常
+authenticate_device_or_host()
 ```
 
-日志出现：
+鉴权分流：
+
+- `abht_` → Host Token；
+- `abfh_` / Helper device_token → device_token；
+- 不依赖 `FARM_ALLOW_DEVICE_TOKEN_FOR_HOST`。
+
+### 2. 路由边界
+
+`POST /api/farm/devices/{device_id}/environment/check`：
+
+- Host Token → 200；
+- Helper device_token → 200；
+- 生产兼容开关关闭时仍可正常由 Helper 检查环境。
+
+Host-only 接口没有放宽：
+
+- device_token 调 `host-commands` → 401；
+- device_token 调 `jobs/{id}/state` → 401；
+- Host Token 调 Helper `share-events` → 401。
+
+### 3. 回归测试
+
+Codex 复跑通过：
 
 ```text
-网络流解析告警：no answer text
+python backend/scripts/test_farm_host_token.py
+farm host token: OK
+
+python backend/scripts/test_farm_api.py
+farm api: OK
+
+python backend/scripts/test_farm_oneclick.py
+farm oneclick: OK
 ```
 
-DOM 回退只取到单个：
+此前的 device_token 最小复现已从 401 变为 200。
 
-```css
-.agent-chat__list__item
+### 4. 两套生产部署
+
+两套容器内均已存在：
+
+```text
+authenticate_device_or_host
 ```
 
-导致正文被当成 complete 入库，错误地显示成功。
+并已用于 `environment/check`。
 
-### 必须修复
+状态：
 
-1. 元宝 DOM 回退必须定位“当前完整回答轮次”，聚合该轮所有正文分块，不能只取最后或第一个 `.agent-chat__list__item`。
-2. 优先使用网络流正文；网络流无正文时才使用完整 DOM 回退。
-3. 增加回答完整性判断：
-   - 与分享页正文长度差异过大时标记不完整；
-   - 只包含一个列表项/单段且分享页明显更长时标记不完整；
-   - 不得将显然截断的回答写成平台 success。
-4. 增加回归测试：
-   - 多个 `.agent-chat__list__item` 组成一条回答；
-   - 网络流无正文、DOM 多块存在；
-   - 分享页更长时不标记 complete；
-   - 单块正常短回答不能被误判。
-5. 用真实元宝账号重采 P1/P3，确认正文与公开分享页一致。
+```text
+geo.zs-sy.com    API/MCP/DB healthy，health=200
+geo.zs-kjhn.cn   API/MCP/DB healthy，health=200
+```
 
-## 3. P1：Kimi 自动分享真实验收
+### 5. 真机环境
 
-当前真实批量 Kimi 分享为 `0/3`，三条链接是人工补抓后通过 MCP 写回。人工补抓只能证明链接有效，不能证明 0.1.32 已解决自动分享。
+生产设备 `abdev_40d8e46dd295`：
 
-必须使用 0.1.32 或返工后的新版本，真实执行：
+- HONOR BSN-AN00
+- Android 16
+- Helper 0.2.5
+- status active
+- environment 时间 2026-11-14 01:59:22
 
-- 连续 3 条 Kimi 提问；
-- 每条正文成功；
-- 每条自动抓到公开分享链接；
-- `share_capture.source` 为 `clipboard`、`dom` 或 `network_api`；
-- 不允许人工补链接后再宣称通过。
+五个平台均 installed：
 
-如果仍失败，提交三条真实 `*-kimi-share` 诊断包。
+- kimi
+- qwen
+- doubao
+- yuanbao
+- deepseek
 
-## 4. P1：Kimi/千问验证码通知实机复核
+环境项：
 
-报告新增了窗口前移和右下角提示卡。需要在新 EXE 中真实验证：
+```text
+host_online=true
+adb_online=true
+appium_running=true
+appium_settings=true
+ui2_driver=true
+ui2_server=true
+```
 
-- 浏览器窗口能恢复并前移；
-- 右下角提示可见；
-- 当前问题保持锁定；
-- 人工验证完成后从原阶段继续；
-- 不重复发送问题。
+### 6. Host Agent 冒烟
 
-千问验证码仍等待后续真实采集自然触发，不专门制造。
+- Host Token `1794592718683484847` 已使用；
+- `environment/check` / `host-commands` 均返回 200；
+- 完成后已吊销；
+- 吊销后返回 401。
 
-## 5. 交付和版本
+### 7. 商品卡未受影响
 
-完成修复后：
+生产复核：
 
-1. 重新构建 Windows EXE，版本高于 0.1.32。
-2. 提供版本、大小、SHA-256、构建时间和 smoke test。
-3. 所有修改纳入正式提交。
-4. 不部署生产、不上传 EXE，等待 Codex 复核。
-5. 完成后将交付报告写入 `docs/tasks_codex.md`。
+- 商品卡总数 15；
+- `product_url` 非空 12；
+- `raw` 非空 12；
+- 目标回答 7 条出现记录；
+- 孤立出现记录 0；
+- 当前统计快照：
 
-## 6. 验收门槛
+```text
+runs_total=5
+with_card=2
+without_card=3
+no_card_rate=60.0
+card_count=12
+linked=12
+unlinked=0
+```
 
-- 元宝 P1/P3 正文完整，不再截断；
-- 元宝真实 3/3 正文通过；
-- Kimi 自动分享真实 3/3 通过；
-- 分享失败不丢正文；
-- 新增和原有回归测试全部通过；
-- EXE 哈希与报告一致。
+## 二、已关闭并转真实场景观察
+
+### 1. 真实验证码接管
+
+当前验收关闭，不阻塞本轮交付。目前只有可控页面/iframe 测试通过，
+等真实采集中自然触发平台验证码时再补充实机验收。
+
+真实触发时再检查：
+
+- 不主动制造高频请求；
+- 真实触发时再验证窗口前移、人工提示、问题锁定、验证后继续、不重复发送、超时冷却；
+- 在真实触发前，不得写成“真实风控验证码验收通过”；
+- 不主动制造高频请求或专门触发风控。
+
+### 2. 元宝原始旧用例
+
+当前验收关闭，不阻塞本轮交付。
+
+两条同品牌真实复采已通过，正文分别为 3261 / 2484 字；多节点聚合测试也通过。
+
+原始 108 / 199 字案例的分享链接未留存，无法逐条重放。后续如再次遇到同类
+短正文回答，再按真实场景补充验证：
+
+- 检查是否聚合同轮全部正文节点；
+- 对比公开分享页长度；
+- 记录 `is_complete` 和分享链接；
+- 不得把新案例写成旧 108/199 字原始用例逐条通过。
+
+### 3. Git 状态（尚未处理）
+
+本轮代码尚未提交 Git。
+
+提交/推送需等用户明确指令；推送目标仍遵循用户规则：
+
+- 默认 GitHub；
+- 只有用户明确要求时才推 Gitee；
+- `mcp_server` 目录不推 Gitee/GitHub。
+
+## 三、验收结论
+
+Helper 环境检查回归可以关闭。
+
+真实验证码接管和元宝原始旧用例均已按用户要求关闭当前验收，转为真实场景观察，
+不再阻塞交付。
+
+当前唯一待处理事项是 Git 提交/推送状态，等待用户明确指令。

@@ -383,6 +383,204 @@ def _collect_network_citations(responses: list,
     return items, summary
 
 
+# --------------------------------------------------------------------------
+# 商品卡：豆包分享页 SSR data-fn-args 里的 render_ecom_card_widget
+# --------------------------------------------------------------------------
+def _decode_card_layers(value, max_layers: int = 10):
+    """商品卡 widget_data 可能被套了多层 JSON 字符串，逐层解开。"""
+    for _ in range(max_layers):
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text or text[0] not in '{["':
+            return value
+        try:
+            value = json.loads(text)
+        except Exception:  # noqa: BLE001
+            return value
+    return value
+
+
+def _looks_like_product_card(node: dict) -> bool:
+    return (
+        ("entity_id" in node or "pid" in node)
+        and ("name" in node or "text" in node)
+        and ("price_info" in node or "shop_info" in node or "price" in node)
+    )
+
+
+def _walk_card_nodes(node, out: list[dict], seen_keys: set, seen_strings: set,
+                     depth: int = 0) -> None:
+    if depth > 400:
+        return
+    if isinstance(node, dict):
+        if str(node.get("widget_id") or "") == "render_ecom_card_widget":
+            _walk_card_nodes(
+                _decode_card_layers(node.get("widget_data") or node.get("render_data") or ""),
+                out, seen_keys, seen_strings, depth + 1)
+        if _looks_like_product_card(node):
+            key = str(node.get("pid") or node.get("entity_id") or node.get("name")
+                      or node.get("text") or "")
+            if key and key not in seen_keys:
+                seen_keys.add(key)
+                out.append(node)
+        for value in node.values():
+            _walk_card_nodes(value, out, seen_keys, seen_strings, depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_card_nodes(item, out, seen_keys, seen_strings, depth + 1)
+    elif isinstance(node, str):
+        if "render_ecom_card_widget" in node or (
+                "entity_id" in node and "price_info" in node):
+            marker = ("str", hash(node))
+            if marker in seen_strings:
+                return
+            seen_strings.add(marker)
+            _walk_card_nodes(_decode_card_layers(node), out, seen_keys,
+                             seen_strings, depth + 1)
+
+
+_KNOWN_BRANDS = (
+    "Flying Eagle", "Rollerblade", "迪卡侬", "乐秀", "米高", "斯威", "飞鹰",
+    "Cannup", "361°", "美洲狮", "罗勒布雷德", "SEBA", "K2", "兰威", "特步",
+    "李宁", "安踏", "华为", "小米",
+)
+
+
+def _explicit_brand(node: dict) -> str:
+    """平台显式给出的品牌字段优先，缺失才走标题/店铺推断。"""
+    for key in ("brand_name", "brandName", "product_brand", "brand"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:200]
+    for key in ("brand_info", "shop_info"):
+        info = node.get(key)
+        if not isinstance(info, dict):
+            continue
+        for sub in ("brand_name", "brandName", "name"):
+            value = info.get(sub)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:200]
+    return ""
+
+
+def _infer_brand(name: str, shop_name: str = "") -> str:
+    """商品卡没有独立品牌字段时，从标题/店铺推断品牌；推断不出返回空。
+
+    只认已知品牌和「品牌/系列 商品」这种明确格式，不猜任意英文单词，
+    避免把 Children、Adult 之类描述词伪造成品牌。
+    """
+    text = f"{name or ''} {shop_name or ''}"
+    low = text.lower()
+    for brand in _KNOWN_BRANDS:
+        if brand.lower() in low:
+            return ("飞鹰" if brand == "Flying Eagle" else brand)[:200]
+    match = re.match(r"^([A-Za-z][A-Za-z0-9.&+ -]{1,30}?)\s*[/|｜]\s*", name or "")
+    if match:
+        return match.group(1).strip()[:200]
+    return ""
+
+
+def _card_from_node(node: dict, position: int = 1) -> dict | None:
+    name = str(node.get("name") or node.get("text") or "").strip()
+    if not name:
+        return None
+    shop = node.get("shop_info") if isinstance(node.get("shop_info"), dict) else {}
+    price_info = node.get("price_info") if isinstance(node.get("price_info"), dict) else {}
+    image = node.get("image_url")
+    if not image and isinstance(node.get("image"), dict):
+        image = node["image"].get("image_url")
+    if not image and isinstance(node.get("images"), list) and node["images"]:
+        first = node["images"][0]
+        image = first.get("image_url") if isinstance(first, dict) else ""
+    price_raw = node.get("price")
+    if price_raw in (None, ""):
+        price_raw = price_info.get("show_price")
+    try:
+        price = float(re.sub(r"[^\d.]", "", str(price_raw or "0")) or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    sell_points = node.get("sell_points") if isinstance(node.get("sell_points"), list) else []
+    promo_tags = "、".join(
+        str(x.get("text") or "").strip()
+        for x in sell_points
+        if isinstance(x, dict) and str(x.get("text") or "").strip()
+    )
+    sku_id = ""
+    sku_detail = ""
+    sku_list = node.get("sku_list") if isinstance(node.get("sku_list"), list) else []
+    if sku_list and isinstance(sku_list[0], dict):
+        sku_id = str(sku_list[0].get("sku_id") or "")
+        sku_detail = " ".join(str(sku_list[0].get("detail") or "").split())
+    product_url = str(
+        node.get("product_detail_schema")
+        or node.get("ecom_search_schema")
+        or node.get("product_url")
+        or ""
+    ).strip()
+    shop_name = str(shop.get("shop_name") or node.get("seller_name") or "")[:200]
+    return {
+        "product_name": name[:300],
+        "brand_name": _explicit_brand(node) or _infer_brand(name, shop_name),
+        "shop_name": shop_name,
+        "price": price,
+        "position": max(1, int(position)),
+        "card_type": "own",
+        "exposure_count": 1,
+        "pid": str(node.get("pid") or node.get("entity_id") or "")[:64],
+        "sku_id": sku_id[:64],
+        "shop_id": str(shop.get("shop_id") or "")[:64],
+        "image_url": str(image or "")[:512],
+        "product_url": product_url[:1000],
+        "price_label": str(node.get("price_label")
+                           or price_info.get("price_subfix") or "")[:32],
+        "sales_text": str(node.get("sales_display") or "")[:64],
+        "promo_tags": promo_tags[:512],
+        "shop_label": "",
+        "sku_detail": sku_detail[:255],
+        "coupon_text": "",
+        "widget": "render_ecom_card_widget",
+        "raw": node,
+    }
+
+
+def extract_product_cards(page_html: str) -> list[dict]:
+    """从豆包分享页 SSR 数据里提取商品卡（标题/图片/链接/价格/原始字段）。
+
+    豆包把回答及商品卡放在 ``data-fn-args`` 属性里，卡片数据是嵌套 JSON 字符串，
+    ``widget_id=render_ecom_card_widget``。没有卡片时返回空列表。
+    """
+    html_text = page_html or ""
+    if "render_ecom_card_widget" not in html_text:
+        return []
+    roots = []
+    for attr in re.findall(r'data-fn-args="([^"]*)"', html_text):
+        if "render_ecom_card_widget" not in attr:
+            continue
+        try:
+            roots.append(json.loads(html_unescape(attr)))
+        except Exception:  # noqa: BLE001
+            continue
+    nodes: list[dict] = []
+    seen_keys: set = set()
+    seen_strings: set = set()
+    for root in roots:
+        _walk_card_nodes(root, nodes, seen_keys, seen_strings)
+    cards: list[dict] = []
+    seen_cards: set = set()
+    for node in nodes:
+        card = _card_from_node(node, len(cards) + 1)
+        if not card:
+            continue
+        key = (card["pid"] or card["product_name"], card["shop_name"])
+        if key in seen_cards:
+            continue
+        seen_cards.add(key)
+        card["position"] = len(cards) + 1
+        cards.append(card)
+    return cards
+
+
 def _normalize_citation_items(items: list[dict], *, share_url: str,
                               platform_code: str) -> list[dict]:
     """解中转、过滤平台自身/静态资源、按真实 URL 去重，最多 200 条。"""
@@ -468,6 +666,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
     source_toggle_clicked = False
     source_dom = ""
     page_html = ""
+    product_cards: list[dict] = []
     response_objects: list = []
     network_summary: list[dict] = []
     api_items: list[dict] = []
@@ -632,6 +831,34 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                         source_dom = page.evaluate(_SOURCE_DOM_JS) or ""
                     except Exception:  # noqa: BLE001
                         source_dom = ""
+                # 商品卡：豆包分享页 SSR 数据在 page HTML 里，先取 HTML 再解析。
+                # 非豆包页面没有 render_ecom_card_widget 标记，解析会立即返回空。
+                try:
+                    page_html = page.content()
+                except Exception:  # noqa: BLE001
+                    page_html = ""
+                try:
+                    product_cards = extract_product_cards(page_html)
+                except Exception:  # noqa: BLE001
+                    product_cards = []
+                # 刚生成的豆包分享页可能先返回正文、数秒后才补全商品卡 SSR 数据。
+                # 首次解析为空时用同一浏览器上下文重新拉取页面 HTML（不改动已渲染
+                # 页面和截图），最多重试 3 次，避免 Farm 新分享漏卡。
+                if not product_cards and (platform_code or "").lower() == "doubao":
+                    for _ in range(3):
+                        try:
+                            page.wait_for_timeout(2000)
+                            fresh = page.request.get(url, timeout=15000)
+                            if not fresh.ok:
+                                continue
+                            fresh_html = fresh.text()
+                            fresh_cards = extract_product_cards(fresh_html)
+                            if fresh_cards:
+                                product_cards = fresh_cards
+                                page_html = fresh_html
+                                break
+                        except Exception:  # noqa: BLE001
+                            break
                 page.screenshot(path=str(tmp_path), full_page=full_page)
             finally:
                 browser.close()
@@ -669,6 +896,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                     "citation_warning": citation_warning,
                     "network_summary": network_summary,
                     "diagnostics_dir": diagnostics_dir,
+                    "product_cards": product_cards,
                     "source_toggle_clicked": source_toggle_clicked}
         os.replace(tmp_path, out_path)
         if diagnostics_tag and needs_diagnostics:
@@ -699,6 +927,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                 "citation_warning": citation_warning,
                 "network_summary": network_summary,
                 "diagnostics_dir": diagnostics_dir,
+                "product_cards": product_cards,
                 "source_toggle_clicked": source_toggle_clicked}
     except Exception as exc:  # noqa: BLE001 尽力而为：失败时保持原缩略图状态
         try:
@@ -715,4 +944,5 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                 "citation_status": citation_status,
                 "citation_warning": citation_warning,
                 "network_summary": network_summary,
+                "product_cards": product_cards,
                 "source_toggle_clicked": source_toggle_clicked}

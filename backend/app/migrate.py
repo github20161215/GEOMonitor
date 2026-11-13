@@ -116,6 +116,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("product_cards", "sku_detail", "VARCHAR(255) DEFAULT ''"),
     ("product_cards", "coupon_text", "VARCHAR(255) DEFAULT ''"),
     ("product_cards", "widget", "VARCHAR(64) DEFAULT ''"),
+    # 2026-11-13：商品卡补商品链接 + 完整原始数据（含卡片未展示字段）
+    ("product_cards", "product_url", "VARCHAR(1000) DEFAULT ''"),
+    ("product_cards", "raw", "JSON NULL"),
     # ---- 正面情况 / 准确改为行级百分率（0~100；NULL = 未判定）----
     ("answer_records", "positive_rate", "DOUBLE NULL"),
     ("answer_records", "accuracy_rate", "DOUBLE NULL"),
@@ -253,8 +256,9 @@ def _migrate_farm_tables(conn) -> list[str]:
     # 交给紧随其后的 Base.metadata.create_all() 按依赖顺序建全部表。
     if not {"prompts", "collect_share_batches", "collect_shares"} <= existing:
         return done
-    for table in (m.FarmDevice.__table__, m.FarmJob.__table__,
-                  m.FarmShareEvent.__table__, m.FarmEnrollmentCode.__table__):
+    for table in (m.FarmDevice.__table__, m.FarmHostToken.__table__,
+                  m.FarmJob.__table__, m.FarmShareEvent.__table__,
+                  m.FarmEnrollmentCode.__table__):
         if table.name in existing:
             continue
         table.create(bind=conn, checkfirst=True)
@@ -333,12 +337,27 @@ def _migrate_farm_job_unique(conn) -> list[str]:
     return done
 
 
+def _migrate_product_card_tables(conn) -> list[str]:
+    """商品卡×回答出现表：老库补建，幂等。"""
+    from . import models as m
+
+    done: list[str] = []
+    existing = set(inspect(conn).get_table_names())
+    if "product_cards" not in existing:
+        return done
+    if "product_card_answers" not in existing:
+        m.ProductCardAnswer.__table__.create(bind=conn, checkfirst=True)
+        done.append("CREATE TABLE `product_card_answers`")
+    return done
+
+
 def upgrade() -> list[str]:
     """执行迁移，返回实际执行的语句列表（用于日志/幂等验证）。"""
     done: list[str] = []
     added: set[tuple[str, str]] = set()
     with engine.begin() as conn:
         done.extend(_migrate_farm_tables(conn))
+        done.extend(_migrate_product_card_tables(conn))
         for table, column, ddl in COLUMNS:
             cols = _existing_columns(conn, table)
             if not cols:  # 表不存在，交给 create_all

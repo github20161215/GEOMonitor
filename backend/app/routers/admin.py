@@ -34,6 +34,8 @@ from sqlalchemy.orm import Session
 
 from .. import collector
 from .. import models as m
+from .. import product_card_service
+from ..farm_auth import generate_host_token, hash_host_token
 from ..collect_rules import COLLECT_RULES
 from .. import vs_standard as vs
 from ..batch_lifecycle import release_previous_day_ai_batches
@@ -351,15 +353,32 @@ def delete_prompt(prompt_id: str, db: Session = Depends(get_db)):
     # 物理删除：连带清理采集记录 / 提及 / 引用 / 标签关联，避免指标被残留数据稀释
     aids = [a.id for a in db.query(m.AnswerRecord).filter(m.AnswerRecord.prompt_id == prompt_id).all()]
     n_t = db.query(m.PromptTagRel).filter(m.PromptTagRel.prompt_id == prompt_id).delete(synchronize_session=False)
+    # P0-D：先按回答清理出现记录（共享卡回填、独占卡删除），再兜底清理
+    # 仍指向该提问、但没有出现记录的历史卡，避免 MySQL 外键阻塞。
+    card_stats = product_card_service.detach_answers(db, aids)
+    prompt_card_stats = product_card_service.detach_prompt(db, prompt_id)
+    for _key in ("removed_links", "removed_orphan_links",
+                 "kept_cards", "relinked_cards", "deleted_cards"):
+        card_stats[_key] = int(card_stats.get(_key, 0)) + int(
+            prompt_card_stats.get(_key, 0))
     n_c = n_m = n_a = 0
     if aids:
         n_c = db.query(m.Citation).filter(m.Citation.answer_id.in_(aids)).delete(synchronize_session=False)
         n_m = db.query(m.AnswerMention).filter(m.AnswerMention.answer_id.in_(aids)).delete(synchronize_session=False)
         n_a = db.query(m.AnswerRecord).filter(m.AnswerRecord.prompt_id == prompt_id).delete(synchronize_session=False)
-    _audit(db, "删除提问（含采集数据）", "prompt", prompt_id, {"query": p.query_str, "answers": n_a, "mentions": n_m, "citations": n_c, "tag_rels": n_t})
+    for _bid in card_stats["brand_ids"] | prompt_card_stats["brand_ids"]:
+        product_card_service.sync_stores(db, _bid)
+    _audit(db, "删除提问（含采集数据）", "prompt", prompt_id, {
+        "query": p.query_str, "answers": n_a, "mentions": n_m,
+        "citations": n_c, "tag_rels": n_t,
+        "product_cards_deleted": int(card_stats["deleted_cards"]),
+        "product_cards_relinked": int(card_stats["relinked_cards"]),
+    })
     db.delete(p)
     db.commit()
-    return {"ok": True, "deleted_answers": n_a, "deleted_citations": n_c}
+    return {"ok": True, "deleted_answers": n_a, "deleted_citations": n_c,
+            "deleted_product_cards": int(card_stats["deleted_cards"]),
+            "relinked_product_cards": int(card_stats["relinked_cards"])}
 
 
 def _apply_tags(db: Session, prompt_id: str, names: list[str]):
@@ -2073,8 +2092,11 @@ def update_share_url(answer_id: str, payload: ShareUrlUpdate, db: Session = Depe
 
 @router.delete("/records/{answer_id}")
 def delete_answer_record(answer_id: str, db: Session = Depends(get_db)):
-    """删除一条回答记录（仅超级管理员）。级联删品牌提及/引用信源/商品卡快照与
-    本地截图（分享页截图 / 对话长图），然后重算该品牌指标。"""
+    """删除一条回答记录（仅超级管理员）。
+
+    级联删品牌提及/引用信源/本回答的商品卡出现记录与本地截图；
+    共享商品卡保留并回填到剩余最新出现，独占商品卡才删除实体（P0-D）。
+    最后重算该品牌指标。"""
     me = get_current_admin()
     if not me or not me.is_super:
         raise HTTPException(403, "只有超级管理员可以删除回答记录")
@@ -2086,24 +2108,34 @@ def delete_answer_record(answer_id: str, db: Session = Depends(get_db)):
         m.AnswerMention.answer_id == answer_id).delete()
     cite_n = db.query(m.Citation).filter(
         m.Citation.answer_id == answer_id).delete()
-    card_n = db.query(m.ProductCard).filter(
-        m.ProductCard.answer_id == answer_id).delete()
+    # P0-D：只删该回答的出现记录；共享卡片保留并回填到剩余最新出现，
+    # 仅当卡片已无任何出现记录时才删除实体。
+    card_stats = product_card_service.detach_answers(db, [answer_id])
+    card_n = int(card_stats["deleted_cards"])
     db.delete(rec)
     db.flush()
+    for _bid in card_stats["brand_ids"]:
+        product_card_service.sync_stores(db, _bid)
     try:  # 级联删本地截图文件，失败不影响记录删除
         for _img in (_SHOT_DIR / f"{answer_id}.png", _SHOT_DIR / f"answer_{answer_id}.png"):
             _img.unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         pass
     _audit(db, "删除回答记录", "record", answer_id,
-           {"brand": brand_id, "citations": cite_n, "cards": card_n})
+           {"brand": brand_id, "citations": cite_n, "cards": card_n,
+            "cards_relinked": int(card_stats["relinked_cards"])})
     db.commit()
     try:
         recompute_run(brand_id=brand_id)
     except Exception:  # noqa: BLE001 指标重算失败不回滚已删数据
         pass
     return {"ok": True, "id": answer_id,
-            "removed": {"citations": cite_n, "product_cards": card_n}}
+            "removed": {
+                "citations": cite_n,
+                "product_cards": card_n,
+                "product_cards_relinked": int(card_stats["relinked_cards"]),
+                "product_card_links": int(card_stats["removed_links"]),
+            }}
 
 
 # ---- 分享页截图：豆包等 AI 分享页为浏览器渲染，只能用无头 Chromium 截屏当缩略图 ----
@@ -3265,6 +3297,102 @@ def fetch_material_url(material_id: str, db: Session = Depends(get_db)):
 
 
 # --------------------------------------------------------------------------
+# Farm 设备 / Host Token（Host Agent 专用短时令牌）
+# --------------------------------------------------------------------------
+class HostTokenCreate(BaseModel):
+    ttl_hours: int = 8
+    scope: str = "host"
+
+
+def _host_token_row(t: m.FarmHostToken) -> dict:
+    return {
+        "id": t.id,
+        "device_id": t.device_id,
+        "scope": t.scope or "host",
+        "created_by": t.created_by or "",
+        "created_at": t.created_at.isoformat() if t.created_at else None,
+        "expires_at": t.expires_at.isoformat() if t.expires_at else None,
+        "last_used_at": t.last_used_at.isoformat() if t.last_used_at else None,
+        "revoked_at": t.revoked_at.isoformat() if t.revoked_at else None,
+    }
+
+
+@router.get("/farm/devices")
+def list_farm_devices(share_id: str = "", status: str = "",
+                      db: Session = Depends(get_db)):
+    """设备列表（Host Token 生成入口用）。"""
+    q = db.query(m.FarmDevice)
+    if share_id:
+        q = q.filter(m.FarmDevice.share_id == share_id)
+    if status:
+        q = q.filter(m.FarmDevice.status == status)
+    rows = q.order_by(m.FarmDevice.last_seen.desc()).limit(200).all()
+    return {"list": [{
+        "id": d.id,
+        "name": d.name or "",
+        "model": d.model or "",
+        "helper_version": d.helper_version or "",
+        "status": d.status or "",
+        "share_id": d.share_id or "",
+        "batch_id": d.batch_id or "",
+        "last_seen": d.last_seen.isoformat() if d.last_seen else None,
+    } for d in rows]}
+
+
+@router.post("/farm/devices/{device_id}/host-tokens")
+def create_farm_host_token(device_id: str, payload: HostTokenCreate,
+                           db: Session = Depends(get_db)):
+    """为设备生成 Host Token；明文只在本响应返回一次，库内只存 SHA-256。"""
+    me = get_current_admin()
+    device = db.get(m.FarmDevice, device_id)
+    if not device:
+        raise HTTPException(404, "设备不存在")
+    if device.status != "active":
+        raise HTTPException(409, "设备未启用，不能生成 Host Token")
+    ttl = max(1, min(int(payload.ttl_hours or 8), 24))
+    raw = generate_host_token()
+    now = now_cn()
+    row = m.FarmHostToken(
+        id=_new_id(), device_id=device.id,
+        token_sha256=hash_host_token(raw), scope="host",
+        created_by=(me.username if me else "system")[:100],
+        created_at=now, expires_at=now + timedelta(hours=ttl),
+    )
+    db.add(row)
+    _audit(db, "生成 Host Token", "farm_host_token", row.id,
+           {"device_id": device.id, "ttl_hours": ttl},
+           target_name=device.name or device.id)
+    db.commit()
+    data = _host_token_row(row)
+    data["token"] = raw  # 明文只返回一次
+    return data
+
+
+@router.get("/farm/devices/{device_id}/host-tokens")
+def list_farm_host_tokens(device_id: str, db: Session = Depends(get_db)):
+    rows = (
+        db.query(m.FarmHostToken)
+        .filter(m.FarmHostToken.device_id == device_id)
+        .order_by(m.FarmHostToken.created_at.desc()).limit(100).all()
+    )
+    return {"list": [_host_token_row(x) for x in rows]}
+
+
+@router.delete("/farm/devices/{device_id}/host-tokens/{token_id}")
+def revoke_farm_host_token(device_id: str, token_id: str,
+                           db: Session = Depends(get_db)):
+    row = db.get(m.FarmHostToken, token_id)
+    if not row or row.device_id != device_id:
+        raise HTTPException(404, "Host Token 不存在")
+    if row.revoked_at is None:
+        row.revoked_at = now_cn()
+        _audit(db, "吊销 Host Token", "farm_host_token", row.id,
+               {"device_id": device_id})
+    db.commit()
+    return {"ok": True, "id": row.id, "revoked_at": row.revoked_at.isoformat()}
+
+
+# --------------------------------------------------------------------------
 # 商品卡 / 店铺
 # --------------------------------------------------------------------------
 class CardUpdate(BaseModel):
@@ -3286,6 +3414,8 @@ def update_card(card_id: str, payload: CardUpdate, db: Session = Depends(get_db)
     for k, v in changed.items():
         setattr(c, k, v)
     _audit(db, "编辑商品卡", "product_card", card_id, changed)
+    # 店铺聚合跟随商品卡（含改店铺名/曝光），与 MCP 手工接口同一服务（P0-B）
+    product_card_service.sync_stores(db, c.brand_id)
     db.commit()
     return row(c)
 
@@ -3295,9 +3425,17 @@ def delete_card(card_id: str, db: Session = Depends(get_db)):
     c = db.get(m.ProductCard, card_id)
     if not c:
         raise HTTPException(404, "card not found")
+    brand_id = c.brand_id
     _audit(db, "删除商品卡", "product_card", card_id,
            {"product": c.product_name}, target_name=c.product_name)
+    # P0-D：显式删除出现记录，不依赖 MySQL CASCADE，SQLite 也不留孤立行
+    db.query(m.ProductCardAnswer).filter(
+        m.ProductCardAnswer.card_id == card_id
+    ).delete(synchronize_session=False)
     db.delete(c)
+    db.flush()
+    # 删除后同步店铺曝光：自动店铺无卡命中会被移除（P0-B）
+    product_card_service.sync_stores(db, brand_id)
     db.commit()
     return {"ok": True}
 
@@ -3351,6 +3489,9 @@ def create_card(payload: CardCreate, db: Session = Depends(get_db)):
         created_at=now_cn(),
     )
     db.add(c)
+    db.flush()
+    # 新增卡片后同步店铺聚合（P0-B）
+    product_card_service.sync_stores(db, payload.brand_id)
     _audit(db, "新增商品卡", "product_card", c.id, {"product": c.product_name})
     db.commit()
     return row(c)

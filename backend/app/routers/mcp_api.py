@@ -32,11 +32,12 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .. import collector
 from .. import models as m
+from .. import product_card_service
 from ..collect_batch import should_replace_citations
 from ..database import get_db
 from .. import vs_standard as vs
@@ -1812,6 +1813,10 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
     - answer_id + share_url：用传入的新链接采集，成功后原子修正记录的分享链接和平台；
       新链接无效时返回 422，采集失败时数据库保持原状。
     - share_url + prompt_id 模式：新建记录；相同品牌和分享链接已存在时复用原记录。
+    - 商品卡：分享页解析出的卡片与 Farm 共用同一落库服务，在事务提交前写入，
+      返回值带 product_card_count / created / updated / linked；卡片失败不影响正文入库。
+    - 权限边界：本接口只要求 records 模块权限。商品卡是所采集回答的派生产物，
+      records 令牌允许间接写商品卡，不额外要求 products 权限（回归测试已固定该边界）。
     """
     ctx.ensure("records")
 
@@ -2006,6 +2011,23 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
                     ))
                 citations_replaced = True
 
+        # 商品卡：与 Farm 共用同一落库服务（合并语义 + SAVEPOINT 原子性）。
+        # 卡片写失败不影响正文、信源和截图入库；返回值会带出失败原因。
+        product_card_stats = {"total": 0, "created": 0, "updated": 0, "linked": 0}
+        product_card_error = ""
+        try:
+            product_card_stats = product_card_service.write_product_cards(
+                ctx.db, brand=brand, prompt=prompt, rec=rec,
+                platform_code=platform_code or rec.platform_code or "share",
+                cards=shot.get("product_cards") or [],
+                source="mcp",
+                owner_admin_id=ctx.admin.id,
+                owner_admin_name=ctx.admin.username,
+            )
+        except Exception as exc:  # noqa: BLE001 卡片失败绝不影响正文/信源/截图入库
+            product_card_error = str(exc)[:500]
+            log.warning("MCP 分享链接商品卡写入失败 answer=%s: %s", rec.id, exc)
+
         screenshot_ok = bool(shot.get("ok"))
         if screenshot_ok:
             final_shot = SHOT_DIR / f"{rec.id}.png"
@@ -2048,6 +2070,12 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             "screenshot_ok": screenshot_ok,
             "source_toggle_clicked": bool(shot.get("source_toggle_clicked")),
             "screenshot_error": "" if screenshot_ok else (shot.get("reason") or ""),
+            # 商品卡落库统计（与 Farm 共用同一服务；失败时 count 为 0）
+            "product_card_count": int(product_card_stats.get("total") or 0),
+            "product_card_created": int(product_card_stats.get("created") or 0),
+            "product_card_updated": int(product_card_stats.get("updated") or 0),
+            "product_card_linked": int(product_card_stats.get("linked") or 0),
+            "product_card_error": product_card_error,
         }
 
 
@@ -2055,19 +2083,26 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
 def delete_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
     """删除一条回答记录（有 records 模块权限的令牌即可操作，不按归属限制）。
 
-    会一并删除该回答的引用信源与商品卡快照。
+    会一并删除该回答的引用信源与商品卡出现记录（P0-D）：
+    共享商品卡保留并回填到剩余最新出现，独占商品卡才删除实体。
+    与后台删除路径共用 ``product_card_service.detach_answers()``。
     """
     ctx.ensure("records")
     with _traced(ctx, "record_delete", "records", "delete", {"id": answer_id}) as box:
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
+        brand_id = rec.brand_id
         cite_n = ctx.db.query(m.Citation).filter(
             m.Citation.answer_id == answer_id).delete()
-        card_n = ctx.db.query(m.ProductCard).filter(
-            m.ProductCard.answer_id == answer_id).delete()
+        # P0-D：与后台删除路径共用同一清理函数；只删本回答的出现记录，
+        # 共享卡片回填到剩余最新出现，独占卡片才删除实体。
+        card_stats = product_card_service.detach_answers(ctx.db, [answer_id])
+        card_n = int(card_stats["deleted_cards"])
         ctx.db.delete(rec)
         ctx.db.flush()
+        for _bid in card_stats["brand_ids"]:
+            product_card_service.sync_stores(ctx.db, _bid)
         # 级联删除本地截图文件（分享页截图 / 对话长图），失败不影响记录删除
         try:
             for _img in (SHOT_DIR / f"{answer_id}.png", SHOT_DIR / f"answer_{answer_id}.png"):
@@ -2076,7 +2111,12 @@ def delete_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
             log.warning("级联删除记录截图失败 id=%s: %s", answer_id, exc)
         box["count"] = 1
         return {"ok": True, "id": answer_id,
-                "removed": {"citations": cite_n, "product_cards": card_n}}
+                "removed": {
+                    "citations": cite_n,
+                    "product_cards": card_n,
+                    "product_cards_relinked": int(card_stats["relinked_cards"]),
+                    "product_card_links": int(card_stats["removed_links"]),
+                }}
 
 
 @mcp_router.post("/records/{answer_id}/share-shot")
@@ -2153,6 +2193,8 @@ class ProductCardIn(BaseModel):
     sku_id: str = ""
     shop_id: str = ""
     image_url: str = ""
+    product_url: str = ""
+    raw: dict = {}
     price_label: str = ""
     sales_text: str = ""
     promo_tags: str = ""
@@ -2179,6 +2221,8 @@ class ProductCardPatch(BaseModel):
     sku_id: Optional[str] = None
     shop_id: Optional[str] = None
     image_url: Optional[str] = None
+    product_url: Optional[str] = None
+    raw: Optional[dict] = None
     price_label: Optional[str] = None
     sales_text: Optional[str] = None
     promo_tags: Optional[str] = None
@@ -2227,56 +2271,6 @@ def _resolve_card_scope(
         if not group or group.brand_id != brand_id:
             raise HTTPException(404, f"提问分组不存在或不属于该品牌：{group_id}")
     return prompt_id, group_id, answer_id
-
-
-def _sync_stores(db: Session, brand_id: str) -> tuple[int, int]:
-    """按商品卡刷新店铺曝光：店铺层是商品卡的实际命中聚合，不存在则补建。"""
-    cards = db.query(m.ProductCard).filter(m.ProductCard.brand_id == brand_id).all()
-    exposure: dict[str, int] = {}
-    platforms: dict[str, dict[str, int]] = {}
-    for c in cards:
-        name = (c.shop_name or "").strip()
-        if not name:
-            continue
-        exposure[name] = exposure.get(name, 0) + max(c.exposure_count or 0, 1)
-        platforms.setdefault(name, {})
-        code = c.platform_code or "doubao"
-        platforms[name][code] = platforms[name].get(code, 0) + 1
-
-    stores = {
-        s.name: s
-        for s in db.query(m.Store).filter(m.Store.brand_id == brand_id).all()
-    }
-    created = updated = 0
-    for name, exp in exposure.items():
-        store = stores.get(name)
-        if store:
-            if (store.exposure_count or 0) != exp:
-                store.exposure_count = exp
-                updated += 1
-            continue
-        code = max(platforms.get(name, {"doubao": 0}).items(), key=lambda kv: kv[1])[0]
-        db.add(m.Store(
-            id=f"ST-{_new_id()[-12:]}",
-            brand_id=brand_id,
-            name=name[:200],
-            platform=code,
-            exposure_count=exp,
-        ))
-        created += 1
-
-    # 反向清理：卡片被删/改店铺后，旧店铺不能保留过期曝光，否则 reach_stores 会虚高；
-    # 由商品卡自动建出来的店铺（id 前缀 ST-）若已无任何卡片命中，直接移除，避免店铺数虚增。
-    for name, store in stores.items():
-        if name in exposure:
-            continue
-        if (store.id or "").startswith("ST-"):
-            db.delete(store)
-            updated += 1
-        elif (store.exposure_count or 0) != 0:
-            store.exposure_count = 0
-            updated += 1
-    return created, updated
 
 
 def _card_rows(ctx: McpContext, cards: list) -> list[dict]:
@@ -2367,21 +2361,24 @@ def product_card_stats(
         if end_dt:
             run_rows = run_rows.filter(m.AnswerRecord.collected_at < end_dt)
         run_rows = run_rows.all()  # [(answer_id, prompt_group_id), ...]
-        # 挂卡判定用全量卡（卡是快照，不按窗口），避免"卡晚于窗口"时漏判
-        linked = (
-            ctx.db.query(m.AnswerRecord.id, m.Prompt.group_id)
-            .join(m.ProductCard, m.ProductCard.answer_id == m.AnswerRecord.id)
-            .join(m.Prompt, m.AnswerRecord.prompt_id == m.Prompt.id)
-            .filter(m.ProductCard.brand_id == brand_id, m.ProductCard.card_type == "own")
+        # 挂卡判定用全量出现记录（卡是快照，不按窗口），避免"卡晚于窗口"时漏判。
+        # product_cards.answer_id 只保留最新一次出现，历史回答的归属在
+        # product_card_answers 里；迁移前写入、没有出现记录的卡回退到 answer_id。
+        # 与后台 /api/product-cards、/api/products/flow 共用同一口径（P0-A）。
+        answers_own = product_card_service.linked_answer_ids(
+            ctx.db, brand_id, own_only=True)
+        answers_any = product_card_service.linked_answer_ids(ctx.db, brand_id)
+        appeared_ids = product_card_service.appeared_card_ids(ctx.db, brand_id)
+        appearance_groups: dict[str, set[str]] = {}
+        for cid, gid in (
+            ctx.db.query(m.ProductCardAnswer.card_id, m.ProductCardAnswer.group_id)
+            .join(m.ProductCard, m.ProductCardAnswer.card_id == m.ProductCard.id)
+            .filter(m.ProductCard.brand_id == brand_id,
+                    m.ProductCardAnswer.group_id.isnot(None))
             .all()
-        )
-        answers_own = {aid for aid, _ in linked}
-        answers_any = {aid for (aid,) in (
-            ctx.db.query(m.AnswerRecord.id)
-            .join(m.ProductCard, m.ProductCard.answer_id == m.AnswerRecord.id)
-            .filter(m.ProductCard.brand_id == brand_id)
-            .all()
-        )}
+        ):
+            if cid and gid:
+                appearance_groups.setdefault(gid, set()).add(cid)
         ans_group = {aid: gid for aid, gid in (
             ctx.db.query(m.AnswerRecord.id, m.Prompt.group_id)
             .join(m.Prompt, m.AnswerRecord.prompt_id == m.Prompt.id)
@@ -2397,7 +2394,12 @@ def product_card_stats(
         groups = ctx.db.query(m.PromptGroup).filter(m.PromptGroup.brand_id == brand_id).all()
         group_rows = []
         for g in groups:
-            gcards = [c for c in cards if c.group_id == g.id]
+            # 分组卡数按出现记录归组；无出现记录的历史卡才回退到实体 group_id。
+            gcard_ids = set(appearance_groups.get(g.id, set())) | {
+                c.id for c in cards
+                if c.id not in appeared_ids and c.group_id == g.id
+            }
+            gcards = [c for c in cards if c.id in gcard_ids]
             grows = [rid for rid, gid in run_rows if gid == g.id]
             g_with = sum(1 for rid in grows if ans_group.get(rid) == g.id)
             group_rows.append({
@@ -2496,8 +2498,11 @@ def product_card_stats(
                 "own_share": round(own_exp / (own_exp + other_exp) * 100, 2) if (own_exp + other_exp) else 0,
                 "avg_position": round(sum(positions) / len(positions), 2) if positions else 0,
                 "reach_stores": sum(1 for s in stores if (s.exposure_count or 0) > 0),
-                "linked_count": sum(1 for c in cards if c.answer_id),
-                "unlinked_count": sum(1 for c in cards if not c.answer_id),
+                # linked = 卡片实体有关联回答（出现记录或最新 answer_id）
+                "linked_count": sum(
+                    1 for c in cards if c.answer_id or c.id in appeared_ids),
+                "unlinked_count": sum(
+                    1 for c in cards if not (c.answer_id or c.id in appeared_ids)),
                 "snapshot_at": observations[-1].isoformat() if observations else None,
                 # 回答运行层：窗口内逐条回答判定是否出卡（「不含商品卡」对齐企点商品GEO 漏斗）
                 "runs_total": runs_total,
@@ -2571,11 +2576,27 @@ def list_product_cards(
         if brand_id:
             query = query.filter(m.ProductCard.brand_id == brand_id)
         if prompt_id:
-            query = query.filter(m.ProductCard.prompt_id == prompt_id)
+            query = query.filter(or_(
+                m.ProductCard.prompt_id == prompt_id,
+                m.ProductCard.id.in_(
+                    select(m.ProductCardAnswer.card_id)
+                    .where(m.ProductCardAnswer.prompt_id == prompt_id)),
+            ))
         if group_id:
-            query = query.filter(m.ProductCard.group_id == group_id)
+            query = query.filter(or_(
+                m.ProductCard.group_id == group_id,
+                m.ProductCard.id.in_(
+                    select(m.ProductCardAnswer.card_id)
+                    .where(m.ProductCardAnswer.group_id == group_id)),
+            ))
         if answer_id:
-            query = query.filter(m.ProductCard.answer_id == answer_id)
+            # 卡片实体只存最新回答；按历史回答查询要回落到出现记录表
+            query = query.filter(or_(
+                m.ProductCard.answer_id == answer_id,
+                m.ProductCard.id.in_(
+                    select(m.ProductCardAnswer.card_id)
+                    .where(m.ProductCardAnswer.answer_id == answer_id)),
+            ))
         if platform:
             query = query.filter(m.ProductCard.platform_code == platform)
         if card_type:
@@ -2608,6 +2629,27 @@ def list_product_cards(
             query.order_by(m.ProductCard.exposure_count.desc(), m.ProductCard.position.asc()),
             page, page_size)
         rows = _card_rows(ctx, items)
+        if answer_id:
+            # 按历史回答查询时，用出现记录还原当时的归属/位置，
+            # 不能把卡片实体当前（最新）的 answer_id 返回给调用方。
+            seen = {
+                card_id: (aid, pid, gid, pos)
+                for card_id, aid, pid, gid, pos in (
+                    ctx.db.query(
+                        m.ProductCardAnswer.card_id,
+                        m.ProductCardAnswer.answer_id,
+                        m.ProductCardAnswer.prompt_id,
+                        m.ProductCardAnswer.group_id,
+                        m.ProductCardAnswer.position,
+                    ).filter(m.ProductCardAnswer.answer_id == answer_id).all()
+                )
+            }
+            for row in rows:
+                if row["id"] in seen:
+                    row["answer_id"] = seen[row["id"]][0]
+                    row["prompt_id"] = seen[row["id"]][1]
+                    row["group_id"] = seen[row["id"]][2]
+                    row["position"] = seen[row["id"]][3]
         box["count"] = len(rows)
         return _paged(rows, total, page, page_size)
 
@@ -2671,6 +2713,8 @@ def create_product_card(payload: ProductCardIn, ctx: McpContext = Depends(mcp_au
             sku_id=(payload.sku_id or "").strip()[:64],
             shop_id=(payload.shop_id or "").strip()[:64],
             image_url=(payload.image_url or "").strip()[:512],
+            product_url=(payload.product_url or "").strip()[:1000],
+            raw=payload.raw or {},
             price_label=(payload.price_label or "").strip()[:32],
             sales_text=(payload.sales_text or "").strip()[:64],
             promo_tags=(payload.promo_tags or "").strip()[:512],
@@ -2689,7 +2733,7 @@ def create_product_card(payload: ProductCardIn, ctx: McpContext = Depends(mcp_au
         )
         ctx.db.add(card)
         ctx.db.flush()
-        _sync_stores(ctx.db, payload.brand_id)
+        product_card_service.sync_stores(ctx.db, payload.brand_id)
         ctx.db.commit()
         box["count"] = 1
         return _card_rows(ctx, [card])[0]
@@ -2720,6 +2764,7 @@ def update_product_card(card_id: str, payload: ProductCardPatch, ctx: McpContext
                 changed[key] = str(changed[key] or "").strip()[:200]
         # 平台商品卡原始字段：统一去空白并按列宽截断
         for key, width in (("pid", 64), ("sku_id", 64), ("shop_id", 64), ("image_url", 512),
+                           ("product_url", 1000),
                            ("price_label", 32), ("sales_text", 64), ("promo_tags", 512),
                            ("shop_label", 64), ("sku_detail", 255), ("coupon_text", 255),
                            ("widget", 64)):
@@ -2752,7 +2797,7 @@ def update_product_card(card_id: str, payload: ProductCardPatch, ctx: McpContext
             setattr(card, k, v)
         card.updated_at = now_cn()
         ctx.db.flush()
-        _sync_stores(ctx.db, card.brand_id)
+        product_card_service.sync_stores(ctx.db, card.brand_id)
         ctx.db.commit()
         box["count"] = 1
         return _card_rows(ctx, [card])[0]
@@ -2769,9 +2814,13 @@ def delete_product_card(card_id: str, ctx: McpContext = Depends(mcp_auth)):
             raise HTTPException(404, "商品卡不存在")
         ctx.ensure_write(card)
         brand_id, name = card.brand_id, card.product_name
+        # P0-D：显式删除出现记录，不依赖 MySQL CASCADE，SQLite 也不留孤立行
+        ctx.db.query(m.ProductCardAnswer).filter(
+            m.ProductCardAnswer.card_id == card_id
+        ).delete(synchronize_session=False)
         ctx.db.delete(card)
         ctx.db.flush()
-        _sync_stores(ctx.db, brand_id)
+        product_card_service.sync_stores(ctx.db, brand_id)
         ctx.db.commit()
         box["count"] = 1
         return {"ok": True, "id": card_id, "product_name": name}
@@ -2872,6 +2921,7 @@ def import_product_cards(payload: ProductCardImportIn, ctx: McpContext = Depends
                 "sku_id": _txt("sku_id", 64),
                 "shop_id": _txt("shop_id", 64),
                 "image_url": _txt("image_url", 512),
+                "product_url": _txt("product_url", 1000),
                 "price_label": _txt("price_label", 32),
                 "sales_text": _txt("sales_text", 64),
                 "promo_tags": _txt("promo_tags", 512),
@@ -2880,6 +2930,7 @@ def import_product_cards(payload: ProductCardImportIn, ctx: McpContext = Depends
                 "coupon_text": _txt("coupon_text", 255),
                 "widget": _txt("widget", 64),
             }
+            raw_value = item.get("raw") if isinstance(item.get("raw"), dict) else None
             if card:
                 card.price = price
                 card.position = position
@@ -2891,6 +2942,8 @@ def import_product_cards(payload: ProductCardImportIn, ctx: McpContext = Depends
                 for k, v in extra.items():
                     if v:  # 空值不覆盖已有值，避免二次导入把详情冲掉
                         setattr(card, k, v)
+                if raw_value:
+                    card.raw = raw_value
                 card.last_seen_at = now
                 card.updated_at = now
                 updated += 1
@@ -2915,6 +2968,7 @@ def import_product_cards(payload: ProductCardImportIn, ctx: McpContext = Depends
                     source="mcp",
                     owner_admin_id=ctx.admin.id,
                     owner_admin_name=ctx.admin.username,
+                    raw=raw_value or {},
                     **extra,
                 )
                 ctx.db.add(card)
@@ -2924,7 +2978,7 @@ def import_product_cards(payload: ProductCardImportIn, ctx: McpContext = Depends
                 created += 1
             ids.append(card.id)
         ctx.db.flush()
-        stores_created, stores_updated = _sync_stores(ctx.db, payload.brand_id)
+        stores_created, stores_updated = product_card_service.sync_stores(ctx.db, payload.brand_id)
         ctx.db.commit()
         box["count"] = created + updated
         return {

@@ -57,6 +57,7 @@ class HostAgent:
         self.server = args.server.rstrip("/")
         self.device_id = args.device_id
         self.token = args.token
+        self.host_token = (getattr(args, "host_token", "") or "").strip()
         self.serial = args.serial
         self.appium_url = args.appium.rstrip("/")
         self.execute = args.execute
@@ -64,7 +65,9 @@ class HostAgent:
         self.interval = max(2, args.interval)
 
     def headers(self):
-        return {"Authorization": f"Bearer {self.token}",
+        # Host Token 优先；未配置时回退 device_token（本地调试兼容期）
+        token = self.host_token or self.token
+        return {"Authorization": f"Bearer {token}",
                 "Accept": "application/json"}
 
     def api(self, method, path, body=None, timeout=20):
@@ -284,8 +287,13 @@ class HostAgent:
             time.sleep(1)
             driver.execute_script("mobile: type", {"text": query})
             time.sleep(1)
-            self.adb("shell", "input", "tap", str(int(w * 0.89)),
-                     str(int(h * 0.94)))
+            if package == "com.larus.nova":
+                # 豆包发送键是无文字蓝色上箭头；实测坐标比例（1280x2788）。
+                self.adb("shell", "input", "tap", str(int(w * 0.861)),
+                         str(int(h * 0.947)))
+            else:
+                self.adb("shell", "input", "tap", str(int(w * 0.89)),
+                         str(int(h * 0.94)))
         finally:
             self._quit(driver)
             self.adb("shell", "am", "force-stop",
@@ -358,6 +366,18 @@ class HostAgent:
                 pass
             raise
 
+    def _find_by_resource_id(self, driver, resource_id: str):
+        from appium.webdriver.common.appiumby import AppiumBy
+        try:
+            el = driver.find_element(
+                AppiumBy.ANDROID_UIAUTOMATOR,
+                f'new UiSelector().resourceId("{resource_id}")')
+            if el.is_displayed():
+                return el
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     def _find_clickable(self, driver, texts):
         from appium.webdriver.common.appiumby import AppiumBy
         for text in texts:
@@ -415,31 +435,76 @@ class HostAgent:
                 box.clear()
             except Exception:  # noqa: BLE001
                 pass
-            box.send_keys(query)
-            send = self._find_clickable(driver, ["发送", "Send"])
-            if send:
-                self._tap(driver, send)
-            else:
-                driver.press_keycode(66)  # 兜底：回车发送
-            deadline = time.time() + timeout
-            stable = 0
-            # Compose 页面 driver.page_source 会卡死；改用控件探测：
-            # “停止”消失且“分享”出现，连续两次即认为回答结束。
             stop_markers = ("停止生成", "停止回答", "停止输出",
                             "Stop generating", "Stop")
-            while time.time() < deadline:
-                time.sleep(2)
-                stop = self._find_clickable(driver, list(stop_markers))
-                share_now = self._find_clickable(driver, ["分享", "Share"])
-                if share_now and not stop:
-                    stable += 1
-                    if stable >= 2:
-                        break
+
+            def _share_elements():
+                return driver.find_elements(
+                    AppiumBy.ANDROID_UIAUTOMATOR,
+                    'new UiSelector().descriptionContains("分享")')
+
+            # 豆包：旧回答的分享按钮也在控件树里，滚到最新回答底部后取最后一个，
+            # 否则会分享到上一轮回答。
+            box.send_keys(query)
+            if package == "com.larus.nova":
+                # 豆包输入框右侧是 ImageView 发送键；回车不会发送。
+                send = self._find_by_resource_id(
+                    driver, "com.larus.nova:id/action_send")
+                if send:
+                    self._tap(driver, send)
                 else:
-                    stable = 0
-            share = self._find_clickable(driver, ["分享", "Share"])
-            if not share:
-                raise RuntimeError("回答结束但找不到分享按钮")
+                    driver.press_keycode(66)
+            else:
+                send = self._find_clickable(driver, ["发送", "Send"])
+                if send:
+                    self._tap(driver, send)
+                else:
+                    driver.press_keycode(66)  # 兜底：回车发送
+
+            deadline = time.time() + timeout
+            stable = 0
+            share = None
+            if package == "com.larus.nova":
+                w, h = self.screen_size()
+                while time.time() < deadline:
+                    time.sleep(4)
+                    # 豆包回答操作栏不在当前视口时不会出现在控件树里；
+                    # 反复滚到最新回答底部，让「分享」进入可见区域。
+                    for _ in range(4):
+                        self.adb("shell", "input", "swipe",
+                                 str(w // 2), str(int(h * 0.75)),
+                                 str(w // 2), str(int(h * 0.25)), "250")
+                        time.sleep(0.3)
+                    shares = _share_elements()
+                    if shares:
+                        share = shares[-1]
+                        stop = self._find_clickable(driver, list(stop_markers))
+                        if not stop:
+                            stable += 1
+                            if stable >= 2:
+                                break
+                        else:
+                            stable = 0
+                    else:
+                        stable = 0
+                if share is None:
+                    raise RuntimeError("回答结束但找不到分享按钮")
+            else:
+                # Compose 页面 driver.page_source 会卡死；改用控件探测：
+                # “停止”消失且“分享”出现，连续两次即认为回答结束。
+                while time.time() < deadline:
+                    time.sleep(2)
+                    stop = self._find_clickable(driver, list(stop_markers))
+                    share_now = self._find_clickable(driver, ["分享", "Share"])
+                    if share_now and not stop:
+                        stable += 1
+                        if stable >= 2:
+                            break
+                    else:
+                        stable = 0
+                share = self._find_clickable(driver, ["分享", "Share"])
+                if not share:
+                    raise RuntimeError("回答结束但找不到分享按钮")
             self._tap(driver, share)
             time.sleep(1.5)
             copy = self._find_clickable(driver, ["复制链接", "Copy link", "复制"])
@@ -507,6 +572,8 @@ def main() -> int:
                     help="例如 https://geo.zs-sy.com/geomonitor")
     ap.add_argument("--device-id", default=os.getenv("ANSWERBIT_DEVICE_ID", ""))
     ap.add_argument("--token", default=os.getenv("ANSWERBIT_DEVICE_TOKEN", ""))
+    ap.add_argument("--host-token", default=os.getenv("ANSWERBIT_HOST_TOKEN", ""),
+                    help="Host 专用令牌（abht_）；优先于 --token")
     ap.add_argument("--serial", default=os.getenv("ANSWERBIT_ADB_SERIAL", ""))
     ap.add_argument("--appium", default="http://127.0.0.1:4723")
     ap.add_argument("--apk-dir", default="", help="Appium Settings/Ui2 APK 目录")
@@ -514,8 +581,10 @@ def main() -> int:
                     help="允许操作手机；默认只检查环境")
     ap.add_argument("--interval", type=int, default=3)
     args = ap.parse_args()
-    if not (args.server and args.device_id and args.token and args.serial):
-        ap.error("必须提供 --server / --device-id / --token / --serial")
+    if not (args.server and args.device_id and args.serial
+            and (args.host_token or args.token)):
+        ap.error("必须提供 --server / --device-id / --serial，"
+                 "以及 --host-token 或 --token")
     HostAgent(args).run_forever()
     return 0
 

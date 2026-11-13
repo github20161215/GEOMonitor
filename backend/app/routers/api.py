@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from .. import metrics
 from .. import models as m
+from .. import product_card_service
 
 
 def _apply_filters_pub(q, brand_id: str, **f):
@@ -1731,18 +1732,14 @@ def answer_screenshot(answer_id: str, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 @router.get("/products/flow")
 def product_flow(brand_id: str, db: Session = Depends(get_db)):
-    """商品卡快照。
+    """商品卡快照 + 回答运行层。
 
-    与旧版的区别（旧版三处造假，这里全部去掉）：
-      - 删掉 none_exp = total * 0.18（凭空造出"不含商品卡"的数量）
-      - 删掉 trigger_rate = len(cards)/prompt_total（量纲错：卡片数 ÷ 提问数）
-      - 删掉"含/不含商品卡"这类需要时间序列的漏斗口径
-
-    为什么不再给"触发率"和"不含商品卡数"：
-      商品卡表存的是**当前时点快照**，14 张卡只有 1 个观测时点。
-      要算"触发率"必须有"每个回答有没有带卡"的逐条记录，
-      而 product_cards 不是这个粒度。宁可不说，也不能编。
-      需要这个指标时，应新增 answer_product_card 明细表（参见文档 P2）。
+    与旧版的区别：
+      - 不再用 none_exp = total * 0.18 凭空造「不含商品卡」数量；
+      - 含卡判定以 ``product_card_answers`` 出现记录为准（P0-A）；
+      - 历史卡没有出现记录时才回退到 ``product_cards.answer_id`` /
+        ``product_cards.group_id``；
+      - 回答运行层（runs_*）与 MCP ``product_card_stats`` 同口径。
     """
     _brand_or_404(db, brand_id)
     cards = db.query(m.ProductCard).filter(m.ProductCard.brand_id == brand_id).all()
@@ -1763,10 +1760,43 @@ def product_flow(brand_id: str, db: Session = Depends(get_db)):
         {"name": "竞品商品卡", "count": len(other), "type": "other"},
     ]
 
+    # 回答运行层：商品卡是快照，不按时间过滤；回答取全量。
+    linked_any = product_card_service.linked_answer_ids(db, brand_id)
+    linked_own = product_card_service.linked_answer_ids(db, brand_id, own_only=True)
+    appeared_ids = product_card_service.appeared_card_ids(db, brand_id)
+    appearance_groups: dict[str, set[str]] = {}
+    for cid, gid in (
+        db.query(m.ProductCardAnswer.card_id, m.ProductCardAnswer.group_id)
+        .join(m.ProductCard, m.ProductCardAnswer.card_id == m.ProductCard.id)
+        .filter(m.ProductCard.brand_id == brand_id,
+                m.ProductCardAnswer.group_id.isnot(None))
+        .all()
+    ):
+        if cid and gid:
+            appearance_groups.setdefault(gid, set()).add(cid)
+    run_rows = (
+        db.query(m.AnswerRecord.id, m.Prompt.group_id)
+        .outerjoin(m.Prompt, m.AnswerRecord.prompt_id == m.Prompt.id)
+        .filter(m.AnswerRecord.brand_id == brand_id)
+        .all()
+    )
+    runs_total = len(run_rows)
+    runs_with_card = sum(1 for rid, _ in run_rows if rid in linked_any)
+    runs_own_card = sum(1 for rid, _ in run_rows if rid in linked_own)
+    runs_competitor_only = runs_with_card - runs_own_card
+    runs_without_card = max(0, runs_total - runs_with_card)
+
     groups = db.query(m.PromptGroup).filter(m.PromptGroup.brand_id == brand_id).all()
     group_rows = []
     for g in groups:
-        gcards = [c for c in cards if c.group_id == g.id]
+        # 分组卡数按出现记录归组；无出现记录的历史卡才回退到实体 group_id。
+        gcard_ids = set(appearance_groups.get(g.id, set())) | {
+            c.id for c in cards
+            if c.id not in appeared_ids and c.group_id == g.id
+        }
+        gcards = [c for c in cards if c.id in gcard_ids]
+        grows = [rid for rid, gid in run_rows if gid == g.id]
+        g_with = sum(1 for rid in grows if rid in linked_any)
         group_rows.append(
             {
                 "id": g.id,
@@ -1774,6 +1804,9 @@ def product_flow(brand_id: str, db: Session = Depends(get_db)):
                 "count": db.query(m.Prompt).filter(m.Prompt.group_id == g.id).count(),
                 "card_count": len(gcards),
                 "exposure": sum(c.exposure_count or 0 for c in gcards),
+                "runs_total": len(grows),
+                "runs_with_card": g_with,
+                "runs_without_card": max(0, len(grows) - g_with),
             }
         )
 
@@ -1807,9 +1840,19 @@ def product_flow(brand_id: str, db: Session = Depends(get_db)):
             "other_exposure": other_exp,
             "own_share": round(own_exp / (own_exp + other_exp) * 100, 2) if (own_exp + other_exp) else 0,
             "avg_position": round(sum(positions) / len(positions), 2) if positions else 0,
-            "reach_stores": len(stores),
-            "linked_count": sum(1 for c in cards if c.answer_id),
-            "unlinked_count": metrics.unlinked_card_count(db, brand_id),
+            "reach_stores": sum(1 for s in stores if (s.exposure_count or 0) > 0),
+            # linked = 卡片实体有关联回答（出现记录或最新 answer_id）
+            "linked_count": sum(
+                1 for c in cards if c.answer_id or c.id in appeared_ids),
+            "unlinked_count": sum(
+                1 for c in cards if not (c.answer_id or c.id in appeared_ids)),
+            # 回答运行层：与 MCP product_card_stats 同口径
+            "runs_total": runs_total,
+            "runs_with_card": runs_with_card,
+            "runs_own_card": runs_own_card,
+            "runs_competitor_only": runs_competitor_only,
+            "runs_without_card": runs_without_card,
+            "no_card_rate": round(runs_without_card / runs_total * 100, 2) if runs_total else 0,
             # 快照性质：让前端能如实标注"该数据来自某次采集快照"
             "snapshot_at": observations[-1].isoformat() if observations else None,
             "snapshot_count": len(observations),
@@ -1888,8 +1931,11 @@ def product_cards(brand_id: str, db: Session = Depends(get_db)):
     own = sum(x.exposure_count or 0 for x in cards if x.card_type == "own")
     competitor = sum(x.exposure_count or 0 for x in cards if x.card_type != "own")
     priced = [x for x in cards if (x.price or 0) > 0]
-    # 回答运行层：每次采集回答是否挂了卡（商品卡是快照，不按时间过滤；回答取全量）
-    linked_ids = {x.answer_id for x in cards if x.answer_id}
+    # 回答运行层：每次采集回答是否挂了卡（商品卡是快照，不按时间过滤；回答取全量）。
+    # 含卡判定以 product_card_answers 出现记录为准（P0-A）：product_cards.answer_id
+    # 只保留商品最近一次出现，不能作为唯一依据；历史卡无出现记录时回退到 answer_id。
+    linked_ids = product_card_service.linked_answer_ids(db, brand_id)
+    appeared_ids = product_card_service.appeared_card_ids(db, brand_id)
     runs_q = db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == brand_id)
     runs_total = runs_q.count()
     runs_with_card = runs_q.filter(m.AnswerRecord.id.in_(linked_ids)).count() if linked_ids else 0
@@ -1903,7 +1949,8 @@ def product_cards(brand_id: str, db: Session = Depends(get_db)):
             "own_exposure": own,
             "competitor_exposure": competitor,
             "own_share": round(own / (own + competitor) * 100, 2) if own + competitor else 0,
-            "unlinked": metrics.unlinked_card_count(db, brand_id),
+            "linked": sum(1 for c in cards if c.answer_id or c.id in appeared_ids),
+            "unlinked": sum(1 for c in cards if not (c.answer_id or c.id in appeared_ids)),
             # 「不含商品卡」：窗口内回答总数 − 挂了卡的回答数（对齐企点商品GEO 漏斗）
             "runs_total": runs_total,
             "runs_with_card": runs_with_card,

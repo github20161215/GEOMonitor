@@ -46,7 +46,7 @@ AUTO_CLEAR_HTML = """<!doctype html><html><body style="margin:0">
     <iframe src="/captcha/v2" style="width:320px;height:180px;border:0"></iframe>
     <div>请拖动下方滑块完成验证</div>
   </div>
-  <script>setTimeout(() => { const el = document.querySelector('#capbox'); if (el) el.remove(); }, 4200);</script>
+  <script>setTimeout(() => { const el = document.querySelector('#capbox'); if (el) el.remove(); }, 10000);</script>
 </body></html>"""
 
 
@@ -334,10 +334,13 @@ def main() -> None:
 
             bare._run_hidden_powershell = fake_balloon_fail_toast_ok
             bare._windows_notify_worker("千问")
-            assert len(scripts) == 2, scripts
+            # Toast -> 托盘气泡 -> 右下角置顶提醒（无论系统通知是否成功都显示）
+            assert len(scripts) == 3, scripts
             assert "ToastNotification" in scripts[0] and "exit 1" in scripts[0], scripts[0]
             assert "Windows.Data.Xml.Dom.XmlDocument" in scripts[0], scripts[0]
             assert "ShowBalloonTip" in scripts[1] and "exit 1" in scripts[1], scripts[1]
+            assert "FormBorderStyle='None'" in scripts[2], scripts[2]
+            assert "PrimaryScreen" in scripts[2], scripts[2]
             assert not logs, logs
 
             bare2 = Engine.__new__(Engine)
@@ -347,8 +350,8 @@ def main() -> None:
             bare2._run_hidden_powershell = lambda script, timeout=15: (
                 scripts2.append(script) or False)
             bare2._windows_notify_worker("千问")
-            assert len(scripts2) == 2, scripts2
-            assert logs2 and "弹窗发送失败" in logs2[-1], logs2
+            assert len(scripts2) == 3, scripts2
+            assert logs2 and "系统通知不可用" in logs2[-1], logs2
     finally:
         try:
             engine._stop_event.set()

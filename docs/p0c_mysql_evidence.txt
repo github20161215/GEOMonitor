@@ -1,0 +1,38 @@
+P0-C MySQL/InnoDB 原子性与删除语义验证证据
+================================================
+
+日期：2026-11-13
+脚本：backend/scripts/test_product_cards_mysql.py
+数据库：本机 MySQL 8.4.11（127.0.0.1:3306，独立测试库，脚本自动建库/删库）
+凭据：与本机 backend/.env 的 DATABASE_URL 相同，数据库名换成包含 test 的独立库
+（本文档不复制密码，Codex 可直接读取 backend/.env 后重新执行）
+
+运行命令（密码用 *** 代替）：
+------------------------------------------------
+MYSQL_TEST_URL="mysql+pymysql://root:***@127.0.0.1:3306/answerbit_geo_mysql_test?charset=utf8mb4" \
+  python backend/scripts/test_product_cards_mysql.py
+
+完整输出：
+------------------------------------------------
+mysql_version: 8.4.11
+[1] mid-write rollback: cards=0 stores=0 session_ok=1 answer_kept=1
+[2] after rollback write: cards=1 stores=1 exposure=1
+[3] delete shared answer: card_kept=1 links=1 answer_id=ans-mysql position=1 orphans=0
+[4] delete last answer: card_deleted=1 links=0 stores=0 orphans=0
+product cards mysql atomicity: OK
+
+退出码：
+------------------------------------------------
+0
+
+覆盖内容：
+------------------------------------------------
+[1] 第 2 张卡写失败时第 1 张不残留，店铺随 SAVEPOINT 回滚；
+    回滚后 SELECT 1 正常，回答正文保留。
+[2] 回滚后同一连接继续写卡成功，店铺曝光正确。
+[3] 删除共享回答后卡片保留，回填到剩余最新出现，无孤立出现记录。
+[4] 删除最后一条出现记录后卡片与店铺删除，无孤立出现记录。
+
+测试库保护：
+------------------------------------------------
+脚本拒绝库名不含 `test` 的 MYSQL_TEST_URL，避免误删业务库。
