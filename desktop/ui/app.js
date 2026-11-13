@@ -323,12 +323,21 @@ function renderButtons(s) {
     startBtn.classList.remove("hidden");
     stopBtn.classList.add("hidden");
     const verifying = !!s.verification;
-    const cooling = (s.platforms || []).some((p) => p.chat_url && Number(p.risk_cooldown || 0) > 0);
-    const can = s.connected && s.all_configured && !s.login_running && !cooling && !verifying;
+    const requiredOk = (s.required_configured != null)
+      ? s.required_configured : s.all_configured;
+    const required = new Set(
+      (s.required_platforms && s.required_platforms.length)
+        ? s.required_platforms
+        : (s.platforms || []).map((p) => p.code)
+    );
+    const cooling = (s.platforms || []).some(
+      (p) => required.has(p.code) && p.chat_url && Number(p.risk_cooldown || 0) > 0
+    );
+    const can = s.connected && requiredOk && !s.login_running && !cooling && !verifying;
     startBtn.disabled = !can;
     if (!s.connected) startBtn.textContent = "请先连接任务";
     else if (s.login_running) startBtn.textContent = "请先完成登录保存";
-    else if (!s.all_configured) startBtn.textContent = "请先完成全部平台登录";
+    else if (!requiredOk) startBtn.textContent = "请先完成待采平台登录";
     else if (verifying) startBtn.textContent = "请先处理人工验证";
     else if (cooling) startBtn.textContent = "有平台风控冷却，请重新登录或稍后再试";
     else if (s.status === "incomplete") startBtn.textContent = "补采未完成项";

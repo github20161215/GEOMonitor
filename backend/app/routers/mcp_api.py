@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from .. import collector
@@ -49,9 +49,10 @@ log = logging.getLogger(__name__)
 
 # 允许通过 MCP 操作的模块（与后台栏目 key 一致；brand = 核验标准）
 MCP_MODULES = (
-    "styleProfiles", "knowledge", "articles", "records", "products", "brand",
+    "prompts", "styleProfiles", "knowledge", "articles", "records", "products", "brand",
 )
 MODULE_LABELS = {
+    "prompts": "用户提问",
     "styleProfiles": "风格画像",
     "knowledge": "知识库",
     "articles": "内容管理",
@@ -283,7 +284,7 @@ def auth_check(ctx: McpContext = Depends(mcp_auth)):
 
 @mcp_router.get("/meta")
 def meta(brand_id: str = "", ctx: McpContext = Depends(mcp_auth)):
-    """给 Agent 选品牌 / 提问 / 平台用：品牌列表、平台、指定品牌的提问分组与提问。"""
+    """给 Agent 选品牌 / 提问 / 平台用：品牌列表、平台、指定品牌的提问分组、提问与提问分类。"""
     with _traced(ctx, "answerbit_meta", "meta", "get", {"brand_id": brand_id}):
         brands = (
             ctx.db.query(m.Brand)
@@ -296,7 +297,7 @@ def meta(brand_id: str = "", ctx: McpContext = Depends(mcp_auth)):
             {"code": p.code, "name": p.name, "enabled": bool(p.enabled)}
             for p in ctx.db.query(m.Platform).order_by(m.Platform.code).all()
         ]
-        groups, prompts = [], []
+        groups, prompts, categories = [], [], []
         if brand_id:
             _brand_check(ctx.db, brand_id)
             groups = [
@@ -307,13 +308,355 @@ def meta(brand_id: str = "", ctx: McpContext = Depends(mcp_auth)):
                 .all()
             ]
             prompts = [
-                {"id": p.id, "query": p.query_str, "group_id": p.group_id or "", "status": p.status}
+                {"id": p.id, "query": p.query_str, "group_id": p.group_id or "",
+                 "status": p.status,
+                 "classification_id": int(p.classification_id or 0)}
                 for p in ctx.db.query(m.Prompt)
                 .filter(m.Prompt.brand_id == brand_id)
                 .order_by(m.Prompt.created_at.asc())
                 .all()
             ]
-        return {"brands": brand_rows, "platforms": platforms, "groups": groups, "prompts": prompts}
+            categories = [
+                {"id": int(c.id), "name": c.name}
+                for c in ctx.db.query(m.BrandCategory)
+                .filter(m.BrandCategory.brand_id == brand_id)
+                .order_by(m.BrandCategory.name.asc(), m.BrandCategory.id.asc())
+                .all()
+            ]
+        return {
+            "brands": brand_rows, "platforms": platforms,
+            "groups": groups, "prompts": prompts, "categories": categories,
+        }
+
+
+# --------------------------- 用户提问 / 分组 / 分类 ---------------------------
+class QueryGroupIn(BaseModel):
+    brand_id: str
+    title_name: str
+    title_desc: str = ""
+
+
+class QueryCategoryIn(BaseModel):
+    brand_id: str
+    name: str
+
+
+class QueryIn(BaseModel):
+    brand_id: str
+    group_id: str
+    query_str: str
+    status: int = 1
+    tags: list[str] = []
+    platforms: list[str] = []
+    classification_id: int = 0
+
+
+def _query_tags(db: Session, prompt_id: str) -> list[dict]:
+    rows = (
+        db.query(m.PromptTag)
+        .join(m.PromptTagRel, m.PromptTag.id == m.PromptTagRel.tag_id)
+        .filter(m.PromptTagRel.prompt_id == prompt_id)
+        .order_by(m.PromptTag.name.asc())
+        .all()
+    )
+    return [{"id": t.id, "name": t.name} for t in rows]
+
+
+def _set_query_tags(db: Session, prompt_id: str, names: list[str]) -> None:
+    db.query(m.PromptTagRel).filter(
+        m.PromptTagRel.prompt_id == prompt_id,
+    ).delete(synchronize_session=False)
+    seen: set[str] = set()
+    for raw in names or []:
+        name = str(raw or "").strip()
+        if not name or name in seen:
+            continue
+        if len(name) > 100:
+            raise HTTPException(422, f"标签过长（最多 100 字）：{name[:20]}…")
+        seen.add(name)
+        tag = db.query(m.PromptTag).filter(m.PromptTag.name == name).first()
+        if not tag:
+            tag = m.PromptTag(id=_new_id(), name=name, tag_type=3)
+            db.add(tag)
+            db.flush()
+        db.add(m.PromptTagRel(prompt_id=prompt_id, tag_id=tag.id))
+
+
+def _query_category_id(db: Session, brand_id: str, value: int | None) -> int:
+    cid = int(value or 0)
+    if not cid:
+        return 0
+    category = db.get(m.BrandCategory, cid)
+    if not category or category.brand_id != brand_id:
+        raise HTTPException(422, "提问分类不存在或不属于该品牌")
+    return cid
+
+
+def _query_out(
+    db: Session,
+    p: m.Prompt,
+    group_names: dict[str, str] | None = None,
+    category_names: dict[int, str] | None = None,
+    tags: list[dict] | None = None,
+) -> dict:
+    cid = int(p.classification_id or 0)
+    group_name = (group_names or {}).get(p.group_id or "")
+    if not group_name and p.group_id:
+        group = db.get(m.PromptGroup, p.group_id)
+        group_name = group.title_name if group else ""
+    category_name = (category_names or {}).get(cid, "")
+    if not category_name and cid:
+        category = db.get(m.BrandCategory, cid)
+        category_name = category.name if category else ""
+    return {
+        "id": p.id,
+        "brand_id": p.brand_id,
+        "group_id": p.group_id or "",
+        "group_name": group_name,
+        "query_str": p.query_str,
+        "status": p.status,
+        "platforms": list(p.platforms or []),
+        "classification_id": cid,
+        "classification_name": category_name,
+        "creator_id": p.creator_id or "",
+        "creator_name": p.creator_name or "",
+        "tags": tags if tags is not None else _query_tags(db, p.id),
+        "created_at": p.created_at,
+        "updated_at": p.updated_at,
+    }
+
+
+@mcp_router.get("/prompt-groups")
+def list_query_groups(brand_id: str, ctx: McpContext = Depends(mcp_auth)):
+    """列出指定品牌下的提问分组（新建提问前先拿到 group_id；分组为空时先建分组）。"""
+    ctx.ensure("prompts")
+    with _traced(ctx, "answerbit_query_group_list", "prompts", "list",
+                 {"brand_id": brand_id}) as box:
+        _brand_check(ctx.db, brand_id)
+        groups = (
+            ctx.db.query(m.PromptGroup)
+            .filter(m.PromptGroup.brand_id == brand_id)
+            .order_by(m.PromptGroup.created_at.asc())
+            .all()
+        )
+        counts = {
+            gid: int(n)
+            for gid, n in (
+                ctx.db.query(m.Prompt.group_id, func.count(m.Prompt.id))
+                .filter(m.Prompt.brand_id == brand_id)
+                .group_by(m.Prompt.group_id)
+                .all()
+            )
+        }
+        rows = [
+            {
+                **_row(g),
+                "prompt_count": counts.get(g.id, 0),
+            }
+            for g in groups
+        ]
+        box["count"] = len(rows)
+        return {"list": rows, "total": len(rows)}
+
+
+@mcp_router.post("/prompt-groups")
+def create_query_group(payload: QueryGroupIn, ctx: McpContext = Depends(mcp_auth)):
+    """新建提问分组（归属当前令牌管理员）；分组是新增提问的必填归属。"""
+    ctx.ensure("prompts")
+    with _traced(ctx, "answerbit_query_group_create", "prompts", "create",
+                 payload.model_dump()) as box:
+        _brand_check(ctx.db, payload.brand_id)
+        title_name = (payload.title_name or "").strip()
+        if not title_name:
+            raise HTTPException(422, "分组名称不能为空")
+        if len(title_name) > 200:
+            raise HTTPException(422, "分组名称最多 200 字")
+        g = m.PromptGroup(
+            id=_new_id(),
+            brand_id=payload.brand_id,
+            title_name=title_name,
+            title_desc=(payload.title_desc or "").strip(),
+            creator_id=str(ctx.admin.id),
+            creator_name=ctx.admin.username,
+            created_at=now_cn(),
+        )
+        ctx.db.add(g)
+        ctx.db.commit()
+        box["count"] = 1
+        return {**_row(g), "prompt_count": 0}
+
+
+@mcp_router.get("/query-categories")
+def list_query_categories(brand_id: str, ctx: McpContext = Depends(mcp_auth)):
+    """列出指定品牌下的提问分类（新建提问时可选用 classification_id）。"""
+    ctx.ensure("prompts")
+    with _traced(ctx, "answerbit_query_category_list", "prompts", "list",
+                 {"brand_id": brand_id}) as box:
+        _brand_check(ctx.db, brand_id)
+        categories = (
+            ctx.db.query(m.BrandCategory)
+            .filter(m.BrandCategory.brand_id == brand_id)
+            .order_by(m.BrandCategory.name.asc(), m.BrandCategory.id.asc())
+            .all()
+        )
+        usage = {
+            int(cid or 0): int(n)
+            for cid, n in (
+                ctx.db.query(m.Prompt.classification_id, func.count(m.Prompt.id))
+                .filter(m.Prompt.brand_id == brand_id)
+                .group_by(m.Prompt.classification_id)
+                .all()
+            )
+        }
+        rows = [
+            {**_row(c), "used_count": usage.get(int(c.id), 0)}
+            for c in categories
+        ]
+        box["count"] = len(rows)
+        return {"list": rows, "total": len(rows)}
+
+
+@mcp_router.post("/query-categories")
+def create_query_category(payload: QueryCategoryIn, ctx: McpContext = Depends(mcp_auth)):
+    """新建提问分类（项目级；普通管理员可新增，删除权限仍在后台）。"""
+    ctx.ensure("prompts")
+    with _traced(ctx, "answerbit_query_category_create", "prompts", "create",
+                 payload.model_dump()) as box:
+        brand = _brand_check(ctx.db, payload.brand_id)
+        name = (payload.name or "").strip()
+        if not name:
+            raise HTTPException(422, "分类名称不能为空")
+        if len(name) > 100:
+            raise HTTPException(422, "分类名称最多 100 字")
+        duplicate = (
+            ctx.db.query(m.BrandCategory)
+            .filter(m.BrandCategory.brand_id == brand.id, m.BrandCategory.name == name)
+            .first()
+        )
+        if duplicate:
+            raise HTTPException(409, f"分类「{name}」已存在")
+        category = m.BrandCategory(
+            team_id=brand.team_id or "",
+            brand_id=brand.id,
+            name=name,
+            created_at=now_cn(),
+            updated_at=now_cn(),
+        )
+        ctx.db.add(category)
+        ctx.db.commit()
+        box["count"] = 1
+        return {**_row(category), "used_count": 0}
+
+
+@mcp_router.get("/queries")
+def list_queries(
+    brand_id: str,
+    group_id: str = "",
+    status: Optional[int] = None,
+    classification_id: Optional[int] = None,
+    q: str = "",
+    page: int = 1,
+    page_size: int = 20,
+    ctx: McpContext = Depends(mcp_auth),
+):
+    """分页查询提问。group_id / status / classification_id 可选过滤；
+    classification_id=0 只看未分类；q 按提问内容模糊搜索。"""
+    ctx.ensure("prompts")
+    with _traced(ctx, "answerbit_query_list", "prompts", "list",
+                 {"brand_id": brand_id, "group_id": group_id, "status": status,
+                  "classification_id": classification_id, "q": q}) as box:
+        _brand_check(ctx.db, brand_id)
+        query = ctx.db.query(m.Prompt).filter(m.Prompt.brand_id == brand_id)
+        if group_id:
+            query = query.filter(m.Prompt.group_id == group_id)
+        if status is not None:
+            query = query.filter(m.Prompt.status == int(status))
+        if classification_id is not None:
+            cid = int(classification_id)
+            if cid:
+                query = query.filter(m.Prompt.classification_id == cid)
+            else:
+                # 0 = 未分类；兼容历史 NULL 数据
+                query = query.filter(or_(
+                    m.Prompt.classification_id == 0,
+                    m.Prompt.classification_id.is_(None),
+                ))
+        if q:
+            query = query.filter(m.Prompt.query_str.like(f"%{q}%"))
+        query = query.order_by(m.Prompt.created_at.desc(), m.Prompt.id)
+        items, total, page, page_size = _paginate(query, page, page_size)
+        group_names = {
+            g.id: g.title_name
+            for g in ctx.db.query(m.PromptGroup)
+            .filter(m.PromptGroup.brand_id == brand_id).all()
+        }
+        category_names = {
+            int(c.id): c.name
+            for c in ctx.db.query(m.BrandCategory)
+            .filter(m.BrandCategory.brand_id == brand_id).all()
+        }
+        ids = [p.id for p in items]
+        tags_map: dict[str, list[dict]] = {}
+        if ids:
+            for pid, tag in (
+                ctx.db.query(m.PromptTagRel.prompt_id, m.PromptTag)
+                .join(m.PromptTag, m.PromptTag.id == m.PromptTagRel.tag_id)
+                .filter(m.PromptTagRel.prompt_id.in_(ids))
+                .all()
+            ):
+                tags_map.setdefault(pid, []).append(
+                    {"id": tag.id, "name": tag.name})
+        rows = [
+            _query_out(ctx.db, p, group_names, category_names, tags_map.get(p.id, []))
+            for p in items
+        ]
+        box["count"] = len(rows)
+        return _paged(rows, total, page, page_size)
+
+
+@mcp_router.post("/queries")
+def create_query(payload: QueryIn, ctx: McpContext = Depends(mcp_auth)):
+    """新增提问（query）：必须指定品牌与提问分组；分类可选；归属当前令牌管理员。"""
+    ctx.ensure("prompts")
+    with _traced(ctx, "answerbit_query_create", "prompts", "create",
+                 payload.model_dump()) as box:
+        _brand_check(ctx.db, payload.brand_id)
+        group = ctx.db.get(m.PromptGroup, payload.group_id)
+        if not group or group.brand_id != payload.brand_id:
+            raise HTTPException(404, f"提问分组不存在或不属于该品牌：{payload.group_id}")
+        query_str = (payload.query_str or "").strip()
+        if not query_str:
+            raise HTTPException(422, "提问内容不能为空")
+        if len(query_str) > 500:
+            raise HTTPException(422, "提问内容最多 500 字")
+        if int(payload.status or 0) not in (1, 2):
+            raise HTTPException(422, "status 仅支持 1(启用)/2(停用)")
+        classification_id = _query_category_id(
+            ctx.db, payload.brand_id, payload.classification_id)
+        platforms: list[str] = []
+        for code in payload.platforms or []:
+            code = str(code or "").strip()
+            if code and code not in platforms:
+                platforms.append(code)
+        p = m.Prompt(
+            id=_new_id(),
+            brand_id=payload.brand_id,
+            group_id=group.id,
+            query_str=query_str,
+            status=int(payload.status),
+            platforms=platforms,
+            classification_id=classification_id,
+            creator_id=str(ctx.admin.id),
+            creator_name=ctx.admin.username,
+            created_at=now_cn(),
+            updated_at=now_cn(),
+        )
+        ctx.db.add(p)
+        ctx.db.flush()
+        _set_query_tags(ctx.db, p.id, payload.tags)
+        ctx.db.commit()
+        box["count"] = 1
+        return _query_out(ctx.db, p)
 
 
 # ------------------------------- 风格画像 -------------------------------
@@ -1260,11 +1603,27 @@ def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Dep
                              "profile_id": 64, "login_state": 16, "region": 32,
                              "proxy_id": 64, "model_version": 100,
                              "parser_version": 16}
+        _old_share_url = (rec.share_url or "").strip()
         for _k, _lim in _STR_FIELD_LIMITS.items():
             _val = getattr(payload, _k, None)
             if _val is not None:
                 setattr(rec, _k, str(_val).strip()[:_lim])
                 box[_k] = str(_val).strip()[:50]
+        # 分享链接变化后旧缩略图不再对应新回答；未同时传新图时清空。
+        if (payload.share_url is not None
+                and (rec.share_url or "").strip() != _old_share_url
+                and payload.share_thumb is None):
+            rec.share_thumb = ""
+            _raw = dict(rec.raw) if isinstance(rec.raw, dict) else {}
+            _raw.pop("share_thumb_source", None)
+            rec.raw = _raw
+        if payload.share_thumb is not None:
+            _raw = dict(rec.raw) if isinstance(rec.raw, dict) else {}
+            if (rec.share_thumb or "").strip():
+                _raw["share_thumb_source"] = "manual"
+            else:
+                _raw.pop("share_thumb_source", None)
+            rec.raw = _raw
         if payload.surface is not None:
             # 采集通道参与口径分离/节流/demo 过滤等逻辑，只允许已知取值
             _sf = str(payload.surface).strip().lower()

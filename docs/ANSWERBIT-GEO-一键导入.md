@@ -3,7 +3,7 @@
 > **怎么用**：把本文件拖进 AI 助手对话框，说一句「按这个文件安装」，助手会按第 1–4 步落盘并验证。
 > **适用**：DeepSeek Harness（DSH）桌面端 · Windows（macOS / Linux 只需换掉路径分隔符）
 > **版本**：2026-11-07 · 远程版（Streamable HTTP）
-> **安装内容**：1 个技能（`answerbit-geo`）+ 1 个远程 MCP 服务（`answerbit-geo`，41 个工具）
+> **安装内容**：1 个技能（`answerbit-geo`）+ 1 个远程 MCP 服务（`answerbit-geo`，47 个工具）
 > **替代**：早先的「本地 stdio 版」安装包（不再需要 Python 与仓库脚本；旧模式保留在附录 C）
 
 ---
@@ -17,7 +17,7 @@
 | 依赖 | Python 3.10+、`requests`、`mcp` 包 | 无（只要能 HTTPS 出网） |
 | 令牌位置 | `env.ANSWERBIT_MCP_TOKEN` | `headers.Authorization: Bearer <token>` |
 | 基础地址 | `env.ANSWERBIT_BASE_URL` | 不需要（网关内置 `http://geomonitor-api:8088`） |
-| 工具数 | 40 | 40 |
+| 工具数 | 47 | 47 |
 | 服务端形态 | 本机进程转发到 `/api/mcp/*` | 独立容器 `geomonitor-mcp:8091`，nginx 反代 `/mcp` |
 
 > 关键区别：**远程模式下客户端不再读 `ANSWERBIT_*` 环境变量**，写 `env` 里的令牌不会生效，必须写在 `headers` 里。
@@ -96,14 +96,14 @@ curl -i https://geo.zs-sy.com/mcp
 
 | 验证 | 期望结果 |
 |---|---|
-| 工具列表 | 出现 `mcp__answerbit-geo__*`，共 **35** 个 |
+| 工具列表 | 出现 `mcp__answerbit-geo__*`，共 **47** 个 |
 | 调用 `answerbit_ping` | `ok: true`，返回 `admin.username`、`modules`、令牌备注与有效期 |
-| 调用 `answerbit_meta` | 返回 `brands`、`platforms`、`groups`、`prompts` |
+| 调用 `answerbit_meta` | 返回 `brands`、`platforms`、`groups`、`prompts`、`categories` |
 | 读一套数据 | `answerbit_style_profile_list` 能返回列表，说明权限与连通都正常 |
 
 验收话术（可直接回给用户）：
 
-> 安装完成：技能 `answerbit-geo` 已落到 `~\.dsh\skills\answerbit-geo\SKILL.md`；远程 MCP `answerbit-geo`（`https://geo.zs-sy.com/mcp`，streamable-http）已注册并连通，41 个工具可用，`ping` 返回管理员「XXX」，可用模块按实际权限返回。
+> 安装完成：技能 `answerbit-geo` 已落到 `~\.dsh\skills\answerbit-geo\SKILL.md`；远程 MCP `answerbit-geo`（`https://geo.zs-sy.com/mcp`，streamable-http）已注册并连通，47 个工具可用，`ping` 返回管理员「XXX」，可用模块按实际权限返回。
 
 ---
 
@@ -112,7 +112,7 @@ curl -i https://geo.zs-sy.com/mcp
 - 工具名带前缀：`mcp__answerbit-geo__answerbit_ping`、`..._article_list`、`..._product_card_stats` 等。
 - 先 `ping` 再 `meta`，所有写操作都要用真实 `brand_id`。
 - 知识库 MCP **只读**（增删改去后台网页）；回答记录的删除、批量导入属于高风险操作，需二次确认。
-- 七个模块的完整用法、口径红线（商品卡快照、不含商品卡、证据分字段等）见附录 A。
+- 各模块的完整用法、口径红线（商品卡快照、不含商品卡、证据分字段等）见附录 A。
 
 ---
 
@@ -149,16 +149,17 @@ curl -i https://geo.zs-sy.com/mcp
 ````markdown
 ---
 name: answerbit-geo
-description: 通过 MCP 操作 AnswerBit GEO 平台（GEO 监测后台）的风格画像、知识库、内容管理、回答记录、AI判定、核验标准、商品卡（商品GEO）七个模块。用户提到 AnswerBit / Answerbit GEO / GEO 后台、风格画像、素材/知识库、内容管理/文章、回答记录/大模型回答、AI判定/指标口径、核验标准、商品卡/商品GEO/店铺曝光，或要求"把这些内容存到我的账号下"时使用。所有调用必须携带 MCP 令牌；新建数据会自动归属令牌对应的管理员。
-whenToUse: 用户要操作 GEO 监测后台的数据（风格画像、知识库素材、内容文章、回答记录、AI判定指标、核验标准、商品卡），或询问商品卡/店铺曝光/不含商品卡等商品GEO 指标时。
+description: 通过 MCP 操作 AnswerBit GEO 平台（GEO 监测后台）的用户提问（query）、提问分组/分类、风格画像、知识库、内容管理、回答记录、AI判定、核验标准、商品卡（商品GEO）等模块。用户提到 AnswerBit / Answerbit GEO / GEO 后台、新增提问/query、提问分类、风格画像、素材/知识库、内容管理/文章、回答记录/大模型回答、AI判定/指标口径、核验标准、商品卡/商品GEO/店铺曝光，或要求"把这些内容存到我的账号下"时使用。所有调用必须携带 MCP 令牌；新建数据会自动归属令牌对应的管理员。
+whenToUse: 用户要操作 GEO 监测后台的数据（新增提问/提问分组/提问分类、风格画像、知识库素材、内容文章、回答记录、AI判定指标、核验标准、商品卡），或询问商品卡/店铺曝光/不含商品卡等商品GEO 指标时。
 user-invocable: true
 ---
 
 # AnswerBit GEO 操作技能
 
 本技能把 DeepSeek Harness 接到 AnswerBit GEO 的**远程 MCP 服务**（Streamable HTTP：
-`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，41 个工具），不需要本机 Python 进程。
-MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / 回答记录 / AI判定 / 核验标准 / 商品卡**。
+`https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，47 个工具），不需要本机 Python 进程。
+MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风格画像 / 知识库 / 内容管理 / 回答记录 / AI判定 / 核验标准 / 商品卡**。
+知识库仍为只读；用户提问支持新增提问、提问分组和提问分类。
 
 > **工具名**：本技能里的工具名是简写，实际调用要带 MCP 前缀，形如
 > `mcp__answerbit-geo__answerbit_ping`、`mcp__answerbit-geo__answerbit_product_card_stats`。
@@ -177,7 +178,7 @@ MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / �
      并把新令牌写进 `cordis.patch.yml` 的 `headers.Authorization`。**不要**在对话里反复索要令牌明文，也不要猜测。
    - 若 `modules` 里没有用户要用的模块：说明该令牌所属管理员没有对应栏目权限，
      让管理员在「管理员管理」里勾选栏目后重新生成令牌。
-2. 再调 `answerbit_meta`（可带 `brand_id`）拿到 `brands / platforms / groups / prompts`。
+2. 再调 `answerbit_meta`（可带 `brand_id`）拿到 `brands / platforms / groups / prompts / categories`。
    **所有写操作都必须用真实的 brand_id**，不要编造；用户没说品牌时，用品牌列表让用户选。
 
 ## 归属规则（重要）
@@ -200,7 +201,28 @@ MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / �
 - 用户要"全部/所有"时按 `has_more` 翻页，但不要把几十页原始数据一次性倒给用户，
   先汇总条数与关键字段，需要明细再展开。
 
-## 七个模块怎么用
+## 各模块怎么用
+
+### 0. 用户提问（`answerbit_query_*` / `answerbit_query_group_*` / `answerbit_query_category_*`）
+
+- 提问分组（必填归属）：
+  - 列表：`answerbit_query_group_list(brand_id)`，返回 `id / title_name / prompt_count`。
+  - 新建：`answerbit_query_group_create(brand_id, title_name, title_desc="")`。
+  - 新增提问前必须确认分组；品牌没有分组时**先建分组**再建提问。
+- 提问分类（项目级，可选）：
+  - 列表：`answerbit_query_category_list(brand_id)`，返回 `id / name / used_count`。
+  - 新建：`answerbit_query_category_create(brand_id, name)`，同品牌下名称不可重复。
+  - 新增提问时把返回的整数 `id` 传给 `classification_id`；`0` 表示未分类。
+- 提问：
+  - 列表：`answerbit_query_list(brand_id, group_id="", status=None,
+    classification_id=None, q="")`，`status`：1=启用 / 2=停用；`classification_id=0` 只看未分类。
+  - 新建：`answerbit_query_create(brand_id, group_id, query_str, status=1,
+    classification_id=0, tags=[], platforms=[])`
+    - `query_str` 必填（最多 500 字）；`tags` 传字符串数组；
+    - `platforms` 传平台 code 数组，空 = 跟随品牌启用的全部平台；
+    - 创建后归属令牌所属管理员，返回新提问的 `id`，可直接用于 `answerbit_record_import`
+      或 `answerbit_article_create` 的 `query_id`。
+- 当前 MCP 只提供新增与查询；修改/删除提问请让用户到后台网页操作。
 
 ### 1. 风格画像（`answerbit_style_profile_*`）
 
@@ -489,7 +511,7 @@ MCP 工具只能碰七个模块：**风格画像 / 知识库 / 内容管理 / �
 
 ## 附录 D：来源与维护
 
-- 服务端实现：`mcp_server/remote_server.py`（Streamable HTTP + 令牌中间件）、`mcp_server/answerbit_mcp.py`（41 个工具定义）、`mcp_server/Dockerfile`
+- 服务端实现：`mcp_server/remote_server.py`（Streamable HTTP + 令牌中间件）、`mcp_server/answerbit_mcp.py`（47 个工具定义）、`mcp_server/Dockerfile`
 - 部署：`docker-compose.yml` 的 `geomonitor-mcp` 服务（容器内 8091）、`deploy/geo.zs-sy.com.conf` 的 `location = /mcp` 与 `/mcp/`
 - 接口文档：`文档/MCP接入说明.md`、`mcp_server/README.md`
 - 技能源文件：`skills/answerbit-geo/SKILL.md`（与附录 A 一致）

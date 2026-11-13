@@ -72,6 +72,13 @@ def _record_row(obj):
     data = row(obj)
     for key in _TAG_FIELDS:
         data.pop(key, None)
+    raw = data.get("raw")
+    # 缩略图状态：manual/screenshot/auto/cleared/default_rejected/empty。
+    # 默认图被拒绝后缩略图为空，后台据此显示“仅找到平台默认图，缩略图待采集”。
+    data["thumb_status"] = (
+        str(raw.get("share_thumb_status") or raw.get("share_thumb_source") or "")
+        if isinstance(raw, dict) else ""
+    )
     return data
 
 

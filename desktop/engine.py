@@ -211,6 +211,26 @@ class Engine:
                 for pid in (batch.get("prompt_ids") or [])
             ]
             results = dict(batch.get("prompt_results") or {})
+            pending_pids = [
+                pid for pid in (batch.get("prompt_ids") or [])
+                if results.get(pid) != "success"
+            ]
+            needed_codes = {
+                code for pid in pending_pids
+                for code in (self._needed_platforms.get(pid) or [])
+            }
+            if self._needed_platforms and pending_pids and needed_codes:
+                required_codes = {
+                    p["code"] for p in platforms
+                    if p.get("chat_url") and p["code"] in needed_codes
+                }
+            else:
+                required_codes = {
+                    p["code"] for p in platforms if p.get("chat_url")
+                }
+            required_configured = all(
+                p["configured"] for p in platforms if p["code"] in required_codes
+            ) if required_codes else False
             return {
                 "version": VERSION,
                 "device_id": self._cfg.get("device_id", ""),
@@ -231,6 +251,8 @@ class Engine:
                 "all_configured": all(
                     p["configured"] for p in platforms if p.get("chat_url")
                 ) if platforms else False,
+                "required_platforms": sorted(required_codes),
+                "required_configured": required_configured,
                 "login_running": self._login_running(),
                 "login_platform": self._login_platform,
                 "login_error": self._login_error,
@@ -422,7 +444,12 @@ class Engine:
             if self._stop_event.is_set():
                 raise RuntimeError("用户手动停止")
             try:
-                self._collector.preflight_login(p, ready_timeout=12)
+                self._collector.preflight_login(
+                    p,
+                    ready_timeout=int(
+                        p.get("ready_timeout_cold")
+                        or p.get("ready_timeout") or 12),
+                )
             except CaptchaError as exc:
                 self._collector.clear_login_flag(code)
                 raise RuntimeError(f"开跑前校验触发风控（{name}）：{exc}") from exc
@@ -441,7 +468,39 @@ class Engine:
         return skipped
 
     # ---- 采集 ----
+    def _refresh_needed_platforms(self, remote: RemoteClient) -> None:
+        """开跑前重新拉取每条提问还缺哪些平台，避免重复采集已成功的渠道。"""
+        try:
+            data = remote.claim_config()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"刷新待补平台失败（沿用上次清单）：{exc}")
+            return
+        if data.get("exhausted") or not data.get("batch"):
+            return
+        raw_needed = data.get("prompt_needed_platforms") or {}
+        raw_statuses = data.get("prompt_platform_statuses") or {}
+        with self._lock:
+            self._batch = data["batch"]
+            self._prompts = {
+                str(k): (v or "") for k, v in (data.get("prompts") or {}).items()
+            }
+            self._needed_platforms = {
+                str(pid): [str(c) for c in (codes or []) if c]
+                for pid, codes in (
+                    raw_needed.items() if isinstance(raw_needed, dict) else []
+                )
+            }
+            self._prompt_platform_statuses = {
+                str(pid): [dict(row) for row in (rows or []) if isinstance(row, dict)]
+                for pid, rows in (
+                    raw_statuses.items() if isinstance(raw_statuses, dict) else []
+                )
+            }
+
     def start_collect(self) -> None:
+        if self._remote is not None and not self._collecting:
+            # 用户可能刚补采过：重新向服务端确认待补平台，不能沿用连接时的旧清单。
+            self._refresh_needed_platforms(self._remote)
         with self._lock:
             if not self._batch or not self._remote:
                 raise RuntimeError("请先连接任务")
@@ -453,17 +512,6 @@ class Engine:
                 raise RuntimeError("采集已在进行中")
             if self._login_running():
                 raise RuntimeError("登录流程进行中，请先点「取消登录」或完成保存")
-            no_url = [p.get("code") for p in self._platforms if not p.get("chat_url")]
-            if no_url:
-                raise RuntimeError(
-                    f"平台未配置对话页地址 chat_url：{', '.join(no_url)}，请联系管理员补齐"
-                )
-            missing = [
-                p.get("code") for p in self._platforms
-                if p.get("chat_url") and not self._collector.is_logged_in(p.get("code") or "")
-            ]
-            if missing:
-                raise RuntimeError(f"还有平台未登录：{', '.join(missing)}")
             results = dict(self._batch.get("prompt_results") or {})
             pids = [
                 pid for pid in (self._batch.get("prompt_ids") or [])
@@ -471,6 +519,28 @@ class Engine:
             ]
             if not pids:
                 raise RuntimeError("本批提问已全部采集成功")
+            needed_codes = {
+                code for pid in pids
+                for code in (self._needed_platforms.get(pid) or [])
+            }
+            require_all = not bool(self._needed_platforms)
+            no_url = [
+                p.get("code") for p in self._platforms
+                if (require_all or (p.get("code") or "") in needed_codes)
+                and not p.get("chat_url")
+            ]
+            if no_url:
+                raise RuntimeError(
+                    f"平台未配置对话页地址 chat_url：{', '.join(no_url)}，请联系管理员补齐"
+                )
+            missing = [
+                p.get("code") for p in self._platforms
+                if p.get("chat_url")
+                and (require_all or (p.get("code") or "") in needed_codes)
+                and not self._collector.is_logged_in(p.get("code") or "")
+            ]
+            if missing:
+                raise RuntimeError(f"还有平台未登录：{', '.join(missing)}")
             self._stop_event.clear()
             self._collecting = True
             self._status = "running"
@@ -782,12 +852,116 @@ class Engine:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    @staticmethod
-    def _safe_bring_front(page) -> None:
+    def _safe_bring_front(self, page) -> None:
         try:
             page.bring_to_front()
         except Exception:  # noqa: BLE001
             pass
+        if os.name != "nt":
+            return
+        try:
+            code = ""
+            with self._lock:
+                code = str((self._verification or {}).get("verification_platform") or "")
+            if code:
+                self._focus_browser_window(code)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _focus_browser_window(self, platform_code: str) -> None:
+        """把对应平台档案的 Chrome/Edge 窗口强制拉到前台。
+
+        page.bring_to_front() 只切浏览器内的标签页；Windows 不允许后台进程
+        直接抢焦点时，窗口仍会留在后面。这里按 user-data-dir 找到浏览器进程，
+        再用 Win32 枚举顶层窗口并恢复/置顶。
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        profile = os.path.normcase(self._collector.profile_dir(platform_code))
+        pattern = profile.replace("'", "''")
+        script = (
+            "Get-CimInstance Win32_Process -Filter "
+            "\"name='chrome.exe' or name='msedge.exe'\" | "
+            f"Where-Object {{ $_.CommandLine -like '*{pattern}*' }} | "
+            "Select-Object -ExpandProperty ProcessId"
+        )
+        out = self._run_hidden_powershell_output(script, timeout=10)
+        pids = {int(x) for x in out.split() if x.strip().isdigit()}
+        if not pids:
+            return
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+        user32.AttachThreadInput.argtypes = [
+            wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.GetWindowRect.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        handles: list[int] = []
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum(hwnd, _lparam):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids and user32.IsWindowVisible(hwnd):
+                rect = wintypes.RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    width = rect.right - rect.left
+                    height = rect.bottom - rect.top
+                    if width >= 300 and height >= 200:
+                        handles.append(int(hwnd))
+            return True
+
+        callback = enum_proc(_enum)
+        user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.EnumWindows(ctypes.cast(callback, ctypes.c_void_p), 0)
+        if not handles:
+            return
+        # EnumWindows 按 Z 序从上到下；取第一个即当前最上层的浏览器窗口。
+        hwnd = handles[0]
+
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        foreground = user32.GetForegroundWindow()
+        fg_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        cur_thread = kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_thread and fg_thread != cur_thread:
+            attached = bool(user32.AttachThreadInput(cur_thread, fg_thread, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SwitchToThisWindow(hwnd, True)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_thread, fg_thread, False)
+
+    @staticmethod
+    def _run_hidden_powershell_output(script: str, *, timeout: int = 10) -> str:
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive",
+                 "-WindowStyle", "Hidden", "-Command", script],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return proc.stdout or ""
+        except Exception:  # noqa: BLE001
+            return ""
 
     def verification_focus(self) -> dict:
         if not self._verification:
@@ -865,9 +1039,14 @@ class Engine:
         body = f"{safe_name}触发了滑块/验证码，采集已暂停。请打开采集浏览器完成验证。"
         # 优先用 Windows Toast：实机已验证会出现在屏幕右下角；
         # WinRT XML 类型必须显式加载，否则 New-Object 会失败。
+        aumid = "AnswerBit.Collector"
         toast = (
             "$ErrorActionPreference='Stop';"
             "try {"
+            f"$k='HKCU:\\SOFTWARE\\Classes\\AppUserModelId\\{aumid}';"
+            "if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null };"
+            "Set-ItemProperty -Path $k -Name DisplayName "
+            "-Value 'AnswerBit 采集小助手' -Force;"
             "[Windows.UI.Notifications.ToastNotificationManager, "
             "Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null;"
             "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, "
@@ -878,14 +1057,13 @@ class Engine:
             "</binding></visual></toast>');"
             "$t = [Windows.UI.Notifications.ToastNotification]::new($xml);"
             "$notifier = [Windows.UI.Notifications.ToastNotificationManager]"
-            "::CreateToastNotifier('Microsoft.Windows.Shell.RunDialog');"
+            f"::CreateToastNotifier('{aumid}');"
             "if ($null -eq $notifier) { exit 2 }"
             "$notifier.Show($t);"
             "exit 0"
             "} catch { exit 1 }"
         )
-        if self._run_hidden_powershell(toast, timeout=15):
-            return
+        toast_ok = self._run_hidden_powershell(toast, timeout=15)
         # Toast 不可用时退回系统托盘气泡（右下角）；气泡失败会显式返回非 0。
         balloon = (
             "$ErrorActionPreference='Stop';"
@@ -909,13 +1087,63 @@ class Engine:
             "exit 0"
             "} catch { exit 1 }"
         )
-        if self._run_hidden_powershell(balloon, timeout=20):
+        if not toast_ok and not self._run_hidden_powershell(balloon, timeout=20):
+            try:
+                self.log("系统通知不可用（Toast 和托盘气泡均失败）；"
+                         "改用右下角置顶提醒")
+            except Exception:  # noqa: BLE001
+                pass
+        # 无论系统通知是否成功，都在屏幕右下角显示 15 秒置顶提醒：
+        # Windows 通知可能被专注助手/通知设置静音，置顶窗口不受影响。
+        self._show_corner_reminder(title, body)
+
+    def _show_corner_reminder(self, title: str, body: str) -> None:
+        """Windows 右下角置顶提醒窗口（15 秒，不占任务栏，点击关闭）。"""
+        if os.name != "nt":
             return
-        try:
-            self.log("右下角弹窗发送失败（Toast 和托盘气泡均失败）；"
-                     "已保留组件内提示卡")
-        except Exception:  # noqa: BLE001
-            pass
+        safe_title = str(title or "").replace("'", "''")
+        safe_body = str(body or "").replace("'", "''")
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "try {"
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "Add-Type -AssemblyName System.Drawing;"
+            "$f=New-Object System.Windows.Forms.Form;"
+            "$f.FormBorderStyle='None';$f.StartPosition='Manual';"
+            "$f.TopMost=$true;$f.ShowInTaskbar=$false;"
+            "$f.BackColor=[System.Drawing.Color]::FromArgb(30,32,36);"
+            "$f.Width=380;$f.Height=96;"
+            "$wa=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea;"
+            "$f.Left=$wa.Right-$f.Width-16;$f.Top=$wa.Bottom-$f.Height-16;"
+            "$t=New-Object System.Windows.Forms.Label;"
+            f"$t.Text='{safe_title}';"
+            "$t.ForeColor=[System.Drawing.Color]::White;"
+            "$t.Font=New-Object System.Drawing.Font('Microsoft YaHei UI',11,"
+            "[System.Drawing.FontStyle]::Bold);"
+            "$t.Left=14;$t.Top=10;$t.Width=352;$t.Height=26;"
+            "$b=New-Object System.Windows.Forms.Label;"
+            f"$b.Text='{safe_body}';"
+            "$b.ForeColor=[System.Drawing.Color]::FromArgb(220,220,220);"
+            "$b.Font=New-Object System.Drawing.Font('Microsoft YaHei UI',9);"
+            "$b.Left=14;$b.Top=40;$b.Width=352;$b.Height=46;"
+            "$f.Controls.Add($t);$f.Controls.Add($b);"
+            "$f.Add_Click({$f.Close()});$t.Add_Click({$f.Close()});"
+            "$b.Add_Click({$f.Close()});"
+            "$f.Show();"
+            "$end=(Get-Date).AddSeconds(15);"
+            "while ((Get-Date) -lt $end) {"
+            "  [System.Windows.Forms.Application]::DoEvents();"
+            "  Start-Sleep -Milliseconds 100"
+            "};"
+            "$f.Close();exit 0"
+            "} catch { exit 1 }"
+        )
+        threading.Thread(
+            target=self._run_hidden_powershell,
+            args=(script,),
+            kwargs={"timeout": 25},
+            daemon=True,
+        ).start()
 
     @staticmethod
     def _run_hidden_powershell(script: str, *, timeout: int = 15) -> bool:
@@ -1067,7 +1295,18 @@ class Engine:
         try:
             preflight_skips: dict[str, str] = {}
             try:
-                preflight_skips = self._preflight_logins(platforms)
+                # 补采只校验本次真正要补的平台；非目标平台网络抖动不应卡住整批。
+                needed_codes = {
+                    code for pid in pids
+                    for code in (self._needed_platforms.get(pid) or [])
+                }
+                targets = platforms
+                if needed_codes:
+                    targets = [
+                        p for p in platforms
+                        if (p.get("code") or "") in needed_codes
+                    ]
+                preflight_skips = self._preflight_logins(targets)
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     self._error = str(exc)
@@ -1219,11 +1458,14 @@ class Engine:
                         except QuotaExceededError as exc:
                             add_result({"platform": code, "status": "failed",
                                             "error": self._failure_text(exc)})
-                            skip_batch[code] = "账号额度不足：本批跳过该平台"
+                            skip_batch[code] = (
+                                f"{name}账号额度不足，本批已跳过；"
+                                "请充值、等待额度恢复或更换账号后重采"
+                            )
                             self.log(f"  ⚠ {name} 额度不足：{exc}")
                             self.log(
-                                f"  {name} 本批不再重试；请充值、切换账号，"
-                                "或在后台使用 AI 抓取兜底"
+                                f"  {name} 本批不再重试；请充值、等待额度恢复、"
+                                "更换账号后重采，或在后台使用 AI 抓取兜底"
                             )
                             if code in contexts:
                                 try:

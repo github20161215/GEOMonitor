@@ -72,6 +72,10 @@ scripts/test_*.py
 !scripts/test_desktop_verification_sync.py
 !scripts/test_verification_shot_upload.py
 !scripts/test_verification_shot_http.py
+!scripts/test_kimi_ready_share_scope.py
+!scripts/test_share_thumb_filter.py
+!scripts/test_quota_partial_answer.py
+!scripts/test_share_failure_keeps_answer.py
 scripts/probe_*.py
 scripts/verify_share_url_public.py
 _acc_*.py
@@ -82,3 +86,4 @@ verify_*.py
 # Production-only branch excludes project readme and AI skill package
 README.md
 skills/
+mcp_server/

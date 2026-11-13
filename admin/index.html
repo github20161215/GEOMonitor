@@ -2260,7 +2260,7 @@ async function renderRecords() {
   const rows = d.list.map(r => [
     `<span style="font-size:11px;color:#64748b;cursor:pointer;font-family:ui-monospace,monospace" title="点击复制问答 ID" onclick="copyRecordId('${r.id}')">${esc(r.id)}</span>`,
     `<div class="rec-query-cell">${
-      r.share_thumb
+      (r.share_thumb && !isPlatformDefaultThumb(r.share_thumb))
         ? `<span class="tag" style="flex:none;background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;margin-right:2px" title="已有分享页截图">🖼</span>`
         : ""
     }${
@@ -2513,7 +2513,12 @@ async function openShareAdd() {
         }),
       });
       mask.remove();
-      toast(`已登记（${d.record.share_thumb ? "已抓到缩略图" : "缩略图待采集"}），新增记录 ${d.record.id}`);
+      toast(`已登记（${
+        d.record.share_thumb
+          ? (d.record.thumb_status === "screenshot" ? "已生成真实分享页截图" : "已抓到缩略图")
+          : (d.record.thumb_status === "default_rejected"
+              ? "仅找到平台默认图，缩略图待采集" : "缩略图待采集")
+      }），新增记录 ${d.record.id}`, !(d.record.share_thumb));
       state.recPage = 1;
       await renderRecords();
     } catch (e) {
@@ -2554,6 +2559,13 @@ async function copyShareThumb(url) {
   }
 }
 
+/* 平台默认品牌图（如千问 648x648 蓝色图）不是回答缩略图，不能显示成“已抓到”。 */
+function isPlatformDefaultThumb(url) {
+  const u = String(url || "");
+  return /img\.alicdn\.com/i.test(u)
+    && /(O1CN01NowY3l1hDo3AqxWW8|tps-648-648)/i.test(u);
+}
+
 /* 缩略图补抓 / 手动填图：PATCH /records/{id}/share-thumb（url 空 = 服务端重新抓） */
 async function setShareThumb(id, url) {
   try {
@@ -2569,10 +2581,17 @@ async function setShareThumb(id, url) {
     }
     const hint = document.getElementById(`thumb_hint_${id}`);
     if (hint) hint.textContent = d.share_thumb
-      ? (url ? "已手动填图，可一键复制" : "重新抓取成功，可一键复制")
-      : "服务端仍抓不到该页面的图片（AI 分享页多为浏览器渲染），请点「手动填图」贴图片直链";
+      ? (url ? "已手动填图，可一键复制"
+          : (d.thumb_status === "screenshot"
+              ? "已用真实分享页截图，可一键复制"
+              : "重新抓取成功，可一键复制"))
+      : (d.thumb_status === "default_rejected"
+          ? "仅找到平台默认图（非当前回答截图），真实截图也失败；缩略图待采集，可手动填图"
+          : "服务端仍抓不到该页面的图片（AI 分享页多为浏览器渲染），请点「手动填图」贴图片直链");
     if (d.share_thumb) toast("缩略图已更新");
-    else toast("仍未抓到图片，可手动填图", false);
+    else if (d.thumb_status === "default_rejected") {
+      toast("仅找到平台默认图，缩略图待采集", false);
+    } else toast("仍未抓到图片，可手动填图", false);
     return d;
   } catch (e) {
     toast(`缩略图更新失败：${e.message}`, false);
@@ -2665,8 +2684,20 @@ async function saveShareUrl(id, btn) {
   try {
     const d = await adminApi(`/records/${id}/share-url`, { method: "PATCH", body: JSON.stringify({ share_url: url }) });
     const rec = (state.records || []).find(y => y.id === id);
-    if (rec) { rec.share_url = d.share_url; rec.share_thumb = d.share_thumb || ""; }
-    toast(d.share_thumb ? "分享链接已保存，缩略图已抓取" : "分享链接已保存（缩略图没抓到，可在预览里手动填图）");
+    if (rec) {
+      rec.share_url = d.share_url;
+      rec.share_thumb = d.share_thumb || "";
+      rec.thumb_status = d.thumb_status || "";
+    }
+    if (d.share_thumb) {
+      toast(d.thumb_status === "screenshot"
+        ? "分享链接已保存，已生成真实分享页截图"
+        : "分享链接已保存，缩略图已抓取");
+    } else if (d.thumb_status === "default_rejected") {
+      toast("分享链接已保存；仅找到平台默认图，缩略图待采集", false);
+    } else {
+      toast("分享链接已保存（缩略图没抓到，可在预览里手动填图）");
+    }
     document.querySelectorAll("div[style*='z-index: 90']").forEach(x => x.remove());
     previewRecord(id);
   } catch (e) {
@@ -2725,7 +2756,9 @@ function previewRecord(id) {
   ].filter(Boolean).join(" · ");
   /* 分享链接记录：链接 + 缩略图（占位） */
   const isShare = !!(r.share_url || "");
-  const thumb = r.share_thumb || "";
+  /* 旧数据可能仍存着平台默认品牌图：不显示成当前回答缩略图。 */
+  const thumbIsDefault = isPlatformDefaultThumb(r.share_thumb);
+  const thumb = thumbIsDefault ? "" : (r.share_thumb || "");
   /* 没有分享链接的记录：预览里直接补填（保存后自动抓缩略图，可继续抓正文/截图） */
   const addShareSec = isShare ? "" : `
     <div style="border:1px dashed #c4b5fd;background:#fcfaff;border-radius:10px;padding:12px 14px;margin-bottom:12px">
@@ -2763,7 +2796,12 @@ function previewRecord(id) {
             <input id="thumb_url_${r.id}" placeholder="粘贴图片直链 https://…" style="flex:1;min-width:0;border:1px solid #e2e8f0;border-radius:8px;padding:5px 9px;font-size:12px;outline:none" onkeydown="if(event.key==='Enter')saveShareThumb('${r.id}')">
             <button class="btn primary" style="padding:3px 10px;font-size:12px" onclick="saveShareThumb('${r.id}')">确定</button>
           </div>
-          <div id="thumb_hint_${r.id}" style="font-size:11px;color:#94a3b8;margin-top:6px;line-height:1.6">${thumb ? "抓到缩略图，可一键复制" : "豆包等 AI 分享页是浏览器渲染，服务端常抓不到图片；可点「手动填图」贴图片直链，或从分享页截图后传图床"}</div>
+          <div id="thumb_hint_${r.id}" style="font-size:11px;color:#94a3b8;margin-top:6px;line-height:1.6">${
+            thumb ? "抓到缩略图，可一键复制"
+              : ((thumbIsDefault || r.thumb_status === "default_rejected")
+                  ? "仅找到平台默认图（非当前回答截图），缩略图待采集；可点「手动填图」或真实分享页截图"
+                  : "豆包等 AI 分享页是浏览器渲染，服务端常抓不到图片；可点「手动填图」贴图片直链，或从分享页截图后传图床")
+          }</div>
         </div>
       </div>
     </div>`;
@@ -7003,8 +7041,8 @@ async function delManager(id) {
 }
 
 /* ---------------- MCP 接入（令牌 + 分页调用记录） ---------------- */
-const MCP_MOD_KEYS = ["styleProfiles", "knowledge", "articles", "records"];
-const MCP_MOD_NAMES = { styleProfiles: "风格画像", knowledge: "知识库", articles: "内容管理", records: "回答记录" };
+const MCP_MOD_KEYS = ["prompts", "styleProfiles", "knowledge", "articles", "records"];
+const MCP_MOD_NAMES = { prompts: "用户提问", styleProfiles: "风格画像", knowledge: "知识库", articles: "内容管理", records: "回答记录" };
 
 function fmtMcpTime(s) {
   return s ? String(s).replace("T", " ").slice(0, 16) : "—";

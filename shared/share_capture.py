@@ -10,10 +10,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 try:
@@ -32,10 +35,30 @@ except ImportError:  # pragma: no cover - PyInstaller 直接运行
     )
 
 MAX_ATTEMPTS = 3
-DEADLINE_SECS = 18.0
+# 2026-11-12：18 秒对 Kimi/千问的工具栏渲染与弹窗动画不够，统一至少 30 秒；
+# Kimi/千问通过平台配置 share_deadline_secs 调到 40 秒。
+DEADLINE_SECS = 30.0
 # tooltip/图标扫描的硬上限：失败平台不能无限 hover。
 MAX_CONTROLS_PER_CONTAINER = 20
 MAX_CONTROLS_TOTAL = 40
+# “复制链接”直接兜底：只在当前 assistant 消息行内查找，不点全页同名按钮。
+DIRECT_COPY_SELECTORS = (
+    '.bottom-operate-bar button:has-text("复制链接")',
+    '[class*="bottom-operate"] button:has-text("复制链接")',
+    '.chat-action button:has-text("复制链接")',
+    '.simple-button:has-text("复制链接")',
+    'button:has-text("复制链接")',
+    '[role="button"]:has-text("复制链接")',
+    '[role="menuitem"]:has-text("复制链接")',
+    '[aria-label*="复制链接"]',
+    '[title*="复制链接"]',
+)
+DIRECT_COPY_LABELS = ("复制链接", "复制分享链接")
+# 请求分享/复制入口时，引用卡、来源卡、侧栏历史里的同名文字一律不算。
+NOISE_SELECTOR = (
+    '[class*="ref-list"], [class*="ref_card"], [class*="ref-item"], '
+    '[class*="reference"], [class*="citation"], [class*="source-card"]'
+)
 TOOLTIP_WAIT_MS = 420
 ARIA_TOOLTIP_WAIT_MS = 60
 TOOLTIP_MAX_DISTANCE = 180
@@ -167,6 +190,14 @@ ADAPTERS: dict[str, SharePlatformAdapter] = {
         # [class*="markdown"] 会命中正文里的 markdown-table，不能作为 scope。
         ".chat-content-item-assistant",
         ".segment-assistant",
+    ], triggers=[
+        # 2026-11-13 实测：新版 Kimi 的分享入口是无文字/aria 的图标按钮，
+        # 图标 svg 带 name="Share_a"；只靠文本/aria 选择器会漏掉。
+        'div.icon-button:has(svg[name="Share_a"])',
+        '[role="button"]:has(svg[name="Share_a"])',
+        'button:has(svg[name="Share_a"])',
+        'svg[name="Share_a"]',
+        DEFAULT_TRIGGERS,
     ], icons=[
         ".segment-assistant-actions .icon-button",
         "div.icon-button",
@@ -186,6 +217,17 @@ class ShareCaptureResult:
     share_id: str = ""
     errors: list[str] = field(default_factory=list)
     duration_ms: int = 0
+    # ---- 2026-11-12 诊断字段（写入 answer_records.raw.share_capture） ----
+    answer_scope_selector: str = ""
+    message_container_selector: str = ""
+    scope_button_count: int = 0
+    tried_selectors: list[str] = field(default_factory=list)
+    direct_copy_found: bool = False
+    clipboard_before: dict = field(default_factory=dict)
+    clipboard_after: dict = field(default_factory=dict)
+    final_source: str = ""
+    # 仅用于失败诊断包，不写入数据库（可能较大且含当前回答正文）。
+    scope_html: str = field(default="", repr=False)
 
     def to_meta(self) -> dict:
         return {
@@ -196,6 +238,14 @@ class ShareCaptureResult:
             "share_id": self.share_id,
             "errors": list(self.errors),
             "duration_ms": self.duration_ms,
+            "answer_scope_selector": self.answer_scope_selector,
+            "message_container_selector": self.message_container_selector,
+            "scope_button_count": self.scope_button_count,
+            "tried_selectors": list(self.tried_selectors)[:80],
+            "direct_copy_found": self.direct_copy_found,
+            "clipboard_before": dict(self.clipboard_before),
+            "clipboard_after": dict(self.clipboard_after),
+            "final_source": self.final_source or self.source,
         }
 
 
@@ -294,7 +344,8 @@ class ShareUrlCapturer:
                  captcha_check: Callable[[], str] | None = None,
                  clipboard_read: Callable[[], str] | None = None,
                  clipboard_clear: Callable[[], None] | None = None,
-                 deadline_secs: float = DEADLINE_SECS):
+                 deadline_secs: float = DEADLINE_SECS,
+                 diagnostics_dir: str = ""):
         self.page = page
         self.platform_code = (platform_code or "").strip().lower()
         self.selectors = selectors or {}
@@ -309,6 +360,11 @@ class ShareUrlCapturer:
         self._trigger_item: Any = None
         self.deadline_secs = max(1.0, float(deadline_secs or DEADLINE_SECS))
         self._deadline = 0.0
+        self.diagnostics_dir = (diagnostics_dir or "").strip()
+        self._message_scope_missing = False
+        self._answer_scope_missing = False
+        self._scope_answer_selector = ""
+        self._scope_message_selector = ""
 
     def _expired(self) -> bool:
         return bool(self._deadline and time.monotonic() > self._deadline)
@@ -329,100 +385,308 @@ class ShareUrlCapturer:
                 break
             result.attempt = attempt
             self._trigger_item = None
+            self._message_scope_missing = False
+            self._answer_scope_missing = False
+            self._scope_answer_selector = ""
+            self._scope_message_selector = ""
+            attempt_errors: list[str] = []
             try:
                 self._clear_panel_marks()
                 self._close_overlay()
                 self._clipboard_clear()
             except Exception:
                 pass
+            result.clipboard_before = self._clipboard_state()
             if not self._mark_answer_scope():
-                result.errors.append("answer_scope_not_found")
+                if self._message_scope_missing:
+                    attempt_errors.append("message_scope_not_found")
+                if self._answer_scope_missing:
+                    attempt_errors.append("answer_scope_not_found")
+                result.errors.extend(dict.fromkeys(attempt_errors))
                 self.page.wait_for_timeout(500)
                 continue
+            result.answer_scope_selector = self._scope_answer_selector
+            result.message_container_selector = self._scope_message_selector
+            result.scope_button_count = self._scope_button_count()
             capture = ShareApiCapture(self.page, self.adapter.share_api_patterns)
             capture.start()
             try:
-                clicked = self._click_share_trigger()
-                if not clicked:
-                    result.errors.append("share_trigger_not_found")
-                    continue
-                self.page.wait_for_timeout(500)
-                self._create_share_link()
-                self.page.wait_for_timeout(500)
-                self._click_copy()
-                self.page.wait_for_timeout(700)
-                if self.captcha_check:
-                    hit = self.captcha_check() or ""
-                    if hit:
-                        result.status = "captcha"
-                        result.errors.append(f"captcha:{hit[:80]}")
-                        break
-                error = self._share_error_text()
-                if error:
-                    result.status = ("private_only"
-                                     if "权限" in error or "关闭" in error
-                                     else "blocked")
-                    result.errors.append(f"share_error:{error[:80]}")
-                    break
-                # 1) 网络接口（最高优先级）
-                urls, ids = capture.values()
-                for raw in urls:
-                    valid = normalize_share_url(raw, self.platform_code)
-                    if valid:
-                        result.url = valid
-                        result.status = "success"
-                        result.source = "network_api"
-                        return self._finish(result, started)
-                for share_id in ids:
-                    built = self.adapter.share_url_builder(share_id) if self.adapter.share_url_builder else ""
-                    valid = normalize_share_url(built, self.platform_code)
-                    if valid:
-                        result.url = valid
-                        result.share_id = share_id
-                        result.status = "success"
-                        result.source = "network_api"
-                        return self._finish(result, started)
-                # 2) 剪贴板混合文本
-                clipboard = self._clipboard_read() or ""
-                valid = first_share_url_from_text(clipboard, self.platform_code)
-                if valid:
-                    result.url = valid
-                    result.status = "success"
-                    result.source = "clipboard"
+                # 先快速探测当前回答行内可见的“复制链接”。千问/Kimi 的直接
+                # 复制入口不需要先打开分享菜单；如果放到通用分享入口扫描之后，
+                # 扫描会耗尽 deadline，私有链接分类和 clipboard_unchanged
+                # 都不会被记录（Codex 2026-11-12 P0）。
+                if self._try_direct_copy(result, attempt_errors):
                     return self._finish(result, started)
-                # 3) 分享弹窗内的 input/data-url/a[href]
-                for raw in self._modal_values():
-                    valid = normalize_share_url(raw, self.platform_code)
-                    if valid:
-                        result.url = valid
-                        result.status = "success"
-                        result.source = "dom"
+                clicked = False
+                if not self._expired():
+                    clicked = self._click_share_trigger()
+                if not clicked:
+                    if not self._expired():
+                        attempt_errors.append("share_trigger_not_found")
+                else:
+                    self.page.wait_for_timeout(500)
+                    self._create_share_link()
+                    self.page.wait_for_timeout(500)
+                    self._click_copy()
+                    self.page.wait_for_timeout(700)
+                    if self.captcha_check:
+                        hit = self.captcha_check() or ""
+                        if hit:
+                            result.status = "captcha"
+                            result.errors.append(f"captcha:{hit[:80]}")
+                            result.errors.extend(dict.fromkeys(attempt_errors))
+                            break
+                    error = self._share_error_text()
+                    if error:
+                        result.status = ("private_only"
+                                         if "权限" in error or "关闭" in error
+                                         else "blocked")
+                        result.errors.append(f"share_error:{error[:80]}")
+                        result.errors.extend(dict.fromkeys(attempt_errors))
+                        break
+                    # 1) 网络接口（最高优先级）
+                    if self._accept_network(capture, result):
                         return self._finish(result, started)
-                # 4) 当前公开会话地址（仅公开路径；私有地址会被规则拒绝）
-                try:
-                    page_url = self.page.url or ""
-                except Exception:
-                    page_url = ""
-                valid = normalize_share_url(page_url, self.platform_code)
-                target = normalize_share_url(self.target_url, self.platform_code)
-                if valid and valid != target:
-                    result.url = valid
-                    result.status = "success"
-                    result.source = "page_url"
+                    # 2) 剪贴板混合文本
+                    clipboard = self._clipboard_read() or ""
+                    if self._accept_text(clipboard, result, "clipboard"):
+                        return self._finish(result, started)
+                    # 3) 分享弹窗内的 input/data-url/a[href]
+                    if self._accept_modal(result):
+                        return self._finish(result, started)
+                # 4) 分享菜单打开后，再尝试菜单内的“复制链接”
+                if clicked and not self._expired():
+                    try:
+                        self._close_overlay()
+                        self._clear_panel_marks()
+                    except Exception:
+                        pass
+                    if self._try_direct_copy(result, attempt_errors):
+                        return self._finish(result, started)
+                # 5) 当前公开会话地址（仅公开路径；私有地址会被规则拒绝）
+                if self._accept_page_url(result):
                     return self._finish(result, started)
             finally:
                 capture.stop()
                 self._close_overlay()
                 self._clear_panel_marks()
                 self._trigger_item = None
+            if self._expired():
+                result.status = "timeout"
+                attempt_errors.append("deadline_exceeded")
+            result.errors.extend(dict.fromkeys(attempt_errors))
+            if self._expired():
+                break
         if result.status == "missing" and not result.errors:
             result.errors.append("share_url_not_found")
-        return self._finish(result, started)
+        result = self._finish(result, started)
+        self._finalize_failure_diagnostics(result)
+        return result
 
     @staticmethod
     def _finish(result: ShareCaptureResult, started: float) -> ShareCaptureResult:
         result.duration_ms = int((time.time() - started) * 1000)
+        result.final_source = result.final_source or result.source
         return result
+
+    # ---- 结果接收 ----
+    def _accept_network(self, capture: ShareApiCapture,
+                        result: ShareCaptureResult) -> bool:
+        urls, ids = capture.values()
+        for raw in urls:
+            if self._accept_url(raw, result, "network_api"):
+                return True
+        for share_id in ids:
+            built = (self.adapter.share_url_builder(share_id)
+                     if self.adapter.share_url_builder else "")
+            valid = normalize_share_url(built, self.platform_code)
+            if valid:
+                result.url = valid
+                result.share_id = share_id
+                result.status = "success"
+                result.source = "network_api"
+                result.final_source = "network_api"
+                return True
+        return False
+
+    def _accept_text(self, text: str, result: ShareCaptureResult,
+                     source: str = "clipboard") -> bool:
+        valid = first_share_url_from_text(text or "", self.platform_code)
+        if not valid:
+            return False
+        result.url = valid
+        result.status = "success"
+        result.source = source
+        result.final_source = source
+        return True
+
+    def _accept_modal(self, result: ShareCaptureResult) -> bool:
+        for raw in self._modal_values():
+            if self._accept_url(raw, result, "dom"):
+                return True
+        return False
+
+    def _accept_page_url(self, result: ShareCaptureResult) -> bool:
+        try:
+            page_url = self.page.url or ""
+        except Exception:
+            page_url = ""
+        valid = normalize_share_url(page_url, self.platform_code)
+        target = normalize_share_url(self.target_url, self.platform_code)
+        if valid and valid != target:
+            result.url = valid
+            result.status = "success"
+            result.source = "page_url"
+            result.final_source = "page_url"
+            return True
+        return False
+
+    def _accept_url(self, raw: str, result: ShareCaptureResult,
+                    source: str) -> bool:
+        valid = normalize_share_url(raw, self.platform_code)
+        if not valid:
+            return False
+        result.url = valid
+        result.status = "success"
+        result.source = source
+        result.final_source = source
+        return True
+
+    # ---- 直接“复制链接”兜底 ----
+    def _clipboard_state(self) -> dict:
+        try:
+            text = self._clipboard_read() or ""
+        except Exception:
+            text = ""
+        return {
+            "length": len(text),
+            "hash": (hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()[:16]
+                     if text else ""),
+        }
+
+    def _wait_clipboard_change(self, before: dict, timeout: float = 2.0) -> dict:
+        deadline = time.monotonic() + max(0.2, timeout)
+        after = self._clipboard_state()
+        while time.monotonic() < deadline:
+            if after != before:
+                return after
+            self.page.wait_for_timeout(150)
+            after = self._clipboard_state()
+        return after
+
+    def _try_direct_copy(self, result: ShareCaptureResult,
+                         attempt_errors: list[str]) -> bool:
+        """在当前 assistant 消息行内点“复制链接”，并要求剪贴板 hash 发生变化。"""
+        selectors: list[str] = []
+        configured = self.selectors.get("share_copy") or []
+        if isinstance(configured, str):
+            configured = [configured]
+        for item in (*configured, *self.adapter.share_copy_selectors,
+                     *DIRECT_COPY_SELECTORS):
+            item = str(item or "").strip()
+            if item:
+                selectors.append(item)
+        selectors = list(dict.fromkeys(selectors))
+        containers = self._scope_containers()
+        if containers:
+            try:
+                containers[0].hover(timeout=1200)
+                self.page.wait_for_timeout(350)
+            except Exception:
+                pass
+        for container in containers:
+            for selector in selectors:
+                if self._expired():
+                    return False
+                result.tried_selectors.append(selector)
+                try:
+                    item = self._visible_first(container.locator(selector))
+                except Exception:
+                    item = None
+                if item is None or self._is_link(item) or self._is_noise(item):
+                    continue
+                try:
+                    result.direct_copy_found = True
+                    # 以“点击直接复制前”的剪贴板状态为准，避免把分享菜单
+                    # 之前写入的内容误判成直接复制成功。
+                    before = self._clipboard_state()
+                    result.clipboard_before = before
+                    item.click(timeout=2500)
+                    after = self._wait_clipboard_change(before)
+                    result.clipboard_after = after
+                    text = self._clipboard_read() or ""
+                    if after == before:
+                        attempt_errors.append("clipboard_unchanged")
+                        return False
+                    if self._accept_text(text, result, "clipboard"):
+                        return True
+                    if re.search(r"https?://", text or ""):
+                        attempt_errors.append("share_url_rejected")
+                    return False
+                except Exception:
+                    continue
+        if not result.direct_copy_found:
+            # 纯图标按钮可能只有 tooltip。
+            result.tried_selectors.extend(f"tooltip:{x}" for x in DIRECT_COPY_LABELS)
+            if self._click_trigger_by_tooltip(DIRECT_COPY_LABELS[0]):
+                result.direct_copy_found = True
+                before = self._clipboard_state()
+                result.clipboard_before = before
+                after = self._wait_clipboard_change(before)
+                result.clipboard_after = after
+                if after == before:
+                    attempt_errors.append("clipboard_unchanged")
+                    return False
+                if self._accept_text(self._clipboard_read() or "", result, "clipboard"):
+                    return True
+                attempt_errors.append("share_url_rejected")
+                return False
+            attempt_errors.append("copy_trigger_not_found")
+        return False
+
+    def _scope_button_count(self) -> int:
+        try:
+            scope = self.page.locator(self._scope_selector).last
+            return int(scope.locator(self._control_selectors()).count())
+        except Exception:
+            return 0
+
+    def _is_noise(self, item) -> bool:
+        try:
+            return bool(item.evaluate(
+                "(el, sel) => !!el.closest(sel)", NOISE_SELECTOR))
+        except Exception:
+            return False
+
+    def _finalize_failure_diagnostics(self, result: ShareCaptureResult) -> None:
+        if result.status == "success":
+            return
+        try:
+            scope = self.page.locator(self._scope_selector)
+            if scope.count():
+                result.scope_html = (scope.last.evaluate(
+                    "el => el.outerHTML") or "")[:300_000]
+        except Exception:
+            pass
+        if not self.diagnostics_dir:
+            return
+        try:
+            folder = Path(self.diagnostics_dir) / (
+                f"{time.strftime('%Y%m%d-%H%M%S')}-"
+                f"{re.sub(r'[^A-Za-z0-9_-]', '_', self.platform_code or 'platform')}-share")
+            suffix = 1
+            base = folder
+            while folder.exists():
+                suffix += 1
+                folder = Path(f"{base}-{suffix}")
+            folder.mkdir(parents=True, exist_ok=False)
+            (folder / "scope.html").write_text(
+                result.scope_html or "", encoding="utf-8")
+            (folder / "meta.json").write_text(
+                json.dumps(result.to_meta(), ensure_ascii=False, indent=2),
+                encoding="utf-8")
+        except Exception:
+            pass
 
     # ---- 当前回答定位 ----
     def _answer_selectors(self) -> list[str]:
@@ -445,9 +709,50 @@ class ShareUrlCapturer:
         return list(dict.fromkeys(out))
 
     def _mark_answer_scope(self) -> bool:
+        """标记当前轮 assistant 消息范围。
+
+        优先使用 adapter.message_selectors（Kimi=.chat-content-item-assistant、
+        千问=.chat-answers-card-wrap），取最后一条“包含可见回答正文”的消息容器；
+        精确容器命中时不再退回整页聊天列表。无 adapter 消息容器的旧平台才退回
+        正文选择器 + 通用父容器逻辑。
+        """
         selectors = self._answer_selectors()
+        if self.adapter.message_selectors:
+            for msg_selector in self.adapter.message_selectors:
+                try:
+                    loc = self.page.locator(msg_selector)
+                    count = loc.count()
+                except Exception:
+                    continue
+                chosen = None
+                for i in range(count):
+                    node = loc.nth(i)
+                    try:
+                        if not node.is_visible():
+                            continue
+                        if not self._contains_visible_answer(node, selectors):
+                            continue
+                        chosen = node
+                    except Exception:
+                        continue
+                if chosen is not None:
+                    try:
+                        chosen.evaluate(
+                            """el => {
+                              document.querySelectorAll('[data-ab-share-scope]')
+                                .forEach(x => x.removeAttribute('data-ab-share-scope'));
+                              el.setAttribute('data-ab-share-scope', '1');
+                            }"""
+                        )
+                        self._scope_message_selector = msg_selector
+                        self._scope_answer_selector = msg_selector
+                        return True
+                    except Exception:
+                        continue
+            # 平台声明了消息容器却没有命中：记录分类，再按正文选择器兜底。
+            self._message_scope_missing = True
         try:
-            return bool(self.page.evaluate(
+            ok = bool(self.page.evaluate(
                 """(selectors) => {
                   const visible = el => {
                     if (!el) return false;
@@ -489,12 +794,47 @@ class ShareUrlCapturer:
                     try {
                       const els = [...document.querySelectorAll(sel)]
                         .filter(visible).filter(el => !noise(el));
-                      if (els.length) return mark(els[els.length - 1]);
+                      if (els.length) {
+                        mark(els[els.length - 1]);
+                        return sel;
+                      }
+                    } catch (e) {}
+                  }
+                  return '';
+                }""",
+                selectors,
+            ))
+        except Exception:
+            ok = ""
+        if ok:
+            self._scope_answer_selector = str(ok)
+            return True
+        self._answer_scope_missing = True
+        return False
+
+    @staticmethod
+    def _contains_visible_answer(node, answer_selectors: list[str]) -> bool:
+        try:
+            return bool(node.evaluate(
+                """(el, selectors) => {
+                  const visible = x => {
+                    if (!x) return false;
+                    const r = x.getBoundingClientRect();
+                    const cs = getComputedStyle(x);
+                    return r.width > 0 && r.height > 0
+                      && cs.display !== 'none' && cs.visibility !== 'hidden';
+                  };
+                  for (const sel of selectors) {
+                    try {
+                      if (el.matches(sel) && visible(el)) return true;
+                      for (const child of el.querySelectorAll(sel)) {
+                        if (visible(child)) return true;
+                      }
                     } catch (e) {}
                   }
                   return false;
                 }""",
-                selectors,
+                answer_selectors,
             ))
         except Exception:
             return False
@@ -540,7 +880,7 @@ class ShareUrlCapturer:
                     item = self._visible_first(container.locator(selector))
                 except Exception:
                     item = None
-                if item is None or self._is_link(item):
+                if item is None or self._is_link(item) or self._is_noise(item):
                     continue
                 try:
                     # 记录点击前的可见面板；只有点击后新出现/新可见的面板才算本次分享面板。
@@ -609,7 +949,9 @@ class ShareUrlCapturer:
     def _scope_containers(self) -> list[Any]:
         """当前消息行：scope + 父节点，直到父节点里出现第二条消息/轮次。
 
-        不能无限向上爬到虚拟消息列表，否则会点到上一条回答的分享按钮。
+        可以向上找到正文卡片的兄弟工具栏/sticky action bar（最多 8 层），
+        但一旦父节点包含第二条消息、侧栏/历史列表或到达 body/html 就停止，
+        避免点到上一条回答或侧栏会话的分享按钮。
         """
         scope = self.page.locator(self._scope_selector)
         try:
@@ -622,10 +964,21 @@ class ShareUrlCapturer:
         use_turns = bool(self.adapter.message_selectors)
         out = [first]
         current = first
-        for _ in range(4):
+        for _ in range(8):
             try:
                 parent = current.locator("xpath=..")
                 if not parent.count():
+                    break
+                if parent.evaluate(
+                    """el => {
+                      const tag = (el.tagName || '').toLowerCase();
+                      if (tag === 'body' || tag === 'html' || tag === 'main') return true;
+                      return el.matches(
+                        'aside, [role="navigation"], [class~="sidebar"], '
+                        + '[class*="sidebar-"], [class*="sidebar_"], '
+                        + '[class*="conv-list"], [class*="history-list"]');
+                    }"""
+                ):
                     break
                 count = self._count_turns(parent) if use_turns else 0
                 if count == 0 and not (use_turns and self._inside_turn(parent)):
@@ -866,7 +1219,7 @@ class ShareUrlCapturer:
 
     def _click_trigger_by_tooltip(self, label: str) -> bool:
         item = self._find_control_by_tooltip((label,))
-        if item is None:
+        if item is None or self._is_noise(item):
             return False
         try:
             self._mark_visible_panels()
@@ -956,7 +1309,8 @@ class ShareUrlCapturer:
             for i in range(max(0, count - MAX_CONTROLS_PER_CONTAINER), count):
                 item = controls.nth(i)
                 try:
-                    if not item.is_visible() or self._is_link(item):
+                    if (not item.is_visible() or self._is_link(item)
+                            or self._is_noise(item)):
                         continue
                     value = " ".join((
                         str(item.inner_text(timeout=300) or ""),
@@ -1336,7 +1690,7 @@ class ShareUrlCapturer:
                     item = self._visible_first(root.locator(selector))
                 except Exception:
                     item = None
-                if item is None or self._is_link(item):
+                if item is None or self._is_link(item) or self._is_noise(item):
                     continue
                 try:
                     item.click(timeout=2500)

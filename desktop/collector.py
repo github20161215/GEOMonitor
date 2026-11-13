@@ -87,6 +87,10 @@ DEFAULT_SELECTORS = {
     "stream_urls": [],
     "stream_parser": "",
     "stream_settle_secs": 0,
+    # 页面就绪 / 分享抓取预算（2026-11-12）：平台可覆盖，0 表示用调用方默认
+    "ready_timeout": 0,
+    "ready_timeout_cold": 0,
+    "share_deadline_secs": 30,
 }
 
 # 平台实测预设：服务端 `_desktop_platforms` 也会下发同一份，桌面端保留一份
@@ -106,6 +110,8 @@ PLATFORM_SELECTORS = {
         "cite_expand": True,
         # 千问验证码频繁：给 120 秒人工过码窗口
         "captcha_grace_secs": 120,
+        # 分享工具栏/弹窗渲染慢，留足预算
+        "share_deadline_secs": 40,
         # 实测（2026-11-06）：chat2.qianwen.com/api/v2/chat 返回 text/event-stream，
         # 每帧 messages[].content 是累计正文，最后一帧 status=complete。
         "stream_urls": ["/api/v2/chat"],
@@ -165,7 +171,13 @@ PLATFORM_SELECTORS = {
     },
     "kimi": {
         "new_chat": 'text=新建会话',
-        "input": '[contenteditable="true"]',
+        # 2026-11-12：新版 Kimi 的编辑器初始 contenteditable=false，
+        # 只认 [contenteditable="true"] 会在页面已渲染时误判未就绪。
+        "input": (
+            '[contenteditable="true"], .chat-input-editor, '
+            '[data-testid="chat-editor"] .chat-input-editor, '
+            '[data-testid="chat-editor"] textarea'
+        ),
         # 新版 Kimi 的发送键是 .send-button-container；找不到时 _send 仍会回退 Enter
         "send": ".send-button-container",
         "login_indicator": (
@@ -177,6 +189,15 @@ PLATFORM_SELECTORS = {
         "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
         # Kimi 暂无稳定的回答区引用选择器：保持为空，不抓全页；信源仅靠网络流补充
         "cite": "",
+        # 2026-11-13 实测：新版分享入口是无文字/aria 的图标按钮，
+        # svg 带 name="Share_a"；文本/aria 选择器全部落空。
+        "share_trigger": (
+            'div.icon-button:has(svg[name="Share_a"]), '
+            '[role="button"]:has(svg[name="Share_a"]), '
+            'button:has(svg[name="Share_a"]), '
+            'svg[name="Share_a"], '
+            'div[aria-label*="分享"], button:has-text("分享")'
+        ),
         # 有来源面板时允许通用展开；找不到入口会直接跳过，不会退回全页链接
         "cite_expand": True,
         # 思考区先输出且会短暂稳定：流结束前不能只靠 2.5 秒 DOM 判稳
@@ -189,6 +210,11 @@ PLATFORM_SELECTORS = {
         "stream_urls": ["/kimi.gateway.chat.v1.ChatService/Chat"],
         "stream_parser": "kimi",
         "stream_settle_secs": 1.0,
+        # 2026-11-12：Kimi 冷启动慢，页面就绪独立预算；分享工具栏在消息行内，
+        # 给 40 秒避免 18 秒 deadline 在工具栏渲染前就超时。
+        "ready_timeout": 35,
+        "ready_timeout_cold": 45,
+        "share_deadline_secs": 40,
     },
     # 元宝（2026-10 实测类名；类名漂移时仍保留文本锚点和结构兜底）
     "yuanbao": {
@@ -1070,8 +1096,13 @@ class LocalCollector:
             ctx = self.launch_context(pw, code, headless=False, for_login=True)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            sel = self.selectors_for(cfg)
             self.ensure_page_ready(
-                page, cfg, timeout=int(cfg.get("ready_timeout") or 20),
+                page, cfg,
+                timeout=int(cfg.get("ready_timeout_cold")
+                            or sel.get("ready_timeout_cold")
+                            or cfg.get("ready_timeout")
+                            or sel.get("ready_timeout") or 20),
                 initial_url=target_url,
             )
             self.verify_login(page, cfg, where)
@@ -1157,8 +1188,13 @@ class LocalCollector:
             page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
             dom_ms = int((time.time() - nav_started) * 1000)
             # 登录窗口不能只看到 HTML 骨架就提示“已打开”：必须等输入框可交互
+            sel = self.selectors_for(cfg)
             self.ensure_page_ready(
-                page, cfg, timeout=int(cfg.get("ready_timeout") or 20),
+                page, cfg,
+                timeout=int(cfg.get("ready_timeout_cold")
+                            or sel.get("ready_timeout_cold")
+                            or cfg.get("ready_timeout")
+                            or sel.get("ready_timeout") or 20),
                 initial_url=target_url, dom_ms=dom_ms,
             )
             try:
@@ -1297,7 +1333,19 @@ class LocalCollector:
         self._captcha_grace_used = False
         self.last_verification_wait_secs = 0.0
         target_url = cfg.get("chat_url") or ""
-        ready_timeout = int(cfg.get("ready_timeout") or 20)
+        # 冷启动预算只用于本平台第一次导航；后续新建会话用常规预算。
+        # 服务端会下发 top-level ready_timeout；离线/旧服务端从 selectors 预设兜底。
+        if first:
+            ready_timeout = int(
+                cfg.get("ready_timeout_cold")
+                or sel.get("ready_timeout_cold")
+                or cfg.get("ready_timeout")
+                or sel.get("ready_timeout") or 20
+            )
+        else:
+            ready_timeout = int(
+                cfg.get("ready_timeout") or sel.get("ready_timeout") or 20
+            )
         started = time.time()
         phase = "typing"
 
@@ -1331,8 +1379,12 @@ class LocalCollector:
                     nav_started = time.time()
                     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
                     dom_ms = int((time.time() - nav_started) * 1000)
+                    # 新建会话失败后重新导航属于冷启动，用冷启动预算。
+                    retry_timeout = int(
+                        cfg.get("ready_timeout_cold")
+                        or sel.get("ready_timeout_cold") or ready_timeout)
                     self.ensure_page_ready(
-                        page, cfg, timeout=ready_timeout,
+                        page, cfg, timeout=retry_timeout,
                         initial_url=target_url, dom_ms=dom_ms,
                     )
                 else:
@@ -1908,14 +1960,83 @@ class LocalCollector:
         self.mark_login_verified((cfg.get("code") or "").strip())
         return sel
 
-    # ---- 页面就绪（千问骨架屏） ----
+    # ---- 页面就绪（千问骨架屏 / Kimi 新编辑器） ----
     @staticmethod
-    def _ready_input_targets(sel: dict) -> list[str]:
-        return [
-            s for s in dict.fromkeys(
-                [sel.get("input") or "", "textarea", '[contenteditable="true"]']
-            ) if s
-        ]
+    def _ready_input_targets(sel: dict, code: str = "") -> list[str]:
+        base = [sel.get("input") or "", "textarea", '[contenteditable="true"]']
+        if code == "kimi":
+            # 2026-11-12：新版 Kimi 初始 contenteditable=false，只认 true 会误判未就绪。
+            base = [
+                sel.get("input") or "",
+                ".chat-input-editor",
+                '[data-testid="chat-editor"] .chat-input-editor',
+                '[data-testid="chat-editor"] textarea',
+                '[contenteditable="true"]',
+                "textarea",
+            ]
+        return [s for s in dict.fromkeys(base) if s]
+
+    @staticmethod
+    def _node_editable(node) -> bool:
+        try:
+            return bool(node.evaluate(
+                """el => {
+                  const tag = (el.tagName || '').toLowerCase();
+                  if (tag === 'textarea' || tag === 'input') {
+                    return !el.disabled && !el.readOnly;
+                  }
+                  return !!el.isContentEditable
+                    || el.getAttribute('contenteditable') === 'true';
+                }"""
+            ))
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _node_editable_value(node) -> str:
+        try:
+            return str(node.get_attribute("contenteditable") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def _kimi_ready_diag(page) -> dict:
+        try:
+            return dict(page.evaluate(
+                """() => ({
+                  chat_editor_count: document.querySelectorAll(
+                    '.chat-editor, [data-testid="chat-editor"]').length,
+                  chat_input_editor_count: document.querySelectorAll(
+                    '.chat-input-editor').length,
+                  contenteditable_values: [...document.querySelectorAll(
+                    '.chat-input-editor')].map(
+                      el => el.getAttribute('contenteditable') || ''),
+                  textarea_count: document.querySelectorAll(
+                    '[data-testid="chat-editor"] textarea').length,
+                })"""
+            ) or {})
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _visible_ready_node(self, scope, target: str):
+        """返回第一个可见的就绪候选；contenteditable 节点不要求 is_enabled。"""
+        try:
+            loc = scope.locator(target)
+            count = min(loc.count(), 8)
+        except Exception:  # noqa: BLE001
+            return None
+        for idx in range(count):
+            try:
+                node = loc.nth(idx)
+                if not node.is_visible():
+                    continue
+                tag = str(node.evaluate("el => (el.tagName || '').toLowerCase()"))
+                if tag in ("input", "textarea", "button") and not node.is_enabled():
+                    continue
+                return node
+            except Exception:  # noqa: BLE001
+                continue
+        return None
 
     @staticmethod
     def _qwen_prompt_hit(page, input_targets: list[str]) -> bool:
@@ -1943,6 +2064,8 @@ class LocalCollector:
     def wait_ready(self, page, cfg: dict, timeout: int = 20) -> dict:
         """等待页面真正可交互（输入框可见），不再依赖固定 sleep。
 
+        Kimi（2026-11-12）：编辑器可能先以 `.chat-input-editor[contenteditable=false]`
+        出现。允许点击编辑区一次并等待其变为可编辑；只点编辑区，绝不点发送按钮。
         千问额外检查“向千问提问”渲染锚点，仅记录是否命中，不因缺失而失败。
         超时抛 PageReadyTimeout，调用方决定是否刷新重试。
         """
@@ -1954,10 +2077,19 @@ class LocalCollector:
             or "qianwen.com" in chat_url.lower()
             or "tongyi.com" in chat_url.lower()
         )
+        is_kimi = code == "kimi" or "kimi.com" in chat_url.lower()
         sel = self.selectors_for(cfg)
-        input_targets = self._ready_input_targets(sel)
+        input_targets = self._ready_input_targets(sel, code)
         deadline = started + max(1, int(timeout))
         last_url = ""
+        editor_clicked = False
+        clicked_before = ""
+        clicked_after = ""
+        editor_found = False
+        self._last_ready_diag = {
+            **getattr(self, "_last_ready_diag", {}),
+            "ready_started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
         while time.time() < deadline:
             try:
                 if page.is_closed():
@@ -1969,24 +2101,121 @@ class LocalCollector:
                 last_url = ""
             for scope in self._answer_scopes(page):
                 for target in input_targets:
-                    if self._visible_input_locator(scope, target) is not None:
+                    node = self._visible_ready_node(scope, target)
+                    if node is None:
+                        continue
+                    if not is_kimi:
                         prompt_hit = (
                             self._qwen_prompt_hit(page, input_targets)
                             if is_qwen else False
                         )
-                        return {
+                        info = {
                             "initial_url": "",
                             "final_url": last_url,
                             "dom_ms": None,
                             "input_wait_ms": int((time.time() - started) * 1000),
                             "prompt_hit": prompt_hit,
                             "retries": 0,
+                            "editor_found": False,
+                            "editor_clicked": False,
+                            "contenteditable_before": "",
+                            "contenteditable_after": "",
                         }
+                        self._last_ready_diag.update({
+                            "is_kimi": False,
+                            "readiness_ms": info["input_wait_ms"],
+                        })
+                        return info
+                    # ---- Kimi：必须真正可编辑才算就绪 ----
+                    editor_found = True
+                    if self._node_editable(node):
+                        info = {
+                            "initial_url": "",
+                            "final_url": last_url,
+                            "dom_ms": None,
+                            "input_wait_ms": int((time.time() - started) * 1000),
+                            "prompt_hit": False,
+                            "retries": 0,
+                            "editor_found": True,
+                            "editor_clicked": editor_clicked,
+                            "contenteditable_before": clicked_before,
+                            "contenteditable_after": self._node_editable_value(node),
+                        }
+                        self._last_ready_diag.update({
+                            "is_kimi": True,
+                            "readiness_ms": info["input_wait_ms"],
+                            "editor_found": True,
+                            "editor_clicked": editor_clicked,
+                            "contenteditable_before": clicked_before,
+                            "contenteditable_after": info["contenteditable_after"],
+                        })
+                        return info
+                    if not editor_clicked:
+                        # 只点击编辑区一次；不能通过点击发送按钮激活输入框。
+                        clicked_before = self._node_editable_value(node)
+                        editor_clicked = True
+                        try:
+                            node.scroll_into_view_if_needed(timeout=2000)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        try:
+                            self._human_click(page, node)
+                        except Exception:  # noqa: BLE001
+                            try:
+                                node.click(timeout=2000)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        time.sleep(0.4)
+                        clicked_after = self._node_editable_value(node)
+                        if self._node_editable(node):
+                            info = {
+                                "initial_url": "",
+                                "final_url": last_url,
+                                "dom_ms": None,
+                                "input_wait_ms": int((time.time() - started) * 1000),
+                                "prompt_hit": False,
+                                "retries": 0,
+                                "editor_found": True,
+                                "editor_clicked": True,
+                                "contenteditable_before": clicked_before,
+                                "contenteditable_after": clicked_after,
+                            }
+                            self._last_ready_diag.update({
+                                "is_kimi": True,
+                                "readiness_ms": info["input_wait_ms"],
+                                "editor_found": True,
+                                "editor_clicked": True,
+                                "contenteditable_before": clicked_before,
+                                "contenteditable_after": clicked_after,
+                            })
+                            return info
             time.sleep(0.25)
+        diag = self._kimi_ready_diag(page) if is_kimi else {}
+        diag.update({
+            "readiness_ms": int((time.time() - started) * 1000),
+            "editor_found": editor_found,
+            "editor_clicked": editor_clicked,
+            "contenteditable_before": clicked_before,
+            "contenteditable_after": clicked_after or self._current_editor_values(page),
+            "is_kimi": is_kimi,
+        })
+        existing = dict(getattr(self, "_last_ready_diag", {}) or {})
+        existing.update(diag)
+        self._last_ready_diag = existing
         raise PageReadyTimeout(
             f"{code or '平台'} 页面初始化超时（{int(timeout)} 秒）："
-            f"输入框未出现，当前 URL：{last_url or '-'}"
+            f"输入框未出现或不可编辑，当前 URL：{last_url or '-'}"
         )
+
+    @staticmethod
+    def _current_editor_values(page) -> str:
+        try:
+            return str(page.evaluate(
+                """() => [...document.querySelectorAll('.chat-input-editor')]
+                  .map(el => el.getAttribute('contenteditable') || '').join(',')"""
+            ) or "")
+        except Exception:  # noqa: BLE001
+            return ""
 
     @staticmethod
     def _ready_log_line(code: str, info: dict) -> str:
@@ -1998,11 +2227,22 @@ class LocalCollector:
             f"命中“向千问提问”：{'是' if info.get('prompt_hit') else '否'}",
             f"重试次数：{info.get('retries', 0)}",
         ]
+        if info.get("editor_found"):
+            parts.extend([
+                f"编辑器点击：{'是' if info.get('editor_clicked') else '否'}",
+                f"contenteditable：{info.get('contenteditable_before') or '-'}"
+                f"→{info.get('contenteditable_after') or '-'}",
+            ])
         return "；".join(parts)
 
     def ensure_page_ready(self, page, cfg: dict, timeout: int = 20,
                           initial_url: str = "", dom_ms: int | None = None) -> dict:
-        """等待页面就绪；千问骨架屏超时后最多导航重试 2 次，仍失败则保存诊断包。"""
+        """等待页面就绪。
+
+        - Kimi：首次超时后自动 refresh 重试 1 次，第二次仍失败才保存诊断并标记失败；
+        - 千问：骨架屏超时后最多导航重试 2 次（沿用原逻辑）；
+        - 其他平台：失败即保存诊断包。
+        """
         code = (cfg.get("code") or "").strip()
         chat_url = self.chat_url_for(cfg)
         is_qwen = (
@@ -2010,10 +2250,18 @@ class LocalCollector:
             or "qianwen.com" in chat_url.lower()
             or "tongyi.com" in chat_url.lower()
         )
+        is_kimi = code == "kimi" or "kimi.com" in chat_url.lower()
         started = time.time()
+        self._last_ready_diag = {
+            "dom_ms": dom_ms,
+            "initial_url": initial_url,
+            "timeout_secs": timeout,
+            "reload_attempted": False,
+        }
         self.log(
             f"[{code}] 初始 URL：{initial_url or 'about:blank'}；"
-            f"DOMContentLoaded：{dom_ms if dom_ms is not None else '-'}ms"
+            f"DOMContentLoaded：{dom_ms if dom_ms is not None else '-'}ms；"
+            f"就绪预算：{timeout}s"
         )
         try:
             info = self.wait_ready(page, cfg, timeout=timeout)
@@ -2023,6 +2271,65 @@ class LocalCollector:
                 self._last_selector_counts = self._count_selectors(page)
             except Exception:  # noqa: BLE001
                 pass
+            if is_kimi:
+                # 允许 refresh 一次；第二次失败才保存诊断并终止。
+                reload_dom_ms = 0
+                self.log(
+                    f"[{code}] 首次就绪超时，自动刷新重试一次"
+                    f"（仍最多 {timeout} 秒）…"
+                )
+                reload_started = time.time()
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60000)
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"[{code}] 刷新失败：{exc}")
+                    try:
+                        page.goto(chat_url, wait_until="domcontentloaded", timeout=60000)
+                    except Exception as goto_exc:  # noqa: BLE001
+                        self.log(f"[{code}] 重新打开失败：{goto_exc}")
+                reload_dom_ms = int((time.time() - reload_started) * 1000)
+                try:
+                    info = self.wait_ready(page, cfg, timeout=timeout)
+                    info["retries"] = 1
+                    info["reload"] = True
+                    info["dom_ms"] = reload_dom_ms
+                    info["initial_url"] = initial_url
+                    self._last_ready_diag.update({
+                        "reload_attempted": True,
+                        "reload_dom_ms": reload_dom_ms,
+                    })
+                    self.log(self._ready_log_line(code, info))
+                    return info
+                except PageReadyTimeout as retry_err:
+                    self.log(f"[{code}] 刷新后仍未就绪：{retry_err}")
+                    try:
+                        self._last_selector_counts = self._count_selectors(page)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._last_ready_diag.update({
+                        "reload_attempted": True,
+                        "reload_dom_ms": reload_dom_ms,
+                        "readiness_ms": int((time.time() - started) * 1000),
+                    })
+                    diag = self._save_failure_bundle(
+                        page, cfg, self.selectors_for(cfg), "",
+                        PageReadyTimeout(
+                            f"Kimi 页面刷新一次后仍未就绪（当前 URL：{page.url}）"
+                        ),
+                        started, "page_ready",
+                    )
+                    if diag:
+                        self.log(f"[{code}] 页面就绪失败诊断包：{diag}")
+                    msg = f"Kimi 页面初始化超时（已刷新重试 1 次）"
+                    if diag:
+                        msg += f"；诊断包：{diag}"
+                    exc = PageReadyTimeout(msg)
+                    if diag:
+                        try:
+                            exc.diagnostic_dir = diag  # type: ignore[attr-defined]
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raise exc from retry_err
             if not is_qwen:
                 diag = self._save_failure_bundle(
                     page, cfg, self.selectors_for(cfg), "", first, started, "page_ready"
@@ -2665,6 +2972,8 @@ class LocalCollector:
                 target: [self._count(scope, target) for scope in scopes]
                 for target in ACTIVITY_SELECTORS
             },
+            # 2026-11-12：Kimi 新编辑器诊断（页面已渲染但 contenteditable=false）
+            "kimi_editor": self._kimi_ready_diag(page),
         }
 
     def _save_failure_bundle(self, page, cfg: dict, sel: dict, query: str,
@@ -2695,6 +3004,7 @@ class LocalCollector:
                 "browser_version": "",
                 "user_agent": "",
                 "selector_counts": {},
+                "ready_diag": dict(getattr(self, "_last_ready_diag", {}) or {}),
                 "completion_source": getattr(self, "last_completion_source", ""),
                 "stream_capture": getattr(self, "last_stream_summary", []),
             }
@@ -2810,6 +3120,8 @@ class LocalCollector:
                 log=self.log,
                 captcha_check=lambda: self._captcha_hit(page),
                 clipboard_read=lambda: self._clipboard_text(page),
+                deadline_secs=float(sel.get("share_deadline_secs") or 30),
+                diagnostics_dir=str(self.failures_root),
             )
             result = capturer.capture()
             if result.status == "captcha" and attempt == 0:

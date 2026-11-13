@@ -197,6 +197,10 @@ DEFAULT_SELECTORS = {
     "stream_urls": [],
     "stream_parser": "",
     "stream_settle_secs": 0,
+    # 桌面端页面就绪 / 分享抓取预算（0 = 用调用方默认）
+    "ready_timeout": 0,
+    "ready_timeout_cold": 0,
+    "share_deadline_secs": 30,
 }
 
 # 各平台实测过的选择器预设（用户配置的 selectors 优先级更高）
@@ -212,6 +216,8 @@ PLATFORM_SELECTORS = {
         "cite_expand": True,
         # 千问验证码频繁：检测到可见验证后先给人工过码窗口，超时才按风控中止
         "captcha_grace_secs": 120,
+        # 分享工具栏/弹窗渲染慢，留足预算
+        "share_deadline_secs": 40,
         # 桌面端网络层完成判定（2026-11-06 实测 chat2.qianwen.com/api/v2/chat）
         "stream_urls": ["/api/v2/chat"],
         "stream_parser": "qwen",
@@ -273,7 +279,13 @@ PLATFORM_SELECTORS = {
     # 完成接口是 Connect 流 application/connect+json（2026-11-06 实测）。
     "kimi": {
         "new_chat": "text=新建会话",
-        "input": '[contenteditable="true"]',
+        # 2026-11-12：新版 Kimi 编辑器初始 contenteditable=false，必须识别
+        # .chat-input-editor 并等它变为可编辑，不能只看 [contenteditable=true]。
+        "input": (
+            '[contenteditable="true"], .chat-input-editor, '
+            '[data-testid="chat-editor"] .chat-input-editor, '
+            '[data-testid="chat-editor"] textarea'
+        ),
         "send": ".send-button-container",
         "login_indicator": (
             ".login-modal-next-mask, .login-desktop-cn, "
@@ -284,6 +296,15 @@ PLATFORM_SELECTORS = {
         "login_trigger": 'header button:has-text("登录"), button:has-text("登录")',
         # Kimi 暂无稳定的回答区引用选择器：保持为空，不抓全页；信源仅靠网络流补充
         "cite": "",
+        # 2026-11-13 实测：新版分享入口是无文字/aria 的图标按钮，
+        # svg 带 name="Share_a"；文本/aria 选择器全部落空。
+        "share_trigger": (
+            'div.icon-button:has(svg[name="Share_a"]), '
+            '[role="button"]:has(svg[name="Share_a"]), '
+            'button:has(svg[name="Share_a"]), '
+            'svg[name="Share_a"], '
+            'div[aria-label*="分享"], button:has-text("分享")'
+        ),
         # 有来源面板时允许通用展开；找不到入口会直接跳过，不会退回全页链接
         "cite_expand": True,
         "min_wait_secs": 12,
@@ -293,6 +314,10 @@ PLATFORM_SELECTORS = {
         "stream_urls": ["/kimi.gateway.chat.v1.ChatService/Chat"],
         "stream_parser": "kimi",
         "stream_settle_secs": 1.0,
+        # Kimi 冷启动慢；分享工具栏位于当前 assistant 消息行内
+        "ready_timeout": 35,
+        "ready_timeout_cold": 45,
+        "share_deadline_secs": 40,
     },
     # 元宝（2026-10 实测类名）：answer 用明确回答区，answer_candidates 供提取兜底；
     # 类名漂移时仍保留文本锚点（登录/新建对话）与结构选择器
@@ -1100,6 +1125,8 @@ class BrowserAdapter(PlatformAdapter):
             log=lambda msg: log.info("分享链接抓取：%s", msg),
             captcha_check=captcha_hit,
             clipboard_read=lambda: self._clipboard_text(page),
+            deadline_secs=float(self.selectors.get("share_deadline_secs") or 30),
+            diagnostics_dir=DIAG_DIR,
         )
         result = capturer.capture()
         self.last_share_capture = result.to_meta()

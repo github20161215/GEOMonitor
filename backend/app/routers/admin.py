@@ -12,15 +12,17 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import json
 import re
+import struct
 import threading
 import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from app.timeutil import now_cn
 from html.parser import HTMLParser
 from typing import Optional
@@ -1700,27 +1702,204 @@ class ShareRecordCreate(BaseModel):
 _SHARE_THUMB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 
+# 2026-11-12：千问分享页 og:image 常是 648x648 通用品牌图，不能当回答缩略图。
+_QWEN_DEFAULT_IMAGE_HOSTS = ("img.alicdn.com",)
+_QWEN_DEFAULT_IMAGE_MARKERS = (
+    "o1cn01nowy3l1hdo3aqxww8",  # 现场确认的通用品牌图 ID（小写）
+    "tps-648-648",
+)
+# 已被判定为平台默认图的图片内容 hash；同一平台再次返回同一图片时直接过滤。
+_KNOWN_DEFAULT_IMAGE_HASHES: set[str] = set()
+_THUMB_IMAGE_MAX_BYTES = 2_000_000
 
-def _fetch_share_thumb(url: str) -> str:
-    """尽力抓分享页缩略图（og:image → twitter:image → 首张 http 图片）；失败返回空串。
 
-    分享页多为 JS 渲染或需要登录，抓不到是常态——抓不到就留空，前端显示占位图。"""
+def _image_size(data: bytes) -> tuple[int, int]:
+    """从 PNG/JPEG/GIF 文件头解析宽高；未知格式返回 (0, 0)。"""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            width, height = struct.unpack(">II", data[16:24])
+            return int(width), int(height)
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            width, height = struct.unpack("<HH", data[6:10])
+            return int(width), int(height)
+        if data[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = data[i + 1]
+                i += 2
+                if marker in (0xD8, 0xD9):
+                    continue
+                if i + 2 > len(data):
+                    break
+                seg_len = int.from_bytes(data[i:i + 2], "big")
+                if seg_len < 2:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6,
+                              0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    height = int.from_bytes(data[i + 3:i + 5], "big")
+                    width = int.from_bytes(data[i + 5:i + 7], "big")
+                    return int(width), int(height)
+                i += seg_len
+    except Exception:  # noqa: BLE001 尽力而为
+        pass
+    return 0, 0
+
+
+def _is_known_default_image_url(url: str) -> bool:
+    """按域名 + 已知文件名/尺寸特征判断千问默认品牌图。"""
+    raw = (url or "").strip().lower()
+    if not raw:
+        return False
+    host = _url_host(raw)
+    if not any(host == h or host.endswith("." + h)
+               for h in _QWEN_DEFAULT_IMAGE_HOSTS):
+        return False
+    if any(marker in raw for marker in _QWEN_DEFAULT_IMAGE_MARKERS):
+        return True
+    # 其他尺寸相同/方形 logo：只在千问图片 CDN 上按 tps-W-H 文件名判断。
+    m = re.search(r"tps-(\d{2,4})-(\d{2,4})", raw)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if w == h and 200 <= w <= 1200:
+            return True
+    if re.search(r"(default|placeholder|brand[-_]?logo|share[-_]?default)", raw):
+        return True
+    return False
+
+
+def _image_bytes(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": _SHARE_THUMB_UA})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.read(_THUMB_IMAGE_MAX_BYTES)
+
+
+def _fetch_share_thumb_detail(url: str) -> dict:
+    """抓分享页缩略图候选并过滤平台默认图。
+
+    返回 {"url": 可用图片地址或空串,
+          "status": "ok" | "default_rejected" | "not_found",
+          "rejected": [{"url": ..., "reason": ...}]}。
+    """
+    detail = {"url": "", "status": "not_found", "rejected": []}
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _SHARE_THUMB_UA})
         with urllib.request.urlopen(req, timeout=8) as resp:
             html = resp.read(500_000).decode("utf-8", "ignore")
-        for pat in (
-            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
-            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
-            r'<img[^>]+src=["\'](https?://[^"\']+\.(?:png|jpe?g|webp|gif))["\']',
-        ):
-            mm = re.search(pat, html, re.I)
-            if mm:
-                return mm.group(1).strip()
-    except Exception:  # noqa: BLE001  尽力而为
-        pass
-    return ""
+    except Exception:  # noqa: BLE001 尽力而为
+        return detail
+    candidates: list[str] = []
+    for pat in (
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+        r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<img[^>]+src=["\'](https?://[^"\']+\.(?:png|jpe?g|webp|gif))["\']',
+    ):
+        for mm in re.finditer(pat, html, re.I):
+            candidate = urljoin(url, mm.group(1).strip())
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+    saw_rejected = False
+    for candidate in candidates:
+        if _is_known_default_image_url(candidate):
+            saw_rejected = True
+            detail["rejected"].append({"url": candidate[:500],
+                                       "reason": "known_default_url"})
+            # 学习内容 hash：同一张默认图换 URL 也能识别。
+            try:
+                digest = hashlib.sha256(_image_bytes(candidate)).hexdigest()
+                _KNOWN_DEFAULT_IMAGE_HASHES.add(digest)
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        digest = ""
+        width = height = 0
+        try:
+            data = _image_bytes(candidate)
+            digest = hashlib.sha256(data).hexdigest()
+            width, height = _image_size(data)
+        except Exception:  # noqa: BLE001 图片下载失败不阻止使用 URL
+            data = b""
+        if digest and digest in _KNOWN_DEFAULT_IMAGE_HASHES:
+            saw_rejected = True
+            detail["rejected"].append({"url": candidate[:500],
+                                       "reason": "known_default_hash"})
+            continue
+        host = _url_host(candidate)
+        on_qwen_cdn = any(host == h or host.endswith("." + h)
+                          for h in _QWEN_DEFAULT_IMAGE_HOSTS)
+        if (on_qwen_cdn and width and height
+                and (width, height) == (648, 648)):
+            saw_rejected = True
+            detail["rejected"].append({"url": candidate[:500],
+                                       "reason": f"default_size_{width}x{height}"})
+            if digest:
+                _KNOWN_DEFAULT_IMAGE_HASHES.add(digest)
+            continue
+        if (on_qwen_cdn and width and height
+                and width == height and 400 <= width <= 800
+                and re.search(r"(logo|default|placeholder|brand)", candidate, re.I)):
+            saw_rejected = True
+            detail["rejected"].append({"url": candidate[:500],
+                                       "reason": "logo_placeholder"})
+            if digest:
+                _KNOWN_DEFAULT_IMAGE_HASHES.add(digest)
+            continue
+        detail["url"] = candidate
+        detail["status"] = "ok"
+        return detail
+    if saw_rejected:
+        detail["status"] = "default_rejected"
+    return detail
+
+
+def _fetch_share_thumb(url: str) -> str:
+    """兼容旧调用：返回过滤掉平台默认图后的可用缩略图地址。"""
+    return _fetch_share_thumb_detail(url)["url"]
+
+
+def _raw_dict(rec) -> dict:
+    return dict(rec.raw) if isinstance(rec.raw, dict) else {}
+
+
+def _share_thumb_source(rec) -> str:
+    return str(_raw_dict(rec).get("share_thumb_source") or "")
+
+
+def _set_share_thumb(rec, url: str, source: str, status: str | None = None) -> None:
+    rec.share_thumb = (url or "")[:1000]
+    raw = _raw_dict(rec)
+    if rec.share_thumb and source:
+        raw["share_thumb_source"] = source
+    else:
+        raw.pop("share_thumb_source", None)
+    # 保留失败原因（default_rejected 等），后台据此显示“仅找到平台默认图”。
+    raw["share_thumb_status"] = (status or source or "")
+    rec.raw = raw
+
+
+def _auto_share_thumb(rec) -> tuple[str, str]:
+    """自动解析缩略图；平台默认图被拒绝后优先走真实分享页截图。
+
+    返回 (share_thumb, thumb_status)：
+      ok / screenshot / default_rejected / empty
+    """
+    if not (rec.share_url or "").strip():
+        return "", "empty"
+    info = _fetch_share_thumb_detail(rec.share_url.strip())
+    if info["url"]:
+        return info["url"], "ok"
+    if info["status"] == "default_rejected":
+        out = _SHOT_DIR / f"{rec.id}.png"
+        try:
+            if _capture_share_screenshot(rec.share_url.strip(), out):
+                return (f"{_SHOT_URL_PREFIX}{rec.id}/share-shot.png", "screenshot")
+        except Exception:  # noqa: BLE001 截图失败保持空缩略图
+            pass
+        return "", "default_rejected"
+    return "", "empty"
 
 
 @router.post("/records/share")
@@ -1759,19 +1938,26 @@ def create_share_record(payload: ShareRecordCreate, db: Session = Depends(get_db
         platform_code=platform_code,
         query_str=query_str,
         answer_text="", rank=0, sentiment="neutral", mentioned=False,
-        share_url=url, share_thumb=_fetch_share_thumb(url),
+        share_url=url, share_thumb="",
         surface="", collected_at=now_cn(),
         owner_admin_id=(me.id if me else 0) or 0,
         owner_admin_name=(me.username if me else "") or "",
         raw={"share_note": (payload.note or "").strip()},
     )
     db.add(rec)
+    db.flush()
+    thumb, thumb_status = _auto_share_thumb(rec)
+    _set_share_thumb(rec, thumb,
+                     "screenshot" if thumb_status == "screenshot" else "auto",
+                     status=thumb_status)
     _audit(db, "登记分享链接", "record", rec.id,
-           {"platform": rec.platform_code, "thumb": bool(rec.share_thumb)})
+           {"platform": rec.platform_code, "thumb": bool(rec.share_thumb),
+            "thumb_status": thumb_status})
     db.commit()
     return {"ok": True, "record": {
         "id": rec.id, "brand_id": rec.brand_id, "platform_code": rec.platform_code,
         "share_url": rec.share_url, "share_thumb": rec.share_thumb,
+        "thumb_status": thumb_status,
         "prompt_id": rec.prompt_id, "query_str": rec.query_str,
         "collected_at": now_cn().strftime("%Y-%m-%d %H:%M"),
     }}
@@ -1783,8 +1969,9 @@ class ShareThumbUpdate(BaseModel):
 
 @router.patch("/records/{answer_id}/share-thumb")
 def update_share_thumb(answer_id: str, payload: ShareThumbUpdate, db: Session = Depends(get_db)):
-    """补抓/手动填分享缩略图。url 为空 = 服务端重新抓分享页（og:image 等）；
-    传 url = 手动指定图片地址（豆包等 JS 渲染页服务端抓不到，需手动补图）。"""
+    """补抓/手动填分享缩略图。url 为空 = 服务端重新抓分享页（og:image 等，
+    平台默认品牌图会被过滤并改走真实分享页截图）；传 url = 手动指定图片地址，
+    手动图优先级最高，后续自动抓图不会覆盖。"""
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
@@ -1792,17 +1979,28 @@ def update_share_thumb(answer_id: str, payload: ShareThumbUpdate, db: Session = 
     if url:
         if not url.startswith(("http://", "https://")):
             raise HTTPException(400, "图片地址需以 http(s):// 开头")
-        rec.share_thumb = url[:1000]
+        # 用户手动填图优先级最高：后续自动抓图不得覆盖。
+        _set_share_thumb(rec, url, "manual", status="manual")
         source = "manual"
+        thumb_status = "manual"
     else:
         if not rec.share_url:
             raise HTTPException(400, "该记录没有分享链接，无法抓取缩略图")
-        rec.share_thumb = _fetch_share_thumb(rec.share_url)
-        source = "fetch"
-    _audit(db, "补抓分享缩略图" if source == "fetch" else "手动填分享缩略图",
-           "record", rec.id, {"ok": bool(rec.share_thumb)})
+        if _share_thumb_source(rec) == "manual" and rec.share_thumb:
+            # 自动补抓不能覆盖用户显式设置的图片。
+            return {"ok": True, "share_thumb": rec.share_thumb,
+                    "source": "manual", "thumb_status": "manual"}
+        thumb, thumb_status = _auto_share_thumb(rec)
+        _set_share_thumb(rec, thumb,
+                         "screenshot" if thumb_status == "screenshot" else "auto",
+                         status=thumb_status)
+        source = "screenshot" if thumb_status == "screenshot" else "fetch"
+    _audit(db, "补抓分享缩略图" if source != "manual" else "手动填分享缩略图",
+           "record", rec.id, {"ok": bool(rec.share_thumb),
+                              "thumb_status": thumb_status})
     db.commit()
-    return {"ok": True, "share_thumb": rec.share_thumb, "source": source}
+    return {"ok": True, "share_thumb": rec.share_thumb, "source": source,
+            "thumb_status": thumb_status}
 
 
 class ShareUrlUpdate(BaseModel):
@@ -1852,14 +2050,25 @@ def update_share_url(answer_id: str, payload: ShareUrlUpdate, db: Session = Depe
     if not url.startswith(("http://", "https://")):
         raise HTTPException(400, "分享链接需以 http(s):// 开头")
     old = (rec.share_url or "").strip()
+    changed = old != url
     rec.share_url = url[:1000]
-    if payload.fetch_thumb:
-        # 链接换过之后旧缩略图已不对应，抓不到新图就清空，避免张冠李戴
-        rec.share_thumb = _fetch_share_thumb(rec.share_url) or ""
+    thumb_status = "kept"
+    if changed:
+        # 链接换过之后旧缩略图（含用户手填图）一律不再对应新回答，先清空。
+        _set_share_thumb(rec, "", "", status="cleared")
+        thumb_status = "cleared"
+    manual_current = _share_thumb_source(rec) == "manual" and bool(rec.share_thumb)
+    if payload.fetch_thumb and (changed or not manual_current):
+        thumb, thumb_status = _auto_share_thumb(rec)
+        _set_share_thumb(rec, thumb,
+                         "screenshot" if thumb_status == "screenshot" else "auto",
+                         status=thumb_status)
     _audit(db, "修改分享链接" if old else "补充分享链接", "record", rec.id,
-           {"old": old[:300], "new": rec.share_url, "thumb": bool(rec.share_thumb)})
+           {"old": old[:300], "new": rec.share_url, "thumb": bool(rec.share_thumb),
+            "thumb_status": thumb_status})
     db.commit()
-    return {"ok": True, "share_url": rec.share_url, "share_thumb": rec.share_thumb or ""}
+    return {"ok": True, "share_url": rec.share_url,
+            "share_thumb": rec.share_thumb or "", "thumb_status": thumb_status}
 
 
 @router.delete("/records/{answer_id}")
@@ -1920,10 +2129,14 @@ def capture_share_shot(answer_id: str, db: Session = Depends(get_db)):
     out = _SHOT_DIR / f"{answer_id}.png"
     if not _capture_share_screenshot(rec.share_url.strip(), out):
         raise HTTPException(502, "截图失败：分享页打开超时、被拦截或已失效（可改用「手动填图」）")
-    rec.share_thumb = f"{_SHOT_URL_PREFIX}{answer_id}/share-shot.png"
-    _audit(db, "分享页截图", "record", rec.id, {"bytes": out.stat().st_size})
+    _set_share_thumb(
+        rec, f"{_SHOT_URL_PREFIX}{answer_id}/share-shot.png", "screenshot",
+        status="screenshot")
+    _audit(db, "分享页截图", "record", rec.id,
+           {"bytes": out.stat().st_size, "thumb_status": "screenshot"})
     db.commit()
-    return {"ok": True, "share_thumb": rec.share_thumb}
+    return {"ok": True, "share_thumb": rec.share_thumb,
+            "thumb_status": "screenshot"}
 
 
 @router.get("/records/{answer_id}/share-shot.png")

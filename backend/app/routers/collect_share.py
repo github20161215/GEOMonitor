@@ -710,10 +710,31 @@ def _desktop_platforms(db: Session, s: m.CollectShare, prompt_ids: list[str]) ->
         except (TypeError, ValueError):
             timeout = 120
         timeout = max(timeout, _DESKTOP_TIMEOUT_FLOOR.get(p["code"], 120))
+        try:
+            ready_timeout = int(
+                selectors.get("ready_timeout") or ec.get("ready_timeout") or 20)
+        except (TypeError, ValueError):
+            ready_timeout = 20
+        try:
+            ready_timeout_cold = int(
+                selectors.get("ready_timeout_cold")
+                or ec.get("ready_timeout_cold") or ready_timeout)
+        except (TypeError, ValueError):
+            ready_timeout_cold = ready_timeout
+        try:
+            share_deadline_secs = float(
+                selectors.get("share_deadline_secs")
+                or ec.get("share_deadline_secs") or 30)
+        except (TypeError, ValueError):
+            share_deadline_secs = 30.0
         out.append({
             "code": p["code"], "name": p["name"], "chat_url": p.get("chat_url") or "",
             "selectors": selectors,
             "timeout": timeout,
+            # 页面就绪预算：Kimi 默认 35 秒，冷启动 45 秒；其他平台 20 秒
+            "ready_timeout": max(5, ready_timeout),
+            "ready_timeout_cold": max(5, ready_timeout_cold),
+            "share_deadline_secs": max(10.0, share_deadline_secs),
             # 本机组件不按服务器节奏跑，给一个更保守的下限
             "interval": [max(15.0, lo), max(15.0, hi)],
         })
@@ -1321,7 +1342,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.30",
+        "version": "0.1.32",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""
