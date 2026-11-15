@@ -1,0 +1,21 @@
+services:
+  geomonitor-db:
+    volumes:
+      - geosys-mysql:/var/lib/mysql
+      - ./sql/answerbit_geo.sql:/docker-entrypoint-initdb.d/01-answerbit.sql:ro
+  geomonitor-api:
+    image: geosys-api:latest
+  geomonitor-mcp:
+    image: geosys-mcp:latest
+
+volumes:
+  geosys-mysql:
+    name: geosys_geosys-mysql
+    external: true
+
+networks:
+  internal:
+    name: geosys_internal
+  frontend:
+    name: geosys_frontend
+    external: true

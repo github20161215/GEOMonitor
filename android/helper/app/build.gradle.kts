@@ -11,8 +11,8 @@ android {
         applicationId = "com.answerbit.helper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.2.5"
+        versionCode = 10
+        versionName = "0.2.8"
     }
 
     // 发布签名只从环境变量读取，密钥/口令不进仓库。

@@ -6,25 +6,18 @@
     <string name="status_idle">等待操作</string>
 
     <string name="section_scan">扫码绑定</string>
-    <string name="section_scan_desc">扫描采集页「安卓 App 采集」Tab 的二维码，自动获取采集链接并绑定设备</string>
+    <string name="section_scan_desc">扫描桌面助手「安卓 App 采集」里的二维码，自动获取采集链接并绑定设备</string>
     <string name="action_scan">扫码绑定</string>
-    <string name="scan_prompt">对准采集页二维码</string>
+    <string name="scan_prompt">对准桌面助手的二维码</string>
 
     <string name="section_task">当前采集任务</string>
     <string name="section_task_desc">任务和平台由后台批次决定，手机端不能自行选择其他平台</string>
     <string name="task_idle">尚未获取任务</string>
-    <string name="action_get_task">获取采集链接</string>
     <string name="action_check_env">重新检查环境</string>
     <string name="action_start">开始采集</string>
-    <string name="section_capture">分享回传</string>
-    <string name="section_capture_desc">在 AI App 点“复制链接”，再回到这里执行</string>
     <string name="section_result">最近结果</string>
     <string name="section_result_desc">成功会显示 answer_id；失败会显示错误码</string>
 
-    <string name="action_capture">读取剪贴板并回传</string>
-    <string name="action_retry">重试本地队列</string>
-    <string name="queue_label_zero">本地待重试：0 条</string>
-    <string name="queue_label">本地待重试：%1$d 条</string>
     <string name="result_idle">结果将显示在这里。CANARY / CAPTURE 由 Host 通过 am start 调用。</string>
     <string name="footer_hint">扫码绑定 · 任务由后台批次决定 · 分享链接只回传服务端</string>
     <string name="version_label">版本</string>

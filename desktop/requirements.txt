@@ -1,3 +1,4 @@
 playwright>=1.40
 patchright>=1.40
 requests>=2.31
+Appium-Python-Client>=3.0

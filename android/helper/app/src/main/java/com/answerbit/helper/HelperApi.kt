@@ -45,6 +45,12 @@ data class AssignmentsResult(
     val envStatus: String,
     val ready: Boolean,
     val envReason: String,
+    val finished: Boolean,
+    val success: Int,
+    val failed: Int,
+    val skipped: Int,
+    val pending: Int,
+    val summaryTotal: Int,
 )
 
 data class EnvironmentResult(
@@ -132,6 +138,7 @@ class HelperApi(private val config: HelperConfig) {
         if (response.code !in 200..299) throw ApiException(response.code, response.body)
         val obj = JSONObject(response.body)
         val progress = obj.optJSONObject("batch_progress") ?: JSONObject()
+        val summary = obj.optJSONObject("summary") ?: JSONObject()
         val device = obj.optJSONObject("device") ?: JSONObject()
         val arr = obj.optJSONArray("assignments") ?: org.json.JSONArray()
         val out = ArrayList<Assignment>()
@@ -158,6 +165,12 @@ class HelperApi(private val config: HelperConfig) {
             envStatus = device.optString("status", ""),
             ready = device.optBoolean("ready", false),
             envReason = device.optString("reason", ""),
+            finished = obj.optBoolean("finished", false),
+            success = summary.optInt("success", 0),
+            failed = summary.optInt("failed", 0),
+            skipped = summary.optInt("skipped", 0),
+            pending = summary.optInt("pending", 0),
+            summaryTotal = summary.optInt("total", 0),
         )
     }
 

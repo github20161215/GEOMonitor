@@ -10,6 +10,7 @@
 import hashlib
 import logging
 import os
+import random
 import re
 import shutil
 import threading
@@ -22,7 +23,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.timeutil import now_cn
@@ -45,8 +46,10 @@ from ..collect_batch import (
 from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..database import get_db, SessionLocal
 from ..farm_service import (
+    ANDROID_BATCH_FP,
     FARM_PLATFORM_RULES,
     batch_farm_progress as _farm_batch_progress,
+    batch_job_summary as _batch_job_summary,
     create_enrollment_code as _farm_create_enrollment_code,
     ensure_farm_jobs_for_batch as _farm_ensure_jobs,
     environment_payload as _farm_environment_payload,
@@ -220,17 +223,19 @@ def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
         created_at=now_cn(),
     )
     db.add(x)
+    # 只预建首批 3 条，不能把整池都塞进预留批次：
+    # 首个微信/桌面/安卓领取方只应拿到 3 条，其余留在分享池里按天分配。
     locked_batch = m.CollectShareBatch(
         id=_new_id(),
         share_id=x.id,
         fingerprint="__unbound__",
-        prompt_ids=list(ids),
+        prompt_ids=list(ids)[:BATCH_SIZE],
         adapter="browser",
         status="assigned",
         prompt_results={},
         platform_results={},
         log=[f"[{now_cn().strftime('%Y-%m-%d %H:%M:%S')}] "
-             "分享生成时创建批次并锁定提问"],
+             f"分享生成时创建首批 {min(len(ids), BATCH_SIZE)} 条并锁定"],
         created_at=now_cn(),
     )
     db.add(locked_batch)
@@ -309,6 +314,13 @@ def list_shares(brand_id: str | None = None, db: Session = Depends(get_db)):
             "locked_pids": sorted(active_pids & set(total)),
             "batches": len(batches),
             "done_batches": sum(1 for b in batches if b.status == "done"),
+            # 未执行过就被释放的整池预留批次不参与安卓汇总，避免旧 41 条批次
+            # 的 205 个 assigned job 一直显示为「待执行」；有成功记录的批次保留。
+            "farm_summary": _farm_summary(
+                db,
+                [b.id for b in batches
+                 if b.status != "released" or _success_ids(b)],
+            ),
             # 已完成提问明细：管理端据此把"上批未完成、待采集"的提问默认勾选
             "done_pids": sorted(done_pids & set(total)),
             # 已领但尚未完成的提问：可用于 AI 兜底采集
@@ -383,7 +395,50 @@ def delete_share(share_id: str, brand_id: str | None = None, db: Session = Depen
     if not s:
         raise HTTPException(404, "share not found")
     _assert_brand_scope(s, brand_id)
-    db.query(m.CollectShareBatch).filter(m.CollectShareBatch.share_id == share_id).delete(synchronize_session=False)
+
+    batch_ids = [row[0] for row in (
+        db.query(m.CollectShareBatch.id)
+        .filter(m.CollectShareBatch.share_id == share_id).all())]
+    device_ids = [row[0] for row in (
+        db.query(m.FarmDevice.id)
+        .filter(m.FarmDevice.share_id == share_id).all())]
+    job_ids = [row[0] for row in (
+        db.query(m.FarmJob.id)
+        .filter(m.FarmJob.batch_id.in_(batch_ids)).all())] if batch_ids else []
+
+    # 安卓采集链路有外键引用，必须按依赖顺序先清理，否则 MySQL 会拒绝删除分享。
+    if job_ids or device_ids:
+        conds = []
+        if job_ids:
+            conds.append(m.FarmShareEvent.job_id.in_(job_ids))
+        if device_ids:
+            conds.append(m.FarmShareEvent.device_id.in_(device_ids))
+        db.query(m.FarmShareEvent).filter(or_(*conds)).delete(
+            synchronize_session=False)
+    if job_ids:
+        db.query(m.FarmJob).filter(m.FarmJob.id.in_(job_ids)).delete(
+            synchronize_session=False)
+    if device_ids:
+        # Host Token 没有外键，但设备删除后不应留下可用令牌。
+        db.query(m.FarmHostToken).filter(
+            m.FarmHostToken.device_id.in_(device_ids)).delete(
+                synchronize_session=False)
+    if batch_ids:
+        db.query(m.FarmEnrollmentCode).filter(
+            m.FarmEnrollmentCode.batch_id.in_(batch_ids)).delete(
+                synchronize_session=False)
+    else:
+        db.query(m.FarmEnrollmentCode).filter(
+            m.FarmEnrollmentCode.share_id == share_id).delete(
+                synchronize_session=False)
+    if device_ids:
+        db.query(m.FarmDevice).filter(
+            m.FarmDevice.id.in_(device_ids)).delete(
+                synchronize_session=False)
+    db.query(m.CollectShareBatch).filter(
+        m.CollectShareBatch.share_id == share_id).delete(
+            synchronize_session=False)
+
     admin = get_current_admin()
     db.add(m.AuditLog(team_id="", user_name=admin.username if admin else "system",
                       action="删除分配采集分享", target_type="collect_share", target_id=share_id,
@@ -444,13 +499,16 @@ def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Opti
     if reconciled:
         db.commit()
 
-    # 分享创建时已创建未绑定设备批次；首个设备领取时直接绑定该批次。
+    # 分享创建时会预建一个 __unbound__ 批次用于安卓扫码/任务预生成。
+    # 该批次持有「整池提问」（分享可能一次选几十条），不能整批交给桌面/网页指纹；
+    # 只有当它本身不超过 BATCH_SIZE（如上一版 3 条分享）时才直接绑定，
+    # 大于 BATCH_SIZE 的池子留给安卓扫码，桌面/网页指纹按下面的规则另领 3 条。
     unbound = next(
         (b for b in all_batches
          if b.fingerprint == "__unbound__" and b.status in ACTIVE_BATCH_STATUSES),
         None,
     )
-    if unbound:
+    if unbound and len(unbound.prompt_ids or []) <= BATCH_SIZE:
         unbound.fingerprint = fp
         unbound.log = (unbound.log or [])[-200:] + [
             f"[{now_cn().strftime('%H:%M:%S')}] 批次绑定到设备 {fp[:8]}…"
@@ -473,6 +531,11 @@ def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Opti
     taken: set[str] = set()
     done_pids: set[str] = set()
     for b in all_batches:
+        if b.fingerprint == "__unbound__":
+            # 整池预留批次只服务安卓扫码，不占用桌面/网页按指纹分配的 3 条名额；
+            # 它已经成功的提问仍计入 done_pids，避免重复分配。
+            done_pids.update(_success_ids(b))
+            continue
         succeeded = _success_ids(b)
         done_pids.update(succeeded)
         if b.status in ACTIVE_BATCH_STATUSES:
@@ -481,7 +544,8 @@ def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Opti
     if not remaining:
         return s, None, True
 
-    assign = remaining[:BATCH_SIZE]
+    # 业务规则：每次从剩余池里随机抽 3 条，而不是固定取前 3 条。
+    assign = random.sample(remaining, min(BATCH_SIZE, len(remaining)))
     batch = m.CollectShareBatch(
         id=_new_id(), share_id=s.id, fingerprint=fp, prompt_ids=assign,
         adapter="browser", status="assigned", prompt_results={}, log=[], created_at=now_cn(),
@@ -501,38 +565,148 @@ def _active_batch(db: Session, share_id: str, fp: str) -> Optional[m.CollectShar
             .first())
 
 
-@router.get("/{token}/android/status")
-def android_status(token: str, request: Request, db: Session = Depends(get_db)):
-    """collect 页面「安卓 App 采集」Tab：返回本分享的绑定/环境/任务状态。"""
-    s = _get_share(db, token)
-    batch = (
-        db.query(m.CollectShareBatch)
-        .filter(m.CollectShareBatch.share_id == s.id)
-        .order_by(m.CollectShareBatch.created_at.asc())
-        .first()
+def _farm_job_states(db: Session, batch_id: str) -> dict:
+    """批次内各状态 job 数量，用于判断是否存在卡住的 start_requested/running。"""
+    rows = (
+        db.query(m.FarmJob.state, func.count(m.FarmJob.id))
+        .filter(m.FarmJob.batch_id == batch_id)
+        .group_by(m.FarmJob.state)
+        .all()
     )
-    if batch:
-        try:
-            _farm_ensure_jobs(db, batch, s)
-        except Exception as exc:  # noqa: BLE001 状态页不阻断
-            log.warning("android status 补建 FarmJob 失败: %s", exc)
-    device = (
+    return {str(state or ""): int(count or 0) for state, count in rows}
+
+
+def _farm_summary(db: Session, batch_ids: list[str],
+                  total: int | None = None) -> dict:
+    """安卓任务汇总：成功 / 失败 / 跳过 / 待执行，供业务端展示“已结束+条数”。
+
+    统一走 batch_job_summary：有 FarmJob 按任务统计，任务被清理后从批次结果回退。
+    """
+    if not batch_ids:
+        return {"success": 0, "failed": 0, "skipped": 0, "pending": 0,
+                "total": 0, "finished": False}
+    single_total = total if len(batch_ids) == 1 else None
+    summaries = []
+    for bid in batch_ids:
+        s = _batch_job_summary(db, bid, single_total)
+        if any(int(s.get(k) or 0) for k in
+               ("success", "failed", "skipped", "pending", "total")):
+            summaries.append(s)
+    if not summaries:
+        return {"success": 0, "failed": 0, "skipped": 0, "pending": 0,
+                "total": 0, "finished": False}
+    success = sum(int(s.get("success") or 0) for s in summaries)
+    failed = sum(int(s.get("failed") or 0) for s in summaries)
+    skipped = sum(int(s.get("skipped") or 0) for s in summaries)
+    pending = sum(int(s.get("pending") or 0) for s in summaries)
+    total_n = sum(int(s.get("total") or 0) for s in summaries)
+    return {"success": success, "failed": failed, "skipped": skipped,
+            "pending": pending, "total": total_n,
+            "finished": bool(total_n) and pending == 0}
+
+
+def _android_active_device(db: Session, share_id: str) -> Optional[m.FarmDevice]:
+    return (
         db.query(m.FarmDevice)
-        .filter(m.FarmDevice.share_id == s.id,
+        .filter(m.FarmDevice.share_id == share_id,
                 m.FarmDevice.status == "active")
         .order_by(m.FarmDevice.last_seen.desc())
         .first()
     )
+
+
+def _android_status_batch(db: Session, s: m.CollectShare) -> Optional[m.CollectShareBatch]:
+    """状态页展示的批次：设备自己的批次优先，否则展示当天未绑定的安卓批次。"""
+    device = _android_active_device(db, s.id)
+    if device and device.batch_id:
+        b = db.get(m.CollectShareBatch, device.batch_id)
+        if b:
+            return b
+    today = start_of_today()
+    for fp in (ANDROID_BATCH_FP, "__unbound__"):
+        b = (
+            db.query(m.CollectShareBatch)
+            .filter(m.CollectShareBatch.share_id == s.id,
+                    m.CollectShareBatch.fingerprint == fp,
+                    m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES),
+                    m.CollectShareBatch.created_at >= today)
+            .order_by(m.CollectShareBatch.created_at.asc())
+            .first()
+        )
+        if b:
+            return b
+    return None
+
+
+def _android_claim_batch(db: Session, token: str):
+    """安卓生成绑定码时领取批次：当天已领过就复用，跨天才再领 3 条。"""
+    s = _get_share(db, token)
+    release_previous_day_assignment_batches(
+        db, brand_id=s.brand_id, active_ids=set(_RUNNING),
+    )
+    device = _android_active_device(db, s.id)
+    today = start_of_today()
+    if device and device.batch_id:
+        b = db.get(m.CollectShareBatch, device.batch_id)
+        if (b and b.created_at and b.created_at >= today
+                and b.status in ACTIVE_BATCH_STATUSES + ("done",)):
+            return s, b, False
+    if not device:
+        # 设备被停用/替换但批次还在活动：优先复用这个当天安卓批次，
+        # 避免整池被一个孤儿批次锁住，重新扫码却提示“没有可分配的提问”。
+        orphan = (
+            db.query(m.CollectShareBatch)
+            .filter(m.CollectShareBatch.share_id == s.id,
+                    m.CollectShareBatch.fingerprint.like("abdev:%"),
+                    m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES),
+                    m.CollectShareBatch.created_at >= today)
+            .order_by(m.CollectShareBatch.created_at.asc())
+            .first()
+        )
+        if orphan:
+            return s, orphan, False
+    s2, b, exhausted = _claim_batch(db, token, ANDROID_BATCH_FP)
+    if b and device:
+        b.fingerprint = f"abdev:{device.id}"
+        b.log = (b.log or [])[-200:] + [
+            f"[{now_cn().strftime('%H:%M:%S')}] 批次绑定到安卓设备 {device.id[-8:]}…"
+        ]
+        device.batch_id = b.id
+        db.commit()
+    return s2, b, exhausted
+
+
+@router.get("/{token}/android/status")
+def android_status(token: str, request: Request, db: Session = Depends(get_db)):
+    """collect 页面「安卓 App 采集」Tab：返回本分享的绑定/环境/任务状态。"""
+    s = _get_share(db, token)
+    batch = _android_status_batch(db, s)
+    # 已完成/已释放批次不要补建 FarmJob：否则被清理过的任务会被重新生成，
+    # 汇总从「15 success / finished」退回「15 pending」。
+    if batch and batch.status not in ("done", "released"):
+        try:
+            _farm_ensure_jobs(db, batch, s)
+        except Exception as exc:  # noqa: BLE001 状态页不阻断
+            log.warning("android status 补建 FarmJob 失败: %s", exc)
+    device = _android_active_device(db, s.id)
     base = str(request.base_url).rstrip("/")
     collect_url = f"{base}/app/collect.html?token={token}"
     progress = ({"completed": 0, "total": 0} if not batch
                 else _farm_batch_progress(db, batch.id))
+    batch_info = None
+    if batch:
+        states = _farm_job_states(db, batch.id)
+        batch_info = {"id": batch.id, "progress": progress,
+                      "job_states": states,
+                      "summary": _farm_summary(db, [batch.id],
+                                               progress["total"])}
     if not device:
         return {
             "status": "WAITING_ENROLLMENT", "online": False,
             "share": {"id": s.id, "note": s.note or ""},
-            "batch": ({"id": batch.id, "progress": progress} if batch else None),
+            "batch": batch_info,
             "device": None, "environment": None, "current_job": None,
+            "device_batch_id": "",
             "logs": [], "collect_url": collect_url,
         }
     online = bool(device.last_seen and
@@ -568,10 +742,11 @@ def android_status(token: str, request: Request, db: Session = Depends(get_db)):
         "status": env_status,
         "online": online,
         "share": {"id": s.id, "note": s.note or ""},
-        "batch": ({"id": batch.id, "progress": progress} if batch else None),
+        "batch": batch_info,
         "device": env,
         "environment": env,
         "current_job": current,
+        "device_batch_id": device.batch_id or "",
         "logs": env.get("logs") or [],
         "collect_url": collect_url,
     }
@@ -580,16 +755,17 @@ def android_status(token: str, request: Request, db: Session = Depends(get_db)):
 @router.post("/{token}/android/enrollment-code")
 def android_enrollment_code(token: str, request: Request,
                             db: Session = Depends(get_db)):
-    """生成 5 分钟一次性绑定码和二维码（绑定当前 share/batch）。"""
+    """生成 5 分钟一次性绑定码和二维码（绑定当前 share/batch）。
+
+    安卓也按业务规则「每台设备每天 3 条」：当天已领过就复用同一批，
+    跨天才领新的一批；分享池里没有剩余提问时给出明确提示。
+    """
     s = _get_share(db, token)
-    batch = (
-        db.query(m.CollectShareBatch)
-        .filter(m.CollectShareBatch.share_id == s.id)
-        .order_by(m.CollectShareBatch.created_at.asc())
-        .first()
-    )
-    if not batch:
-        raise HTTPException(400, "该分享还没有批次，无法生成绑定码")
+    s, batch, exhausted = _android_claim_batch(db, token)
+    if exhausted or not batch:
+        raise HTTPException(400, "本分享今天没有可分配的提问了")
+    if batch.status == "done":
+        raise HTTPException(400, "本分享今天的采集已完成，明天再来")
     try:
         _farm_ensure_jobs(db, batch, s)
     except Exception as exc:  # noqa: BLE001
@@ -1342,7 +1518,7 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.33",
+        "version": "0.1.44",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

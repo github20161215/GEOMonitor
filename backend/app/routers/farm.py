@@ -25,6 +25,7 @@ from ..farm_auth import (
 from ..farm_service import (
     active_job_payload,
     assignments_payload,
+    auto_start_ready_job,
     environment_payload,
     get_active_job,
     handle_share_event,
@@ -65,6 +66,7 @@ class EnvironmentCheckBody(BaseModel):
     apps: dict = {}
     battery: int | None = None
     screen_on: bool | None = None
+    adb_serial: str = ""
     log: str = ""
 
 
@@ -223,16 +225,24 @@ def get_environment(device_id: str, platform_code: str = "",
 @router.post("/devices/{device_id}/environment/check")
 def check_environment(device_id: str, payload: EnvironmentCheckBody,
                       authorization: str = Header(default=""),
+                      x_share_token: str = Header(default="",
+                                                  alias="X-Share-Token"),
                       db: Session = Depends(get_db)):
     """Helper 或 Host 上报环境检查；apps 字段按平台合并。
 
-    这是唯一同时接受 device_token 与 Host Token 的接口：
+    接受三种凭据：
+    - `X-Share-Token` → 分享 token（一键采集）；
     - `abht_` → authenticate_host；
     - `abfh_` / device_token → authenticate_device（不依赖兼容开关）。
     """
-    device, _host = authenticate_device_or_host(db, device_id, authorization)
+    device, _host = authenticate_device_or_host(
+        db, device_id, authorization, share_token=x_share_token)
     patch = payload.model_dump(exclude_none=True)
     update_device_environment(db, device, patch)
+    # 一键采集：Host 上报环境就绪后自动开始下一个任务；
+    # Helper 自己上报不触发，避免手机端还没准备好就开始跑。
+    if x_share_token or _host is not None:
+        auto_start_ready_job(db, device)
     return environment_payload(device)
 
 
@@ -266,9 +276,12 @@ def job_status(job_id: str, device_id: str,
 @router.post("/jobs/{job_id}/state")
 def set_job_state(job_id: str, payload: JobStateBody,
                   authorization: str = Header(default=""),
+                  x_share_token: str = Header(default="",
+                                              alias="X-Share-Token"),
                   db: Session = Depends(get_db)):
     """Host 回报 running/failed/captcha/needs_login 等状态（Host-only）。"""
-    device, _host = authenticate_host(db, payload.device_id, authorization)
+    device, _host = authenticate_host(
+        db, payload.device_id, authorization, share_token=x_share_token)
     job, reason = update_farm_job_state(
         db, device, job_id, payload.state,
         error_code=payload.error_code, error_message=payload.error_message)
@@ -279,7 +292,10 @@ def set_job_state(job_id: str, payload: JobStateBody,
 
 @router.get("/devices/{device_id}/host-commands")
 def host_commands(device_id: str, authorization: str = Header(default=""),
+                  x_share_token: str = Header(default="",
+                                              alias="X-Share-Token"),
                   db: Session = Depends(get_db)):
     """Host 轮询 start_requested 任务；返回平台 App 包名/超时/分享目标。"""
-    device, _host = authenticate_host(db, device_id, authorization)
+    device, _host = authenticate_host(
+        db, device_id, authorization, share_token=x_share_token)
     return host_commands_payload(db, device)

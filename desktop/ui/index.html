@@ -17,7 +17,51 @@
     <span id="pill" class="pill idle">未连接</span>
   </header>
 
+  <div class="modes">
+    <button class="mode on" data-mode="web">网页采集</button>
+    <button class="mode" data-mode="android">安卓 App 采集</button>
+  </div>
+
   <main>
+    <section class="card hidden" id="cardAndroid">
+      <h2><span class="step">A</span>电脑 / 手机环境检测</h2>
+      <div class="row space" style="margin-top:0">
+        <span id="androidEnvStatus" class="tag gray">未检测</span>
+        <div style="display:flex;gap:8px">
+          <button class="btn sm" id="androidCheckBtn">开始检测</button>
+          <button class="btn primary sm hidden" id="androidInstallBtn">一键安装缺失环境</button>
+        </div>
+      </div>
+      <details class="checks-box" id="androidChecksBox">
+        <summary id="androidChecksSummary">环境检测详情</summary>
+        <div class="checks" id="androidChecks"></div>
+      </details>
+      <p class="hint" id="androidEnvHint">检测电脑和手机环境，全部就绪后才显示采集链接输入框。</p>
+      <div class="log" id="androidEnvLog">等待环境检测…</div>
+
+      <div id="androidStartArea" class="hidden" style="margin-top:18px">
+        <h2><span class="step">B</span>连接安卓采集任务</h2>
+        <input id="androidLinkInput" type="text" placeholder="粘贴分配采集链接（含 token）" autocomplete="off" spellcheck="false">
+        <button class="btn primary block" id="androidStartBtn">一键启动安卓采集</button>
+        <p class="hint" id="androidHint">粘贴分享链接后点一次；手机扫码即可，剩下的自动完成。</p>
+
+        <div class="qrbox hidden" id="androidQrBox">
+          <img id="androidQr" alt="手机扫码绑定">
+          <p class="hint">用手机 AnswerBit Helper 扫描二维码</p>
+        </div>
+        <div class="hint hidden" id="androidUrl"></div>
+
+        <div class="android-status">
+          <div><span>状态</span><b id="androidPhase">未启动</b></div>
+          <div><span>设备</span><b id="androidDevice">-</b></div>
+          <div><span>串号</span><b id="androidSerial">-</b></div>
+        </div>
+        <p class="hint" id="androidSummary"></p>
+        <p class="hint error hidden" id="androidError"></p>
+        <button class="btn danger block hidden" id="androidStopBtn" style="margin-top:10px">停止安卓采集</button>
+      </div>
+    </section>
+
     <section class="card" id="cardConnect">
       <h2><span class="step">1</span>连接任务</h2>
       <input id="linkInput" type="text" placeholder="粘贴分配采集链接（含 token）" autocomplete="off" spellcheck="false">

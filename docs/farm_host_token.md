@@ -54,6 +54,18 @@ CREATE TABLE farm_host_tokens (
 - 支持按 token 吊销；设备停用/删除时同时吊销该设备全部 Host token。
 - 每次使用更新 `last_used_at`，后台可审计。
 
+### 2.1 一键采集：分享 token 直接作为 Host 凭据（2026-11-14）
+
+为了像桌面小组件一样简单，Android 一键采集不再要求管理员生成 Host Token：
+
+- 桌面助手「安卓 App 采集」把分享链接里的 `?token=xxxx` 交给内置 Host Agent；
+- Agent 请求 Host 接口时带 `X-Share-Token: <分享 token>`；
+- 服务端校验「设备属于该分享且设备 active」后放行；
+- 分享 token 与桌面小组件是同一套权限：拿到分享链接即可采集这一批任务；
+- Host 上报环境 READY 时，服务端自动把下一个 job 置为 `start_requested`，
+  手机端不需要再点「开始采集」；
+- `abht_` Host Token 保留给管理员手动启动/旧版工具，不再是一键模式的必需品。
+
 ## 3. 鉴权流程
 
 ```text

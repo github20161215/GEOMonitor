@@ -161,3 +161,48 @@ input:focus { border-color: #93c5fd; background: #fff; }
   opacity: 0; pointer-events: none; transition: .22s;
 }
 .toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* 安卓 App 采集 */
+.modes {
+  display: flex; gap: 6px; margin-bottom: 12px; flex-shrink: 0;
+  background: #e2e8f0; border-radius: 10px; padding: 3px;
+}
+.mode {
+  flex: 1; border: none; background: transparent; border-radius: 8px;
+  padding: 8px 6px; font-size: 12.5px; color: var(--muted); cursor: pointer;
+}
+.mode.on { background: #fff; color: var(--blue); font-weight: 700; box-shadow: 0 1px 3px rgba(15,23,42,.12); }
+.qrbox { text-align: center; margin-top: 12px; }
+.qrbox img {
+  width: 200px; height: 200px; image-rendering: pixelated;
+  border: 1px solid var(--line); border-radius: 10px; background: #fff;
+}
+.qrbox .hint { margin-top: 6px; }
+.android-status {
+  display: grid; grid-template-columns: 1fr; gap: 4px; margin-top: 12px;
+  font-size: 12px; background: #f8fafc; border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px;
+}
+.android-status div { display: flex; justify-content: space-between; gap: 10px; }
+.android-status span { color: var(--muted); }
+.android-status b { font-weight: 600; word-break: break-all; text-align: right; }
+#cardAndroid .log { margin-top: 10px; }
+
+/* 环境检测 */
+.checks-box { margin-top: 12px; border: 1px solid #e2e8f0; border-radius: 10px; background: #fbfcfe; padding: 0 12px 6px; }
+.checks-box summary { cursor: pointer; font-size: 12px; font-weight: 600; color: #64748b; padding: 10px 0; list-style: none; user-select: none; }
+.checks-box summary::-webkit-details-marker { display: none; }
+.checks-box summary::before { content: "▸ "; color: #94a3b8; }
+.checks-box[open] summary::before { content: "▾ "; }
+.checks-box .checks { margin-top: 0; padding-bottom: 4px; }
+.checks { display: grid; grid-template-columns: 1fr; gap: 7px; margin-top: 12px; }
+.check { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; line-height: 1.6; }
+.check .dot { width: 8px; height: 8px; border-radius: 50%; background: #cbd5e1; flex-shrink: 0; margin-top: 5px; }
+.check .dot.ok { background: #10b981; }
+.check .dot.bad { background: #ef4444; }
+.check .dot.warn { background: #f59e0b; }
+.check .nm { font-weight: 600; color: var(--ink); }
+.check .dt { color: var(--muted); font-size: 11px; display: block; }
+#androidEnvLog { margin-top: 10px; max-height: 160px; }
+
+#androidSummary.summary-done { color: #047857; font-weight: 600; }

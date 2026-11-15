@@ -50,6 +50,8 @@ from .timeutil import TZ_CN, now_cn
 log = logging.getLogger("farm")
 
 ACTIVE_JOB_STATES = ("assigned", "active", "start_requested", "running")
+# 安卓扫码领取批次时使用的临时指纹；设备兑换绑定码后会改成 abdev:<device_id>。
+ANDROID_BATCH_FP = "android:pool"
 PROCESSING_STALE_MINUTES = 10
 ENROLLMENT_TTL_MINUTES = 5
 JOB_LEASE_MINUTES = 15
@@ -239,6 +241,45 @@ def create_enrollment_code(db: Session, share: m.CollectShare,
     return code, row
 
 
+def retire_replaced_devices(db: Session, share_id: str,
+                            new_device_id: str) -> tuple[int, int]:
+    """新设备扫码绑定后，旧设备立即失效并释放未完成任务。
+
+    一个分享默认只服务一台采集手机；重新扫码说明换机/重绑，
+    不能等旧设备 15 分钟租约自然过期，否则新设备领不到任务。
+    已完成（有 answer_id）的任务保留，未完成任务回到待领取。
+    """
+    olds = (
+        db.query(m.FarmDevice)
+        .filter(m.FarmDevice.share_id == share_id,
+                m.FarmDevice.id != new_device_id,
+                m.FarmDevice.status == "active")
+        .all()
+    )
+    if not olds:
+        return 0, 0
+    old_ids = [d.id for d in olds]
+    for old in olds:
+        old.status = "replaced"
+    jobs = (
+        db.query(m.FarmJob)
+        .filter(m.FarmJob.device_id.in_(old_ids),
+                m.FarmJob.state != "done",
+                m.FarmJob.answer_id.is_(None))
+        .all()
+    )
+    for job in jobs:
+        job.state = "assigned"
+        job.device_id = None
+        job.lease_until = None
+        job.start_requested_at = None
+        job.started_at = None
+        job.finished_at = None
+        job.error_code = ""
+        job.error_message = ""
+    return len(olds), len(jobs)
+
+
 def redeem_enrollment_code(db: Session, code: str, device_info: dict,
                            helper_version: str = "") -> tuple[dict | None, str]:
     """兑换绑定码：创建设备、返回一次性 device_token、自动生成 FarmJob。"""
@@ -282,6 +323,16 @@ def redeem_enrollment_code(db: Session, code: str, device_info: dict,
         environment={},
     )
     db.add(device)
+    # 安卓批次在扫码前是 android:pool / __unbound__；兑换后归这台设备，
+    # 避免桌面/网页指纹把同一批 3 条再领走。
+    if (batch.fingerprint in ("__unbound__", ANDROID_BATCH_FP)
+            or (batch.fingerprint or "").startswith("abdev:")):
+        batch.fingerprint = f"abdev:{device_id}"
+        batch.log = (batch.log or [])[-200:] + [
+            f"[{now_cn().strftime('%H:%M:%S')}] 批次绑定到安卓设备 {device_id[-8:]}…"
+        ]
+    # 重新扫码 = 换机/重绑：旧设备立即失效，释放它占用的未完成任务。
+    retire_replaced_devices(db, share.id, device_id)
     updated = db.execute(
         update(m.FarmEnrollmentCode)
         .where(m.FarmEnrollmentCode.id == row.id,
@@ -318,10 +369,19 @@ def claim_device_jobs(db: Session, device: m.FarmDevice,
     owned: list[m.FarmJob] = []
     for job in jobs:
         if job.device_id and job.device_id != device.id:
+            # 其他设备仍在租约内：不抢。
             if job.lease_until and job.lease_until > now:
                 continue
-            if job.state in ("start_requested", "running"):
+        if job.state in ("start_requested", "running"):
+            # 本机或旧设备遗留的启动中/执行中任务：租约未过期不抢；
+            # 租约已过期说明 Host 已退出或崩溃，重新放回可领取状态。
+            if job.lease_until and job.lease_until > now:
                 continue
+            job.state = "assigned"
+            job.start_requested_at = None
+            job.started_at = None
+            job.error_code = "lease_taken_over"
+            job.error_message = "上一个采集主机租约已过期，任务重新领取"
         job.device_id = device.id
         job.lease_until = lease
         owned.append(job)
@@ -350,19 +410,135 @@ def claim_device_jobs(db: Session, device: m.FarmDevice,
     return valid
 
 
-def batch_farm_progress(db: Session, batch_id: str) -> dict:
-    total = (
-        db.query(func.count(m.FarmJob.id))
-        .filter(m.FarmJob.batch_id == batch_id).scalar() or 0
+def batch_summary_from_batch(db: Session, batch: m.CollectShareBatch,
+                             total: int | None = None) -> dict:
+    """没有 FarmJob 时的汇总回退：从批次状态和逐平台结果计算。
+
+    已完成的批次即使 FarmJob 被清理，也要显示「15 success / finished=true」；
+    否则 Helper、桌面端和管理端会误以为批次没结束。
+    """
+    prompt_ids = [p for p in (batch.prompt_ids or []) if p]
+    share = db.get(m.CollectShare, batch.share_id) if batch.share_id else None
+    brand = db.get(m.Brand, share.brand_id) if share else None
+    prompts = {
+        p.id: p for p in db.query(m.Prompt)
+        .filter(m.Prompt.id.in_(prompt_ids or ["-"])).all()
+    }
+    platform_results = dict(batch.platform_results or {})
+    all_result_platforms: set[str] = set()
+    for pid in prompt_ids:
+        all_result_platforms.update((platform_results.get(pid) or {}).keys())
+
+    expected: list[tuple[str, str]] = []
+    for pid in prompt_ids:
+        prompt = prompts.get(pid)
+        eff = (effective_platforms_for_prompt(db, brand, prompt)
+               if (brand and prompt) else [])
+        have = list((platform_results.get(pid) or {}).keys())
+        if have:
+            # 已有结果的平台优先；补上同批其他提问用过、当前仍有效的平台，
+            # 避免部分平台缺结果时 total 被少算。
+            base = [c for c in eff
+                    if (not all_result_platforms or c in all_result_platforms)]
+            platforms = list(dict.fromkeys(have + base))
+        elif all_result_platforms:
+            platforms = ([c for c in eff if c in all_result_platforms]
+                         or list(all_result_platforms))
+        else:
+            platforms = list(eff)
+        for code in platforms:
+            expected.append((pid, code))
+
+    if not expected:
+        # 连平台都无法确定时退回提问级结果
+        pr = dict(batch.prompt_results or {})
+        success = sum(1 for pid in prompt_ids if pr.get(pid) == "success")
+        failed = sum(1 for pid in prompt_ids if pr.get(pid) == "failed")
+        skipped = sum(1 for pid in prompt_ids if pr.get(pid) == "skipped")
+        pending = max(0, len(prompt_ids) - success - failed - skipped)
+        total_p = int(total) if total is not None else len(prompt_ids)
+        return {"success": success, "failed": failed, "skipped": skipped,
+                "pending": pending, "total": total_p,
+                "finished": bool(total_p) and pending == 0}
+
+    success = failed = skipped = pending = 0
+    for pid, code in expected:
+        row = (platform_results.get(pid) or {}).get(code)
+        status = str((row or {}).get("status") or "") if isinstance(row, dict) else ""
+        err = (str(row.get("error_code") or row.get("error") or "")
+               if isinstance(row, dict) else "")
+        if status == "success":
+            success += 1
+        elif status == "skipped" or "skipped_no_share" in err:
+            skipped += 1
+        elif status == "failed":
+            failed += 1
+        elif batch.status == "done":
+            # 已完成批次：平台结果缺失按已完成处理（兼容 FarmJob 被清理）。
+            success += 1
+        elif (batch.status == "released"
+              and (batch.prompt_results or {}).get(pid) == "success"):
+            success += 1
+        elif batch.status == "released":
+            failed += 1
+        else:
+            pending += 1
+
+    total_n = int(total) if total is not None else len(expected)
+    return {"success": success, "failed": failed, "skipped": skipped,
+            "pending": pending, "total": total_n,
+            "finished": bool(total_n) and pending == 0}
+
+
+def batch_job_summary(db: Session, batch_id: str,
+                      total: int | None = None) -> dict:
+    """批次任务汇总：成功 / 失败 / 跳过 / 待执行，供手机端显示“已结束”。
+
+    有 FarmJob 时按任务状态统计；FarmJob 被清理后回退到批次自身的
+    prompt_results / platform_results，避免已完成批次显示成 0 条。
+    """
+    if not batch_id:
+        return {"success": 0, "failed": 0, "skipped": 0, "pending": 0,
+                "total": 0, "finished": False}
+    rows = (
+        db.query(m.FarmJob.state, func.count(m.FarmJob.id))
+        .filter(m.FarmJob.batch_id == batch_id)
+        .group_by(m.FarmJob.state)
+        .all()
     )
-    completed = (
+    counts = {str(state or ""): int(count or 0) for state, count in rows}
+    if not counts:
+        batch = db.get(m.CollectShareBatch, batch_id)
+        if batch:
+            return batch_summary_from_batch(db, batch, total)
+        return {"success": 0, "failed": 0, "skipped": 0, "pending": 0,
+                "total": int(total or 0), "finished": False}
+    skipped = int(
         db.query(func.count(m.FarmJob.id))
         .filter(m.FarmJob.batch_id == batch_id,
-                or_(m.FarmJob.state == "done",
-                    m.FarmJob.answer_id.isnot(None)))
+                m.FarmJob.state == "failed",
+                m.FarmJob.error_code == "skipped_no_share")
         .scalar() or 0
     )
-    return {"completed": int(completed), "total": int(total)}
+    success = counts.get("done", 0)
+    failed = max(0, counts.get("failed", 0) - skipped)
+    pending = sum(counts.get(key, 0) for key in
+                  ("assigned", "active", "start_requested", "running"))
+    total = int(total) if total is not None else sum(counts.values())
+    return {"success": success, "failed": failed, "skipped": skipped,
+            "pending": pending, "total": total,
+            "finished": bool(total) and pending == 0}
+
+
+def batch_farm_progress(db: Session, batch_id: str) -> dict:
+    """进度条与 summary 用同一口径：完成=成功+失败+跳过。"""
+    summary = batch_job_summary(db, batch_id)
+    total = int(summary.get("total") or 0)
+    completed = (int(summary.get("success") or 0)
+                 + int(summary.get("failed") or 0)
+                 + int(summary.get("skipped") or 0))
+    return {"completed": min(completed, total) if total else 0,
+            "total": total}
 
 
 def environment_status(environment: dict, platform_code: str = "") -> dict:
@@ -423,6 +599,9 @@ def update_device_environment(db: Session, device: m.FarmDevice,
     """手机/Host 可分别上报部分检查项；apps 字段做合并。"""
     current = dict(device.environment or {})
     incoming = dict(patch or {})
+    serial = str(incoming.pop("adb_serial", "") or "").strip()
+    if serial:
+        device.adb_serial = serial[:200]
     apps = dict(current.get("apps") or {})
     apps.update(incoming.pop("apps", {}) or {})
     current.update(incoming)
@@ -487,7 +666,9 @@ def assignments_payload(db: Session, device: m.FarmDevice,
     batch_id = device.batch_id or (share.id if share else "")
     progress = (batch_farm_progress(db, batch_id) if device.batch_id
                 else {"completed": 0, "total": 0})
-    return {"assignments": out, "batch_progress": progress}
+    summary = batch_job_summary(db, device.batch_id or "", progress["total"])
+    return {"assignments": out, "batch_progress": progress,
+            "summary": summary, "finished": summary["finished"]}
 
 
 def environment_payload(device: m.FarmDevice, platform_code: str = "") -> dict:
@@ -499,6 +680,7 @@ def environment_payload(device: m.FarmDevice, platform_code: str = "") -> dict:
         "model": device.model or "",
         "android_version": device.android_version or "",
         "helper_version": device.helper_version or "",
+        "adb_serial": device.adb_serial or "",
         "battery": device.battery,
         "screen_on": bool(device.screen_on) if device.screen_on is not None else None,
         "last_seen": iso_cn(device.last_seen),
@@ -543,6 +725,39 @@ def start_farm_job(db: Session, device: m.FarmDevice,
     device.last_seen = now_cn()
     db.commit()
     return job, "ok"
+
+
+def auto_start_ready_job(db: Session, device: m.FarmDevice) -> m.FarmJob | None:
+    """一键采集：Host 环境就绪且没有正在执行的任务时，自动开始下一个 job。
+
+    只由 Host（分享 token / Host Token）上报环境后触发；Helper 手动上报不触发。
+    """
+    now = now_cn()
+    running = (
+        db.query(m.FarmJob)
+        .filter(m.FarmJob.device_id == device.id,
+                m.FarmJob.state.in_(("start_requested", "running")),
+                or_(m.FarmJob.lease_until.is_(None),
+                    m.FarmJob.lease_until > now))
+        .first()
+    )
+    if running:
+        return None
+
+    candidates: list[m.FarmJob] = []
+    active = get_active_job(db, device.id)
+    if active and active.state in ("assigned", "active"):
+        candidates.append(active)
+    if not candidates:
+        candidates = [j for j in claim_device_jobs(db, device)
+                      if j.state in ("assigned", "active")]
+    for job in candidates:
+        if not environment_status(device.environment, job.platform_code)["ready"]:
+            continue
+        started, _reason = start_farm_job(db, device, job.id)
+        if started:
+            return started
+    return None
 
 
 def host_commands_payload(db: Session, device: m.FarmDevice) -> dict:

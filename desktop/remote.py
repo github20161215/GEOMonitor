@@ -61,10 +61,13 @@ class RemoteClient:
         self.token = token
         self.device_id = device_id
         self.session = requests.Session()
+        # 服务端直连，忽略 Windows 系统代理。
+        self.session.trust_env = False
         self.session.headers.update({"User-Agent": UA, "Accept": "application/json"})
         # 日志同步线程与采集线程并发：日志用独立 Session，避免 requests.Session
         # 被两个线程同时使用（Session 不保证线程安全）。
         self._log_session = requests.Session()
+        self._log_session.trust_env = False
         self._log_session.headers.update({"User-Agent": UA, "Accept": "application/json"})
 
     # ---- 基础请求 ----

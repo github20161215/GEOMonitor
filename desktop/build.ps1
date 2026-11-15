@@ -23,12 +23,20 @@ python -m PyInstaller `
   --version-file "version_info.txt" `
   --add-data "ui;ui" `
   --add-data "../shared;shared" `
+  --add-data "../scripts/farm_host_agent.py;scripts" `
   --paths ".." `
   --collect-all playwright `
   --collect-all patchright `
+  --collect-all appium `
+  --copy-metadata Appium-Python-Client `
+  --copy-metadata selenium `
   --hidden-import playwright.sync_api `
   --hidden-import patchright.sync_api `
   --hidden-import greenlet `
+  --hidden-import appium `
+  --hidden-import appium.webdriver `
+  --hidden-import appium.options.android `
+  --hidden-import appium.webdriver.common.appiumby `
   main.py
 
 Write-Host "[3/3] 复制到下载目录 …"

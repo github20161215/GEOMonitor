@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 
 import requests
 
@@ -43,10 +44,15 @@ UI2_SERVER = "io.appium.uiautomator2.server"
 UI2_TEST = "io.appium.uiautomator2.server.test"
 
 
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def run(cmd, timeout=30):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           # 桌面助手是无窗口 EXE；不加这个 adb 子进程会不断闪 cmd 框。
+                           creationflags=CREATE_NO_WINDOW)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except Exception as exc:  # noqa: BLE001
         return 1, f"{type(exc).__name__}: {exc}"
@@ -58,22 +64,47 @@ class HostAgent:
         self.device_id = args.device_id
         self.token = args.token
         self.host_token = (getattr(args, "host_token", "") or "").strip()
+        self.share_token = (getattr(args, "share_token", "") or "").strip()
         self.serial = args.serial
         self.appium_url = args.appium.rstrip("/")
         self.execute = args.execute
         self.apk_dir = args.apk_dir
         self.interval = max(2, args.interval)
+        # 桌面助手托管时：日志回调 + 可停止事件；CLI 运行保持原行为。
+        self.log_fn = getattr(args, "log_fn", None)
+        self.stop_event = (getattr(args, "stop_event", None)
+                           or threading.Event())
+        # 忽略 Windows 系统代理：采集主机常开 127.0.0.1:1080 等本地代理，
+        # 但服务端 geo.zs-sy.com 必须直连，否则会间歇性超时/连接重置。
+        self.http = requests.Session()
+        self.http.trust_env = False
+
+    def log(self, message):
+        if self.log_fn is not None:
+            try:
+                self.log_fn(str(message))
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        print(message, flush=True)
+
+    def stop(self):
+        self.stop_event.set()
 
     def headers(self):
-        # Host Token 优先；未配置时回退 device_token（本地调试兼容期）
+        headers = {"Accept": "application/json"}
+        # 一键采集：直接带分享 token（与桌面小组件同一凭据）
+        if self.share_token:
+            headers["X-Share-Token"] = self.share_token
         token = self.host_token or self.token
-        return {"Authorization": f"Bearer {token}",
-                "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
 
     def api(self, method, path, body=None, timeout=20):
         url = self.server + "/api/farm" + path
-        r = requests.request(method, url, headers=self.headers(),
-                             json=body, timeout=timeout)
+        r = self.http.request(method, url, headers=self.headers(),
+                              json=body, timeout=timeout)
         if r.status_code >= 400:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
         return r.json() if r.text.strip() else {}
@@ -105,7 +136,7 @@ class HostAgent:
 
     def appium_ready(self):
         try:
-            r = requests.get(self.appium_url + "/status", timeout=3)
+            r = self.http.get(self.appium_url + "/status", timeout=3)
             data = r.json()
             value = data.get("value") or data
             return bool(value.get("ready", True))
@@ -133,6 +164,7 @@ class HostAgent:
             "ui2_server": UI2_SERVER in packages and UI2_TEST in packages,
             "apps": apps,
             "ime": "AppiumIME",
+            "adb_serial": self.serial,
             "log": f"Host 检查：adb={'ok' if online else 'down'} / "
                    f"packages={len(packages)}",
         }
@@ -140,7 +172,7 @@ class HostAgent:
             return self.api("POST",
                             f"/devices/{self.device_id}/environment/check", env)
         except Exception as exc:  # noqa: BLE001
-            print(f"[env] 上报失败：{exc}", flush=True)
+            self.log(f"[env] 上报失败：{exc}")
             return env
 
     def repair(self):
@@ -158,12 +190,11 @@ class HostAgent:
             ):
                 path = os.path.join(self.apk_dir, apk)
                 if pkg not in packages and os.path.isfile(path):
-                    print(f"[repair] 安装 {name}: {path}", flush=True)
+                    self.log(f"[repair] 安装 {name}: {path}")
                     run(["adb", "-s", self.serial, "install", "-r", "-g", path],
                         timeout=120)
         if not self.appium_ready():
-            print("[repair] Appium 未运行；请先启动 appium 或使用 --start-appium",
-                  flush=True)
+            self.log("[repair] Appium 未运行；请先启动 appium 或使用 --start-appium")
         return self.check_environment()
 
     # ---- Appium 执行 ----
@@ -185,6 +216,9 @@ class HostAgent:
         # 荣耀安装器会拦截 Appium 自动补装 Settings/Ui2；测试机已手工装好，
         # 只跳过安装，保留设备初始化以便 Appium 启动 UiAutomator2 Server。
         options.set_capability("appium:skipServerInstallation", True)
+        # 豆包等 App 会先进入启动页/上次会话，launcher alias 不会保持前台；
+        # 不限制等待具体 Activity，否则 Session 会报 never started。
+        options.set_capability("appium:appWaitActivity", "*")
         options.set_capability("appium:androidInstallTimeout", 300000)
         return webdriver.Remote(self.appium_url, options=options)
 
@@ -267,9 +301,43 @@ class HostAgent:
             pass
         return value
 
+    @staticmethod
+    def _link_matches_platform(platform: str, url: str) -> bool:
+        try:
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:  # noqa: BLE001
+            return False
+        domains = {
+            "deepseek": ("deepseek.com",),
+            "doubao": ("doubao.com",),
+            "kimi": ("kimi.com", "moonshot.cn"),
+            "qwen": ("qianwen.com", "qianwen.my.cn", "tongyi.aliyun.com"),
+            "yuanbao": ("yuanbao.tencent.com", "yb.tencent.com"),
+        }.get(platform, ())
+        return any(host == d or host.endswith("." + d) for d in domains)
+
+    def grab_share_link(self, platform: str, attempts: int = 4) -> str:
+        """从剪贴板取分享链接，并校验域名属于当前平台，避免拿到上一条链接。"""
+        for _ in range(max(1, attempts)):
+            time.sleep(1.0)
+            url = (self.read_clipboard() or "").strip()
+            if not url.startswith("http"):
+                continue
+            if self._link_matches_platform(platform, url):
+                return url
+            try:
+                host = urlparse(url).hostname or ""
+            except Exception:  # noqa: BLE001
+                host = ""
+            self.log(f"[job] 剪贴板链接平台不匹配：{host}")
+        return ""
+
     def type_query(self, query, package):
         """adb 启动/点击 + Appium 只做 mobile:type。"""
         w, h = self.screen_size()
+        # 扫码后自动执行：先把屏幕唤醒并收起锁屏，避免息屏导致输入失败。
+        self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        self.adb("shell", "wm", "dismiss-keyguard")
         self.adb("shell", "am", "force-stop",
                  "io.appium.uiautomator2.server")
         self.adb("shell", "am", "force-stop",
@@ -300,17 +368,46 @@ class HostAgent:
                      "io.appium.uiautomator2.server")
             self.adb("shell", "am", "force-stop",
                      "io.appium.uiautomator2.server.test")
+            self.adb("shell", "am", "force-stop",
+                     "io.appium.uiautomator2.server")
+            self.adb("shell", "am", "force-stop",
+                     "io.appium.uiautomator2.server.test")
 
     def send_to_helper(self, job_id, platform, url):
+        safe_url = (url or "").replace("'", "%27")
         remote = (
             "am start -W -n com.answerbit.helper/.HelperActivity "
             "-a android.intent.action.SEND -t text/plain "
-            f"--es android.intent.extra.TEXT '{url}' "
+            f"--es android.intent.extra.TEXT '{safe_url}' "
             f"--es job_id '{job_id}' --es platform_code '{platform}'"
         )
         code, out = self.adb("shell", remote, timeout=30)
         if code != 0:
             raise RuntimeError(f"Helper ACTION_SEND 失败: {out[-300:]}")
+
+    def capture_clipboard(self, job_id, platform):
+        """让 Helper 读取剪贴板并回传当前分享链接。"""
+        run(["adb", "-s", self.serial, "shell", "am", "start", "-W",
+             "-n", "com.answerbit.helper/.HelperActivity",
+             "-a", "com.answerbit.helper.action.CAPTURE",
+             "--es", "job_id", job_id,
+             "--es", "platform_code", platform,
+             "--es", "source", "clipboard"], timeout=30)
+
+    def share_status(self):
+        """读取当前分享的批次汇总，用于判断 Helper 是否已回传。"""
+        if not self.share_token:
+            return {}, {}
+        try:
+            url = (f"{self.server}/api/collect-share/"
+                   f"{self.share_token}/android/status")
+            r = self.http.get(url, timeout=10)
+            data = r.json() if r.text.strip() else {}
+            summary = (data.get("batch") or {}).get("summary") or {}
+            current = data.get("current_job") or {}
+            return summary, current
+        except Exception:  # noqa: BLE001
+            return {}, {}
 
     def execute_deepseek_adb(self, cmd):
         """DeepSeek 真机流程：避免 Ui2 在 Compose 页面 dump 挂死。"""
@@ -354,7 +451,7 @@ class HostAgent:
             if not url.startswith("http"):
                 raise RuntimeError("分享链接复制失败（剪贴板无 URL）")
             self.send_to_helper(job_id, platform, url)
-            print(f"[job] {job_id} 已回传分享链接", flush=True)
+            self.log(f"[job] {job_id} 已回传分享链接")
         except Exception as exc:  # noqa: BLE001
             try:
                 self.api("POST", f"/jobs/{job_id}/state", {
@@ -399,43 +496,136 @@ class HostAgent:
                 continue
         return None
 
+    @staticmethod
+    def _share_markers(package):
+        """各平台回答操作栏的分享入口文案，避免点中顶部工具栏的“分享”。"""
+        if package == "com.aliyun.tongyi":
+            return ("分享回答",)
+        if package == "com.tencent.hunyuan.app.chat":
+            return ("分享与模型的对话",)
+        return ("分享", "Share")
+
+    def _find_share(self, driver, package):
+        from appium.webdriver.common.appiumby import AppiumBy
+        for text in self._share_markers(package):
+            for selector in (
+                f'new UiSelector().descriptionContains("{text}")',
+                f'new UiSelector().textContains("{text}")',
+            ):
+                try:
+                    els = driver.find_elements(
+                        AppiumBy.ANDROID_UIAUTOMATOR, selector)
+                except Exception:  # noqa: BLE001
+                    continue
+                visible = [e for e in els if e.is_displayed()]
+                if visible:
+                    # 回答操作栏在页面靠下，取最后一个匹配，避免顶部工具栏。
+                    return visible[-1]
+        return None
+
+    def _dismiss_blockers(self, driver, package):
+        """关闭启动后的更新/功能弹窗，避免挡住输入框。"""
+        from appium.webdriver.common.appiumby import AppiumBy
+        # 元宝更新弹窗：右上/底部的 skip ImageView 没有文字。
+        if package == "com.tencent.hunyuan.app.chat":
+            try:
+                el = driver.find_element(
+                    AppiumBy.ANDROID_UIAUTOMATOR,
+                    'new UiSelector().resourceIdMatches(".*skip.*")')
+                if el.is_displayed():
+                    self._tap(driver, el)
+                    time.sleep(1)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        # Kimi 等功能引导弹窗：文字按钮“知道了/跳过/稍后再说”。
+        for text in ("知道了", "跳过", "稍后再说", "以后再说", "暂不更新"):
+            el = self._find_clickable(driver, [text])
+            if el:
+                self._tap(driver, el)
+                time.sleep(1)
+                return
+
+    def _scroll_to_answer_bottom(self, driver, package):
+        """把最新回答滚到底，让底部操作栏里的分享按钮进入视口。"""
+        if package == "com.tencent.hunyuan.app.chat":
+            jump = self._find_clickable(driver, ["滚动到底部", "回到底部"])
+            if jump:
+                self._tap(driver, jump)
+                time.sleep(0.8)
+                return
+        w, h = self.screen_size()
+        driver.swipe(w // 2, int(h * 0.75), w // 2, int(h * 0.25), 300)
+        time.sleep(0.4)
+
     def execute_command(self, cmd):
         """通用流程；平台控件差异需按真机校准。"""
         job_id = cmd["job_id"]
         platform = cmd["platform_code"]
         query = cmd["query_str"]
         package = cmd.get("app_package") or PLATFORM_PACKAGES.get(platform, "")
-        timeout = int(cmd.get("timeout") or 180)
+        # 长回答（尤其元宝/千问）180 秒可能还没生成完，至少留 300 秒。
+        timeout = max(int(cmd.get("timeout") or 180), 300)
         if not package:
             raise RuntimeError(f"未配置平台 App 包名：{platform}")
         if platform == "deepseek":
             return self.execute_deepseek_adb(cmd)
         self.api("POST", f"/jobs/{job_id}/state",
                  {"device_id": self.device_id, "state": "running"})
+        # 从干净首页开始，避免上次会话/弹窗影响输入框和分享入口。
+        self.adb("shell", "am", "force-stop", package)
+        # UiAutomator2 instrumentation 长时间运行会偶发崩溃；每轮先停掉，
+        # 让 Appium 重新拉起一个干净的 instrumentation。
+        self.adb("shell", "am", "force-stop", "io.appium.uiautomator2.server")
+        self.adb("shell", "am", "force-stop", "io.appium.uiautomator2.server.test")
+        time.sleep(1)
         driver = self._driver(package)
         try:
             driver.activate_app(package)
-            time.sleep(2)
+            time.sleep(3)
             from appium.webdriver.common.appiumby import AppiumBy
+            self._dismiss_blockers(driver, package)
+            time.sleep(1)
+            self._dismiss_blockers(driver, package)
             inputs = driver.find_elements(AppiumBy.CLASS_NAME,
                                           "android.widget.EditText")
             if not inputs:
+                # 千问首页是自定义输入区，在底部约 92% 高度；88% 会点到工具条。
                 # DeepSeek 首页是 Compose 输入区，聚焦后才出现 EditText。
                 size = driver.get_window_size()
+                tap_ratio = 0.92 if package == "com.aliyun.tongyi" else 0.88
                 driver.tap([(size["width"] // 2,
-                             int(size["height"] * 0.88))])
-                time.sleep(1)
+                             int(size["height"] * tap_ratio))])
+                time.sleep(1.2)
                 inputs = driver.find_elements(AppiumBy.CLASS_NAME,
                                               "android.widget.EditText")
+            if not inputs:
+                hint = self._find_clickable(
+                    driver, ["发消息或按住说话", "尽管问", "发消息"])
+                if hint:
+                    self._tap(driver, hint)
+                    time.sleep(1.2)
+                    inputs = driver.find_elements(
+                        AppiumBy.CLASS_NAME, "android.widget.EditText")
             if not inputs:
                 raise RuntimeError("找不到输入框")
             box = inputs[-1]
             self._tap(driver, box)
+            time.sleep(0.5)
+            # 元宝/千问点开输入框后会重建控件，原元素会 stale，必须重新取。
+            again = driver.find_elements(AppiumBy.CLASS_NAME,
+                                         "android.widget.EditText")
+            if again:
+                box = again[-1]
             try:
                 box.clear()
             except Exception:  # noqa: BLE001
                 pass
-            stop_markers = ("停止生成", "停止回答", "停止输出",
+            again = driver.find_elements(AppiumBy.CLASS_NAME,
+                                         "android.widget.EditText")
+            if again:
+                box = again[-1]
+            stop_markers = ("停止生成", "停止回答", "停止输出", "停止",
                             "Stop generating", "Stop")
 
             def _share_elements():
@@ -459,7 +649,11 @@ class HostAgent:
                 if send:
                     self._tap(driver, send)
                 else:
-                    driver.press_keycode(66)  # 兜底：回车发送
+                    # Kimi / 千问 / 元宝的发送键常是图标按钮，没有“发送”文字；
+                    # 手机端回车通常只是换行，不能当发送用，直接点右下角图标。
+                    size = driver.get_window_size()
+                    driver.tap([(int(size["width"] * 0.89),
+                                 int(size["height"] * 0.94))])
 
             deadline = time.time() + timeout
             stable = 0
@@ -492,37 +686,102 @@ class HostAgent:
             else:
                 # Compose 页面 driver.page_source 会卡死；改用控件探测：
                 # “停止”消失且“分享”出现，连续两次即认为回答结束。
+                saw_stop = False
+                wait_started = time.time()
+                last_scroll = 0.0
                 while time.time() < deadline:
                     time.sleep(2)
                     stop = self._find_clickable(driver, list(stop_markers))
-                    share_now = self._find_clickable(driver, ["分享", "Share"])
+                    if stop:
+                        saw_stop = True
+                    share_now = self._find_share(driver, package)
                     if share_now and not stop:
                         stable += 1
                         if stable >= 2:
                             break
+                    elif (not stop
+                          and (saw_stop or time.time() - wait_started > 15)
+                          and time.time() - last_scroll > 6):
+                        # 分享入口通常在回答底部操作栏；每次只滚一下，
+                        # 避免连续上下拉但一直找不到按钮。
+                        self._scroll_to_answer_bottom(driver, package)
+                        last_scroll = time.time()
+                        share_now = self._find_share(driver, package)
+                        if share_now:
+                            stable += 1
+                            if stable >= 2:
+                                break
+                        else:
+                            stable = 0
                     else:
                         stable = 0
-                share = self._find_clickable(driver, ["分享", "Share"])
+                share = self._find_share(driver, package)
+                if not share:
+                    for _ in range(2):
+                        self._scroll_to_answer_bottom(driver, package)
+                    share = self._find_share(driver, package)
+                if not share:
+                    menu = self._find_clickable(driver, ["更多", "More"])
+                    if menu:
+                        self._tap(driver, menu)
+                        time.sleep(1)
+                        share = self._find_share(driver, package)
                 if not share:
                     raise RuntimeError("回答结束但找不到分享按钮")
+            before_summary = self.share_status()[0] if self.share_token else {}
+            before_count = (int(before_summary.get("success", 0)) +
+                            int(before_summary.get("failed", 0)))
             self._tap(driver, share)
             time.sleep(1.5)
-            copy = self._find_clickable(driver, ["复制链接", "Copy link", "复制"])
+            # 只认「复制链接」，不能用裸「复制」，否则会点到回答正文的复制。
+            copy = self._find_clickable(driver, ["复制链接", "Copy link"])
             helper = self._find_clickable(driver, ["AnswerBit Helper"])
+            ratios = {
+                "com.moonshot.kimichat": (0.968, 0.959),
+                "com.aliyun.tongyi": (0.313, 0.862),
+                "com.tencent.hunyuan.app.chat": (0.306, 0.948),
+            }
             if helper:
                 self._tap(driver, helper)
-            elif copy:
-                self._tap(driver, copy)
-                # 剪贴板已有链接：让 Helper 读取并回传
-                run(["adb", "-s", self.serial, "shell", "am", "start", "-W",
-                     "-n", "com.answerbit.helper/.HelperActivity",
-                     "-a", "com.answerbit.helper.action.CAPTURE",
-                     "--es", "job_id", job_id,
-                     "--es", "platform_code", platform,
-                     "--es", "source", "clipboard"], timeout=30)
             else:
-                raise RuntimeError("分享面板没有 Helper/复制链接")
-            print(f"[job] {job_id} 已触发分享，等待 Helper 回传", flush=True)
+                size = driver.get_window_size()
+                if copy:
+                    self._tap(driver, copy)
+                elif package in ratios:
+                    ratio = ratios[package]
+                    driver.tap([(int(size["width"] * ratio[0]),
+                                 int(size["height"] * ratio[1]))])
+                else:
+                    raise RuntimeError("分享面板没有复制链接")
+                # Agent 自己读剪贴板并校验平台，再 ACTION_SEND 给 Helper；
+                # 不再让 Helper 读一个可能是上一条分享的剪贴板。
+                url = self.grab_share_link(platform)
+                if not url and package in ratios:
+                    ratio = ratios[package]
+                    driver.tap([(int(size["width"] * ratio[0]),
+                                 int(size["height"] * ratio[1]))])
+                    url = self.grab_share_link(platform)
+                if not url:
+                    raise RuntimeError("未取到有效分享链接（剪贴板无匹配 URL）")
+                self.send_to_helper(job_id, platform, url)
+            self.log(f"[job] {job_id} 已触发分享，等待 Helper 回传")
+            if self.share_token:
+                # Helper 可能因为剪贴板还是上一条链接而不回传；最多等 120 秒，
+                # 超时就把它标记失败，避免任务永远停在 running、整批卡住。
+                deadline = time.time() + 120
+                while time.time() < deadline:
+                    time.sleep(3)
+                    summary, current = self.share_status()
+                    count = (int(summary.get("success", 0)) +
+                             int(summary.get("failed", 0)))
+                    if count > before_count:
+                        break
+                    if current.get("job_id") == job_id and current.get(
+                            "state") in ("done", "failed"):
+                        break
+                else:
+                    raise RuntimeError(
+                        "分享已触发但 Helper 120 秒未回传（剪贴板可能不匹配）")
         except Exception as exc:  # noqa: BLE001
             try:
                 self.api("POST", f"/jobs/{job_id}/state", {
@@ -538,32 +797,40 @@ class HostAgent:
 
     # ---- 主循环 ----
     def run_forever(self):
-        print(f"[host] server={self.server} device={self.device_id} "
-              f"serial={self.serial} execute={self.execute}", flush=True)
-        while True:
+        self.log(f"[host] server={self.server} device={self.device_id} "
+                 f"serial={self.serial} execute={self.execute}")
+        while not self.stop_event.is_set():
             try:
                 env = self.check_environment()
-                print(f"[env] {env.get('status')} {env.get('reason', '')}",
-                      flush=True)
+                self.log(f"[env] {env.get('status')} {env.get('reason', '')}")
                 data = self.api(
                     "GET", f"/devices/{self.device_id}/host-commands")
                 for cmd in data.get("commands") or []:
-                    print(f"[job] 收到启动指令 {cmd['job_id']} "
-                          f"{cmd['platform_code']} {cmd['query_str'][:40]}",
-                          flush=True)
+                    self.log(f"[job] 收到启动指令 {cmd['job_id']} "
+                             f"{cmd['platform_code']} {cmd['query_str'][:40]}")
                     if not self.execute:
-                        print("[job] check-only：未操作手机；加 --execute 执行",
-                              flush=True)
+                        self.log("[job] check-only：未操作手机；加 --execute 执行")
                         continue
                     try:
                         self.execute_command(cmd)
                     except Exception as exc:  # noqa: BLE001
-                        print(f"[job] 执行失败：{exc}", flush=True)
+                        self.log(f"[job] 执行失败：{exc}")
+                        # 通用平台失败必须回写 failed，否则 job 会一直停在
+                        # running，阻塞后续自动开始。
+                        try:
+                            self.api("POST", f"/jobs/{cmd['job_id']}/state", {
+                                "device_id": self.device_id,
+                                "state": "failed",
+                                "error_code": "host_error",
+                                "error_message": str(exc)[:400],
+                            })
+                        except Exception as api_exc:  # noqa: BLE001
+                            self.log(f"[job] 状态上报失败：{api_exc}")
             except KeyboardInterrupt:
                 return
             except Exception as exc:  # noqa: BLE001
-                print(f"[host] 循环异常：{exc}", flush=True)
-            time.sleep(self.interval)
+                self.log(f"[host] 循环异常：{exc}")
+            self.stop_event.wait(self.interval)
 
 
 def main() -> int:
@@ -574,6 +841,8 @@ def main() -> int:
     ap.add_argument("--token", default=os.getenv("ANSWERBIT_DEVICE_TOKEN", ""))
     ap.add_argument("--host-token", default=os.getenv("ANSWERBIT_HOST_TOKEN", ""),
                     help="Host 专用令牌（abht_）；优先于 --token")
+    ap.add_argument("--share-token", default=os.getenv("ANSWERBIT_SHARE_TOKEN", ""),
+                    help="采集分享 token（一键采集，与桌面小组件同一凭据）")
     ap.add_argument("--serial", default=os.getenv("ANSWERBIT_ADB_SERIAL", ""))
     ap.add_argument("--appium", default="http://127.0.0.1:4723")
     ap.add_argument("--apk-dir", default="", help="Appium Settings/Ui2 APK 目录")
@@ -582,9 +851,9 @@ def main() -> int:
     ap.add_argument("--interval", type=int, default=3)
     args = ap.parse_args()
     if not (args.server and args.device_id and args.serial
-            and (args.host_token or args.token)):
+            and (args.host_token or args.token or args.share_token)):
         ap.error("必须提供 --server / --device-id / --serial，"
-                 "以及 --host-token 或 --token")
+                 "以及 --share-token、--host-token 或 --token")
     HostAgent(args).run_forever()
     return 0
 

@@ -38,14 +38,10 @@ class MainActivity : Activity() {
     private lateinit var queue: FailureQueue
     private lateinit var statusText: TextView
     private lateinit var resultText: TextView
-    private lateinit var queueText: TextView
     private lateinit var taskQuery: TextView
     private lateinit var taskPlatform: TextView
     private lateinit var taskProgress: TextView
     private lateinit var envStatus: TextView
-    private lateinit var startButton: Button
-    private lateinit var getTaskButton: Button
-    private lateinit var checkEnvButton: Button
     private lateinit var scanButton: Button
     private val REQ_SCAN = 1001
     private var currentAssignment: Assignment? = null
@@ -79,34 +75,18 @@ class MainActivity : Activity() {
 
         statusText = findViewById(R.id.statusText)
         resultText = findViewById(R.id.resultText)
-        queueText = findViewById(R.id.queueText)
         taskQuery = findViewById(R.id.taskQuery)
         taskPlatform = findViewById(R.id.taskPlatform)
         taskProgress = findViewById(R.id.taskProgress)
         envStatus = findViewById(R.id.envStatus)
-        startButton = findViewById(R.id.startButton)
-        getTaskButton = findViewById(R.id.getTaskButton)
-        checkEnvButton = findViewById(R.id.checkEnvButton)
         scanButton = findViewById(R.id.scanButton)
         findViewById<TextView>(R.id.versionText).text = runCatching {
             getString(R.string.version_label) + " " +
                 packageManager.getPackageInfo(packageName, 0).versionName
         }.getOrDefault(getString(R.string.version_label))
 
-        findViewById<Button>(R.id.captureButton).setOnClickListener {
-            preparationForManualCapture()
-            maybeRunPending()
-        }
-        findViewById<Button>(R.id.retryButton).setOnClickListener {
-            retryQueue(manual = true)
-        }
-        getTaskButton.setOnClickListener { refreshTask(manual = true) }
-        checkEnvButton.setOnClickListener { checkEnvironment() }
         scanButton.setOnClickListener { startQrScan() }
-        startButton.setOnClickListener { startCollection() }
-        startButton.isEnabled = false
 
-        updateQueueLabel()
         handleIntent(intent)
     }
 
@@ -158,14 +138,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        updateQueueLabel()
         if (config.hasToken() && config.deviceId.isNotBlank() &&
             config.serverBaseUrl.isNotBlank() &&
             foregroundHeartbeatGate.shouldSend(System.currentTimeMillis())
         ) {
             heartbeatAsync("foreground")
         }
-        if (pendingAction == null) retryQueue(manual = false)
+        if (pendingAction == null) retryQueue()
         if (config.hasToken()) {
             handler.removeCallbacks(pollRunnable)
             handler.postDelayed(pollRunnable, 800)
@@ -337,14 +316,6 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun preparationForManualCapture() {
-        pendingJobId = ""
-        pendingPlatform = ""
-        pendingSource = "clipboard"
-        pendingExtraText = null
-        preparePending(ACTION_CAPTURE)
-    }
-
     private fun preparePending(action: String) {
         pendingAction = action
         showStatus("等待前台焦点…")
@@ -505,7 +476,6 @@ class MainActivity : Activity() {
                 showResult("E_NETWORK\n已加入本地重试队列")
             } finally {
                 heartbeatAsync("capture")
-                runOnUiThread { updateQueueLabel() }
             }
         }.start()
     }
@@ -532,14 +502,13 @@ class MainActivity : Activity() {
                 lastError = error.take(200),
             )
         )
-        runOnUiThread { updateQueueLabel() }
     }
 
-    private fun retryQueue(manual: Boolean) {
+    private fun retryQueue() {
         if (retrying) return
         if (config.deviceToken.isBlank()) return
         val candidates = queue.list().filter {
-            manual || it.attempts < FailureQueue.MAX_AUTO_ATTEMPTS
+            it.attempts < FailureQueue.MAX_AUTO_ATTEMPTS
         }
         if (candidates.isEmpty()) return
         retrying = true
@@ -599,7 +568,6 @@ class MainActivity : Activity() {
             }
             retrying = false
             runOnUiThread {
-                updateQueueLabel()
                 val left = queue.count()
                 showStatus(
                     if (left > 0) "重试结束，仍有 ${left} 条待重试" else "重试完成"
@@ -609,7 +577,7 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------
-    // 一键化任务 / 环境 / 开始采集
+    // 一键化任务（任务由桌面端 Host Agent 启动，手机端只展示/扫码）
     // ------------------------------------------------------------------
     private fun refreshTask(manual: Boolean) {
         if (config.deviceToken.isBlank() || config.deviceId.isBlank()) {
@@ -635,131 +603,42 @@ class MainActivity : Activity() {
     }
 
     private fun updateTaskUi(data: AssignmentsResult, pick: Assignment?, manual: Boolean) {
-        taskQuery.text = pick?.queryStr?.takeIf { it.isNotBlank() } ?: "当前无采集任务"
-        taskPlatform.text = if (pick != null)
-            "平台：${pick.platformName}（${pick.platformCode}）" else ""
-        taskProgress.text = "批次进度：${data.completed} / ${data.total}"
-        envStatus.text = when {
-            data.envStatus.isBlank() -> "环境：待检查"
-            data.ready -> "环境：${data.envStatus}"
-            else -> "环境：${data.envStatus} · ${data.envReason}"
-        }
-        startButton.isEnabled = data.ready && pick != null && pick.status == "ready"
-        startButton.text = when (pick?.status) {
-            "start_requested" -> "已请求开始…"
-            "running" -> "采集中…"
-            "done" -> "已完成"
-            "failed" -> "失败，请重新获取"
-            else -> "开始采集"
+        if (data.finished) {
+            // 批次没有待执行任务：明确显示结束和成功/失败/跳过条数，
+            // 不再让业务看到一直停在 READY。
+            val counts = "成功 ${data.success} · 失败 ${data.failed}" +
+                (if (data.skipped > 0) " · 跳过 ${data.skipped}" else "")
+            taskQuery.text = "本批次采集已结束"
+            taskPlatform.text = counts
+            taskProgress.text = "批次进度：${data.completed} / ${data.total}"
+            envStatus.text = "状态：已结束 · 共 ${data.summaryTotal} 条"
+            showStatus("采集已结束：$counts")
+        } else {
+            taskQuery.text = pick?.queryStr?.takeIf { it.isNotBlank() } ?: "当前无采集任务"
+            taskPlatform.text = if (pick != null)
+                "平台：${pick.platformName}（${pick.platformCode}）" else ""
+            taskProgress.text = "批次进度：${data.completed} / ${data.total}"
+            envStatus.text = when {
+                data.envStatus.isBlank() -> "环境：待检查"
+                data.ready -> "环境：${data.envStatus}"
+                else -> "环境：${data.envStatus} · ${data.envReason}"
+            }
         }
         if (manual) {
-            showStatus(if (pick == null) "当前无采集任务" else "已获取任务")
-            showResult(
-                if (pick == null) "当前无采集任务"
+            showStatus(
+                if (data.finished) "采集已结束"
+                else if (pick == null) "当前无采集任务"
+                else "已获取任务"
+            )
+            val summaryText = "本批次采集已结束\n成功：${data.success}\n失败：${data.failed}\n" +
+                "跳过：${data.skipped}\n共：${data.summaryTotal} 条"
+            val taskText = if (pick == null) "当前无采集任务"
                 else "任务：${pick.queryStr}\n平台：${pick.platformName}\n" +
                     "状态：${pick.status}\n环境：${data.envStatus}\n" +
                     "批次：${data.completed}/${data.total}"
-            )
+            showResult(if (data.finished) summaryText else taskText)
         }
     }
-
-    private fun checkEnvironment() {
-        if (config.deviceToken.isBlank() || config.deviceId.isBlank()) {
-            showStatus("请先扫码绑定设备")
-            return
-        }
-        showStatus("检查环境中…")
-        Thread {
-            try {
-                val payload = JSONObject().apply {
-                    batteryPercent()?.let { put("battery", it) }
-                    put("screen_on", isScreenOn())
-                    put("apps", installedApps())
-                    put("phone_network", hasNetwork())
-                    put("phone_android_version", Build.VERSION.RELEASE)
-                    put("phone_timezone", TimeZone.getDefault().id)
-                    put("phone_storage_free_mb", freeStorageMb())
-                    put("helper_version", HelperConfig.HELPER_VERSION)
-                    put("log", "Helper 环境检查：${Build.MANUFACTURER} ${Build.MODEL} / " +
-                        "Android ${Build.VERSION.RELEASE}")
-                }
-                val env = api.checkEnvironment(payload)
-                runOnUiThread {
-                    envStatus.text = if (env.ready) "环境：${env.status}"
-                    else "环境：${env.status} · ${env.reason}"
-                    showStatus("环境检查：${env.status}")
-                    val lines = (env.logs.takeLast(6) + env.reason)
-                        .filter { it.isNotBlank() }
-                    showResult("环境：${env.status}\n" + lines.joinToString("\n"))
-                    refreshTask(manual = false)
-                }
-            } catch (exc: ApiException) {
-                runOnUiThread { showResult("E_ENV_${exc.code}\n${exc.body.take(200)}") }
-            } catch (_: IOException) {
-                runOnUiThread { showResult("E_ENV_NETWORK") }
-            }
-        }.start()
-    }
-
-    private fun startCollection() {
-        val assignment = currentAssignment
-        if (assignment == null) {
-            showStatus("请先获取采集任务")
-            return
-        }
-        startButton.isEnabled = false
-        showStatus("已请求开始，等待 Host/Appium…")
-        Thread {
-            try {
-                val state = api.startJob(assignment.jobId)
-                runOnUiThread {
-                    taskPlatform.text = "平台：${assignment.platformName} · $state"
-                    showResult(
-                        "OK start_requested\njob=${assignment.jobId}\n" +
-                            "等待 Windows Host 自动执行"
-                    )
-                    pollJobStatus(assignment.jobId, 0)
-                }
-            } catch (exc: ApiException) {
-                runOnUiThread {
-                    showResult("E_START_${exc.code}\n${exc.body.take(200)}")
-                    startButton.isEnabled = true
-                }
-            } catch (_: IOException) {
-                runOnUiThread {
-                    showResult("E_START_NETWORK")
-                    startButton.isEnabled = true
-                }
-            }
-        }.start()
-    }
-
-    private fun pollJobStatus(jobId: String, count: Int) {
-        if (count > 60) return
-        handler.postDelayed({
-            Thread {
-                try {
-                    val status = api.getJobStatus(jobId)
-                    val state = status.optString("state", "")
-                    val error = status.optString("error_message", "")
-                    runOnUiThread {
-                        showStatus("任务状态：$state")
-                        if (state == "running" || state == "start_requested") {
-                            taskPlatform.text =
-                                "${currentAssignment?.platformName ?: ""} · $state"
-                            pollJobStatus(jobId, count + 1)
-                        } else {
-                            showResult("任务结束：$state\n$error")
-                            refreshTask(manual = false)
-                        }
-                    }
-                } catch (_: Exception) {
-                    handler.postDelayed({ pollJobStatus(jobId, count + 1) }, 3000)
-                }
-            }.start()
-        }, 2000)
-    }
-
     private fun isScreenOn(): Boolean =
         getSystemService(PowerManager::class.java).isInteractive
 
@@ -835,10 +714,6 @@ class MainActivity : Activity() {
         val manager = getSystemService(BatteryManager::class.java)
         val value = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
         return if (value in 0..100) value else null
-    }
-
-    private fun updateQueueLabel() {
-        queueText.text = getString(R.string.queue_label, queue.count())
     }
 
     private fun showStatus(message: String) {

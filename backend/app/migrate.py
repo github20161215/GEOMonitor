@@ -44,6 +44,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("product_cards", "owner_admin_id", "INT DEFAULT 0"),
     ("product_cards", "owner_admin_name", "VARCHAR(64) DEFAULT ''"),
     ("product_cards", "updated_at", "DATETIME NULL"),
+    # product_card_answers：每次出现时的商品卡快照（按天保留价格/图片等）
+    ("product_card_answers", "snapshot", "JSON NULL"),
     # articles：内容管理页新状态体系（2026-10-27 三入口改造）
     ("articles", "article_state", "VARCHAR(32) DEFAULT 'draft'"),
     ("articles", "origin", "VARCHAR(20) DEFAULT 'local'"),

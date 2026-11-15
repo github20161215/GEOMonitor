@@ -1091,6 +1091,15 @@ async function renderAssignStats(body) {
         <span style="color:#b45309">待分配 <b>${s.remaining}</b></span>
         <span style="color:#94a3b8">${s.done_batches}/${s.batches} 批</span>
       </div>
+      ${s.farm_summary && s.farm_summary.total ? `<div style="display:flex;gap:14px;font-size:12.5px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+        <span style="color:#64748b">安卓任务</span>
+        <span style="color:#059669">成功 <b>${s.farm_summary.success}</b></span>
+        <span style="color:#dc2626">失败 <b>${s.farm_summary.failed}</b></span>
+        ${s.farm_summary.skipped ? `<span style="color:#b45309">跳过 <b>${s.farm_summary.skipped}</b></span>` : ""}
+        <span style="color:#2563eb">待执行 <b>${s.farm_summary.pending}</b></span>
+        ${s.farm_summary.finished ? '<span class="tag green">已结束</span>' : '<span class="tag blue">进行中</span>'}
+        <span style="color:#94a3b8">共 ${s.farm_summary.total} 条</span>
+      </div>` : ""}
       <div style="display:flex;gap:8px">
         <button class="btn" style="padding:4px 12px;font-size:12px" onclick="copyAssignUrl('${esc(s.token)}')">复制链接</button>
         <button class="btn" style="padding:4px 12px;font-size:12px" onclick="delAssignShare('${s.id}')">删除</button>
@@ -2741,7 +2750,7 @@ function previewRecord(id) {
     <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
       <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>
       <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
-      ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
+      ${x.url ? `<div style="word-break:break-all;margin-top:3px">${safeCitationLink(x.url, { style: "color:#2563eb" })}</div>` : ""}
     </div>`).join("") || '<div style="font-size:12px;color:#94a3b8">无引用信源</div>';
   const platName = ({ doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
     kimi: "Kimi", manus: "Manus", chatgpt: "ChatGPT", gemini: "Gemini" }[r.platform_code] || r.platform_code);
@@ -2786,7 +2795,7 @@ function previewRecord(id) {
             : '<span style="font-size:11px;color:#a78bfa;text-align:center;line-height:1.5">缩略图占位<br>待采集</span>'}
         </div>
         <div style="flex:1;min-width:0">
-          <div style="word-break:break-all;font-size:12px;color:#475569;margin-bottom:8px"><a href="${esc(r.share_url)}" target="_blank" rel="noopener" style="color:#7c3aed">${esc(r.share_url)}</a></div>
+          <div style="word-break:break-all;font-size:12px;color:#475569;margin-bottom:8px">${safeCitationLink(r.share_url, { style: "color:#7c3aed" })}</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             <button class="btn" style="padding:3px 10px;font-size:12px" onclick="copyShareThumb('${esc(thumb).replace(/'/g, "&#39;")}')">复制缩略图</button>
             <button class="btn" style="padding:3px 10px;font-size:12px" onclick="toggleThumbInput('${r.id}')">手动填图</button>
@@ -2875,73 +2884,395 @@ function previewRecord(id) {
   document.body.appendChild(mask);
 }
 
+/* 分享页抓下来的正文常夹带分享页 UI 文案和断成多行的引用角标：
+   只在 AI 详情展示时清理，数据库原文不动。 */
+function normalizeSharedAnswer(text, query) {
+  const norm = s => String(s || "").replace(/\s+/g, "")
+    .replace(/[？?！!。.，,、；;：:/／]/g, "");
+  const querySegs = String(query || "").split(/[\/\n；;]+/).map(norm).filter(Boolean);
+  const qAll = norm(query);
+  const isQueryLine = s => {
+    const n = norm(s);
+    if (!n) return false;
+    if (qAll && n === qAll) return true;
+    if (querySegs.length <= 1) return false;
+    return querySegs.every(q => q && n.includes(q))
+      && Math.abs(n.length - qAll.length) <= 12;
+  };
+
+  let lines = String(text || "").replace(/\r\n/g, "\n").split("\n")
+    .map(x => x.replace(/<REF>[\s\S]*?<\/REF>/gi, "").replace(/\s+$/, ""));
+  /* 找到提问行：丢掉它和它前面的分享页头部/侧栏导航（千问/豆包/Kimi 通用） */
+  const qi = lines.findIndex(x => isQueryLine(x));
+  if (qi >= 0) lines = lines.slice(qi + 1);
+
+  /* 豆包/平台搜索结果卡片：开头连续出现 # 话题时，跳到真正的结论段。
+     只认 # 话题行，不能把正文里的 “1.” “2.” 编号步骤当成社媒卡片。 */
+  const hashIdxs = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    /* 只认社媒话题标签 #双十一；Markdown 标题 # 标题 / ## 标题 不算 */
+    const stripped = t.replace(/^#{1,6}\s+/, "");
+    const isMdHeading = /^#{1,6}\s+/.test(t) && !stripped.includes("#");
+    if (t.includes("#") && !isMdHeading) hashIdxs.push(i);
+  }
+  if (hashIdxs.length >= 3) {
+    const last = hashIdxs[hashIdxs.length - 1];
+    if (last < lines.length * 0.75) {
+      let start = last + 1;
+      while (start < lines.length) {
+        const t = lines[start].trim();
+        if (!t || /^\d+\.$/.test(t)
+            || (t.length <= 24 && !/[。！？；，、,.!?;:：]$/.test(t))) {
+          start++;
+          continue;
+        }
+        break;
+      }
+      if (start < lines.length) lines = lines.slice(start);
+    }
+  }
+
+  /* 电商商品卡：价格/促销标签，以及紧挨着它们的孤立数字 */
+  const cardRe = /^(¥|券后价|已售[\d.]+万?\+?|官方正品|运费险|\d+天无理由退货|好评率\d+%|查看更多商品|展开更多)$/;
+  lines = lines.filter((s, i) => {
+    const t = s.trim();
+    if (!t || !/^\d+(\.\d+)?$/.test(t)) return true;
+    return ![lines[i - 1], lines[i - 2], lines[i + 1], lines[i + 2]]
+      .some(x => x && cardRe.test(x.trim()));
+  });
+
+  const exactNoise = new Set([
+    "下载APP", "打开APP", "APP内打开", "新建会话", "我的 Kimi", "插件",
+    "定时任务", "灵感库", "PPT", "3D Make", "新建项目", "登录以同步历史会话",
+    "获取应用程序", "关于我们", "Language", "帮助", "表格", "展开更多",
+    "查看更多商品", "继续聊", "分享",
+  ]);
+  const noiseRe = /^(Ctrl|K|\d+\.|内容由\s*AI\s*生成.*|本对话(由|来自).*AI.*|该对话来自分享.*|来自分享的对话|搜索到\s*\d+\s*个网页|找到\s*\d+\s*个网页|\d+\s*个网页|和\s*.{1,40}\s*继续聊|继续向.{1,20}提问|共?用时.*|这个问题我需要花点时间来处理。?|搜索\s*\d+\s*个关键词.*|已完成分析.*|参考\s*\d+\s*篇资料|\d+篇来源|©.*|京ICP备.*|京B2-.*|京公网安备.*|AI\s*生成可能有误.*注意核实|已售[\d.]+万?\+?|好评率\d+%|豆包补贴.*|这是我帮你留意到的惊喜补贴.*|券共减.*|.*\s-\s*(淘宝|天猫|京东|抖音|拼多多)|.*促销价格、.*品牌.*)$/;
+  lines = lines.filter(s => {
+    const t = s.trim();
+    if (!t) return true;
+    if (isQueryLine(t)) return false;
+    if (exactNoise.has(t)) return false;
+    if (noiseRe.test(t)) return false;
+    if (cardRe.test(t)) return false;
+    if (!/^(淘宝|天猫|京东|抖音)?店铺[:：]/.test(t)
+        && /^.{1,24}(官方旗舰店|专卖店)$/.test(t)) return false;
+    if (/^[A-Z0-9&+._-]{6,}$/.test(t) && !/[a-z]/.test(t)) return false;
+    if (/^\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/.test(t)) return false;
+    if (/^\d{4}\/\d{1,2}\/\d{1,2}$/.test(t)) return false;
+    return true;
+  });
+
+  /* 千问分享页尾部相关视频：出现多条 mm:ss 时长时，从第一条截断 */
+  const durIdxs = lines.map((s, i) => /^\d{1,2}:\d{2}$/.test(s.trim()) ? i : -1)
+    .filter(i => i >= 0);
+  if (durIdxs.length >= 2 && durIdxs[0] > lines.length * 0.4) {
+    lines = lines.slice(0, durIdxs[0]);
+  }
+
+  /* 分享页尾部 UI：相关推荐/功能菜单/追问按钮，从第一个标记截断 */
+  const tailStart = Math.floor(lines.length * 0.55);
+  let tailCut = -1;
+  for (let i = tailStart; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (/^(源|下载.*(电脑版|APP).*|打开APP|快速回答|AI\s*生图|深度研究|数据分析|金融理财|个人计划|旅游计划|饮食助手|工具)$/.test(t)) {
+      tailCut = i;
+      break;
+    }
+  }
+  if (tailCut < 0) {
+    const qs = [];
+    for (let i = tailStart; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (/^(请|能否|如何|为什么|什么|哪些|怎么|要不要).{0,40}[？?]$/.test(t)) qs.push(i);
+    }
+    if (qs.length >= 2) tailCut = qs[0];
+  }
+  if (tailCut > 0) lines = lines.slice(0, tailCut);
+
+  /* 引用角标：上一行以 "-" 结尾，后面跟着来源名 / "-" / 数字；
+     合并成正文末尾的 [[s:来源]][[编号]] 标记。 */
+  const merged = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i];
+    if (!t || t === "-") { merged.push(""); continue; }
+    if (/-$/.test(t)) {
+      const base = t.replace(/\s*-$/, "");
+      let j = i + 1;
+      const refs = [], sources = [];
+      while (j < lines.length) {
+        const s = lines[j];
+        if (!s) break;
+        if (s === "-") { j++; continue; }
+        if (/^\d{1,3}$/.test(s)) { refs.push(s); j++; continue; }
+        if (s.length <= 24 && !/[。！？；，、,.!?;:：]$/.test(s)) {
+          sources.push(s); j++; continue;
+        }
+        break;
+      }
+      if (base && (refs.length || sources.length)) {
+        let mark = base;
+        if (sources.length) mark += `[[s:${sources[0]}]]`;
+        if (refs.length) mark += refs.map(n => `[[${n}]]`).join("");
+        merged.push(mark);
+        i = j - 1;
+        continue;
+      }
+    }
+    merged.push(t);
+  }
+
+  /* 表格：连续含 tab 的行转成 markdown 表格（千问/豆包分享页常见） */
+  const tabled = [];
+  const cellsOf = s => s.split("\t").map(x => x.trim().replace(/\|/g, "｜"));
+  for (let i = 0; i < merged.length;) {
+    if (cellsOf(merged[i]).length >= 2) {
+      let j = i;
+      const rows = [];
+      while (j < merged.length && cellsOf(merged[j]).length >= 2) {
+        rows.push(cellsOf(merged[j]));
+        j++;
+      }
+      if (rows.length >= 2) {
+        const cols = Math.max(...rows.map(r => r.length));
+        const pad = r => {
+          const c = r.slice();
+          while (c.length < cols) c.push("");
+          return c;
+        };
+        const dedup = [];
+        for (const r of rows) {
+          const key = pad(r).join("\u0001");
+          if (!dedup.length || key !== pad(dedup[dedup.length - 1]).join("\u0001")) {
+            dedup.push(r);
+          }
+        }
+        tabled.push("| " + pad(dedup[0]).join(" | ") + " |");
+        tabled.push("| " + pad(dedup[0]).map(() => "---").join(" | ") + " |");
+        for (const r of dedup.slice(1)) {
+          tabled.push("| " + pad(r).join(" | ") + " |");
+        }
+        i = j;
+        continue;
+      }
+    }
+    tabled.push(merged[i]);
+    i++;
+  }
+
+  /* 独立圆点（元宝/部分 Kimi）→ 下一行列表项 */
+  const bullets = [];
+  for (let i = 0; i < tabled.length; i++) {
+    const t = tabled[i].trim();
+    if (t === "•" || t === "·") {
+      let j = i + 1;
+      while (j < tabled.length && !tabled[j].trim()) j++;
+      if (j < tabled.length && !/^[•·]$/.test(tabled[j].trim())) {
+        bullets.push("- " + tabled[j].trim());
+        i = j;
+        continue;
+      }
+      continue;
+    }
+    bullets.push(tabled[i]);
+  }
+
+  /* 小标题：中文序号开头；或短行、无句末标点，且位于空行/标题/表格之后 */
+  const out = [];
+  let prevHeading = false;
+  const ecommerce = bullets.some(s =>
+    /^((淘宝|天猫|京东|抖音)?店铺|价格|配置)[:：]|券后价|官方旗舰店/.test(s.trim()));
+  for (let i = 0; i < bullets.length; i++) {
+    const t = bullets[i].trim();
+    if (!t) { out.push(""); prevHeading = false; continue; }
+    const cn = /^[一二三四五六七八九十]+、/.test(t);
+    const numbered = /^\d+[）)]\s*\S+/.test(t) && t.length <= 28
+      && /[一-龥]/.test(t);
+    const shortZh = t.length <= 12
+      && !/[A-Za-z0-9]/.test(t)
+      && !/[。！？；，、,.!?;:：]$/.test(t)
+      && !/^[-*+•]\s?/.test(t)
+      && !/^\|/.test(t)
+      && !/^https?:/.test(t);
+    const prevBlank = i === 0 || !bullets[i - 1].trim();
+    const afterTable = i > 0 && /^\|/.test(bullets[i - 1].trim());
+    const isHeading = cn || numbered || (shortZh && (prevBlank || afterTable));
+    /* 商品卡标题用加粗，不要变成 Markdown 有序列表（否则每张卡都显示“1.”）：
+       电商答案里的编号标题，或下一行紧跟店铺/价格的产品名。 */
+    const nextLine = (bullets[i + 1] || "").trim();
+    const cardTitle = !isHeading && t.length <= 45
+      && !/[。！？；]$/.test(t)
+      && !/^\|/.test(t)
+      && !/^\[\[/.test(t)
+      && !/^https?:/.test(t)
+      && !/^\*\*/.test(t)
+      && ((ecommerce && /^\d+[.、)]\s+/.test(t))
+          || /^((淘宝|天猫|京东|抖音)?店铺|价格)[:：]/.test(nextLine));
+    if (cardTitle) {
+      out.push(`**${t}**`);
+      prevHeading = false;
+      continue;
+    }
+    const labelLine = t.replace(/^((淘宝|天猫|京东|抖音)?店铺|价格|配置|销量)[:：]/, "**$1：**");
+    out.push(isHeading ? `## ${t}` : labelLine);
+    prevHeading = isHeading;
+  }
+  const result = out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  const original = String(text || "").trim();
+  /* 安全兜底：清理后只剩不到 35% 且原文没有商品卡/社媒特征时，
+     宁可保留原文，也不能把正常回答误删。 */
+  if (!result) return original;
+  if (result.length < original.length * 0.35
+      && !/(^|\n)\s*#{1,6}\s|\S+#\S|店铺[:：]|价格[:：]|券后价|已售/.test(original)) {
+    return original;
+  }
+  return result;
+}
+
+function renderAnswerForDisplay(text, query, inlineCite) {
+  const md = normalizeSharedAnswer(text, query);
+  const srcSpan = inlineCite
+    ? '<span style="display:inline-block;font-size:10.5px;line-height:1.4;padding:1px 6px;border-radius:999px;background:#f1f5f9;color:#64748b;margin:0 2px;vertical-align:1px">$1</span>'
+    : '<span class="ad-cite-src">$1</span>';
+  const refSpan = inlineCite
+    ? '<span style="display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;border-radius:5px;background:#eff6ff;color:#2563eb;font-size:10px;font-weight:600;margin:0 2px;vertical-align:1px">$1</span>'
+    : '<span class="ad-inline-cite">$1</span>';
+  return mdToHtml(md)
+    .replace(/\[\[s:([^\]]+)\]\]/g, srcSpan)
+    .replace(/\[\[(\d{1,3})\]\]/g, refSpan);
+}
+
 function openAnswerDetail(id) {
   const r = (state.records || []).find(y => y.id === id);
   if (!r) { toast("记录不存在", false); return; }
   const citeRows = (r.citations || []).map((x, i) => {
     return `
-    <div style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;font-size:12px;line-height:1.7">
-      <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>
-      <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
-      ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
+    <div class="ad-cite">
+      <div class="ad-cite-top">
+        <span class="ad-cite-idx">${i + 1}</span>
+        <b class="ad-cite-title" title="${esc(x.title || x.domain || "信源")}">${esc(x.title || x.domain || "信源")}</b>
+        <span class="ad-tag ${x.is_own ? "own" : ""}">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
+      </div>
+      ${x.url ? safeCitationLink(x.url, { className: "ad-cite-url" }) : ""}
     </div>`;
-  }).join("") || '<div style="font-size:12px;color:#94a3b8">无引用信源</div>';
+  }).join("") || '<div class="ad-empty">无引用信源</div>';
   const platName = ({ doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
     kimi: "Kimi", manus: "Manus", chatgpt: "ChatGPT", gemini: "Gemini" }[r.platform_code] || r.platform_code);
   const platColor = ({ doubao: "#3d5afe", qwen: "#7c5cf7", deepseek: "#1e6fff", yuanbao: "#0052d9",
     kimi: "#0f766e", manus: "#e11d48", chatgpt: "#10a37f", gemini: "#d97706" }[r.platform_code] || "#475569");
-  const meta = [
-    `平台：${platName}`,
-    `提及：${recordMentionValue(r)}`,
-    `品牌排名：${recordRankValue(r) > 0 ? `TOP ${recordRankValue(r)}` : "—"}`,
-    `采集时间：${r.collected_at?.slice(0, 10) || "-"}`,
-  ].filter(Boolean).join(" · ");
+  const metaPills = [
+    `<span class="ad-pill"><b>平台</b>${esc(platName)}</span>`,
+    `<span class="ad-pill"><b>提及</b>${esc(recordMentionValue(r))}</span>`,
+    `<span class="ad-pill"><b>品牌排名</b>${recordRankValue(r) > 0 ? `TOP ${recordRankValue(r)}` : "—"}</span>`,
+    `<span class="ad-pill"><b>采集时间</b>${esc((r.collected_at || "").slice(0, 16).replace("T", " ") || "-")}</span>`,
+  ].join("");
   const stub = stubAnswerInfo(r);
   const stubBanner = stub ? `
-        <div style="max-width:94%;margin:0 0 12px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;border-radius:10px;padding:10px 14px;font-size:12px;line-height:1.8">
+        <div class="ad-warn">
           <b>⚠️ ${stub.truncated ? "采集截断，待补采" : "疑似抓取不完整"}</b>：正文只有 ${stub.len} 字（去掉搜索引导行后净内容 ${stub.core} 字）${stub.truncated ? "，采集器未确认生成完成就返回了当前内容" : "，很可能只抓到了「搜索引导文案」——采集时 AI 还在思考/搜索阶段就被判定完成落库"}。该记录不计入「当天已成功」，重新连接分享会自动补采；也可<b>删除该记录后重新补采</b>。
         </div>` : "";
   const mask = document.createElement("div");
   Object.assign(mask.style, {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
+    backdropFilter: "blur(2px)",
     zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
   });
   mask.innerHTML = `
-    <div style="width:920px;max-width:96vw;background:#f0f2f5;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:14px 16px;max-height:92vh;display:flex;flex-direction:column">
-      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-shrink:0">
-        <span style="font-size:12px;color:#64748b">${meta}</span>
-        <span style="flex:1"></span>
-        <button class="btn primary" id="adShot" style="padding:4px 12px;font-size:12px" title="把回答排版成一张长图，可放大查看或右键另存">📷 生成对话截图</button>
-        <button class="btn" id="adClose" style="padding:4px 12px;font-size:12px">关闭</button>
-      </div>
-      <div style="overflow:auto;padding:6px 8px 12px">
-        <style>
-          .artPrev h2,.artPrev h3,.artPrev h4,.artPrev h5 { margin:14px 0 8px; line-height:1.4; }
-          .artPrev h2 { font-size:16px; } .artPrev h3 { font-size:15px; } .artPrev h4,.artPrev h5 { font-size:14px; }
-          .artPrev p { margin:8px 0; } .artPrev ul,.artPrev ol { margin:8px 0; padding-left:22px; }
-          .artPrev li { margin:4px 0; } .artPrev blockquote {
-            margin:10px 0; padding:8px 12px; border-left:3px solid #c7d2fe; background:#f5f7ff;
-            color:#475569; border-radius:0 8px 8px 0; }
-          .artPrev code { background:#eef2f7; padding:1px 5px; border-radius:4px; font-size:12.5px; }
-          .artPrev a { color:#2563eb; } .artPrev hr { border:0; border-top:1px solid #e2e8f0; margin:14px 0; }
-          .artPrev table { border-collapse:collapse; margin:12px 0; width:100%; }
-          .artPrev th,.artPrev td { border:1px solid #e2e8f0; padding:7px 10px; font-size:12.5px; line-height:1.7; text-align:left; vertical-align:top; }
-          .artPrev th { background:#f8fafc; font-weight:700; }
-          .artPrev tr:nth-child(even) td { background:#fbfcfe; }
-        </style>
-        <div style="display:flex;justify-content:flex-end;margin:4px 0 18px">
-          <div style="max-width:78%;background:linear-gradient(135deg,#4f6ef7,#7c5cf7);color:#fff;padding:10px 16px;border-radius:14px 14px 4px 14px;font-size:14px;line-height:1.7;box-shadow:0 2px 8px rgba(79,110,247,.28);word-break:break-word">${esc(r.query_str)}</div>
+    <style>
+      .ad-modal { width:920px; max-width:96vw; max-height:92vh; display:flex; flex-direction:column; padding:16px 18px; border-radius:18px; border:1px solid rgba(226,232,240,.95); background:linear-gradient(180deg,#f8fafc 0%,#eef2f7 100%); box-shadow:0 24px 70px rgba(15,23,42,.28); font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif; color:#1e293b; }
+      .ad-head { display:flex; align-items:center; gap:12px; flex-shrink:0; padding:2px 2px 12px; min-width:0; }
+      .ad-head-left { display:flex; align-items:center; gap:10px; min-width:0; }
+      .ad-logo { width:34px; height:34px; border-radius:10px; color:#fff; display:flex; align-items:center; justify-content:center; font-size:13px; font-weight:700; flex-shrink:0; box-shadow:0 2px 8px rgba(15,23,42,.16); }
+      .ad-title { font-size:14px; font-weight:700; line-height:1.3; }
+      .ad-sub { font-size:11px; color:#94a3b8; margin-top:2px; }
+      .ad-actions { margin-left:auto; display:flex; gap:8px; flex-shrink:0; }
+      .ad-btn { border:1px solid #e2e8f0; background:#fff; color:#475569; border-radius:10px; padding:6px 14px; font-size:12px; cursor:pointer; font-weight:500; transition:.15s; }
+      .ad-btn:hover { border-color:#cbd5e1; background:#f8fafc; }
+      .ad-btn.primary { background:linear-gradient(135deg,#2563eb,#7c3aed); border-color:transparent; color:#fff; font-weight:600; box-shadow:0 3px 10px rgba(79,110,247,.28); }
+      .ad-btn.primary:hover { filter:brightness(1.04); }
+      .ad-btn.primary:disabled { opacity:.6; cursor:not-allowed; }
+      .ad-meta { display:flex; flex-wrap:wrap; gap:6px; flex-shrink:0; margin:0 2px 12px; }
+      .ad-pill { display:inline-flex; align-items:center; gap:5px; font-size:11px; line-height:1; padding:6px 10px; border-radius:999px; background:#fff; border:1px solid #e2e8f0; color:#64748b; white-space:nowrap; }
+      .ad-pill b { font-weight:600; color:#1e293b; }
+      .ad-body { overflow:auto; padding:2px 3px 8px; flex:1; min-height:0; }
+      .ad-body::-webkit-scrollbar { width:6px; }
+      .ad-body::-webkit-scrollbar-thumb { background:#cbd5e1; border-radius:6px; }
+      .ad-qcard { display:flex; gap:10px; align-items:flex-start; background:#fff; border:1px solid #e2e8f0; border-radius:14px; padding:13px 15px; box-shadow:0 1px 3px rgba(15,23,42,.05); margin-bottom:12px; }
+      .ad-qbadge { width:22px; height:22px; border-radius:7px; background:#eff6ff; color:#2563eb; font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; flex-shrink:0; margin-top:1px; }
+      .ad-qtext { flex:1; min-width:0; font-size:13.5px; line-height:1.7; color:#1e293b; word-break:break-word; }
+      .ad-warn { background:#fffbeb; border:1px solid #fcd34d; color:#92400e; border-radius:12px; padding:10px 14px; font-size:12px; line-height:1.8; margin:0 0 12px; }
+      .ad-warn b { color:#b45309; }
+      .ad-answer-head { display:flex; align-items:center; gap:8px; margin:2px 2px 8px; }
+      .ad-plat { font-size:11px; font-weight:600; padding:4px 10px; border-radius:999px; border:1px solid; background:#fff; white-space:nowrap; }
+      .ad-answer-label { font-size:12px; color:#64748b; }
+      .ad-answer-len { font-size:11px; color:#94a3b8; margin-left:auto; }
+      .ad-answer { background:#fff; border:1px solid #e2e8f0; border-radius:14px; box-shadow:0 1px 3px rgba(15,23,42,.05); padding:16px 18px; margin-bottom:16px; }
+      .ad-answer.ad-answer-bad { border-color:#fca5a5; box-shadow:0 0 0 2px #fef2f2; }
+      .ad-answer .artPrev { max-height:52vh; overflow:auto; font-size:13.5px; line-height:1.85; color:#1e293b; }
+      .ad-answer .artPrev::-webkit-scrollbar { width:6px; }
+      .ad-answer .artPrev::-webkit-scrollbar-thumb { background:#e2e8f0; border-radius:6px; }
+      .ad-answer .artPrev h3 { font-size:14.5px; font-weight:700; color:#1e293b; margin:18px 0 8px; padding-left:9px; border-left:3px solid #bfdbfe; line-height:1.5; }
+      .ad-answer .artPrev p { margin:9px 0; }
+      .ad-answer .artPrev ul, .ad-answer .artPrev ol { margin:9px 0; padding-left:22px; }
+      .ad-answer .artPrev li { margin:4px 0; }
+      .ad-inline-cite { display:inline-flex; align-items:center; justify-content:center; min-width:16px; height:16px; padding:0 4px; border-radius:5px; background:#eff6ff; color:#2563eb; font-size:10px; font-weight:600; margin:0 2px; vertical-align:1px; }
+      .ad-cite-src { display:inline-block; font-size:10.5px; line-height:1.4; padding:1px 6px; border-radius:999px; background:#f1f5f9; color:#64748b; margin:0 2px; vertical-align:1px; }
+      .ad-sec-title { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; margin:4px 2px 10px; }
+      .ad-count { font-size:11px; font-weight:600; color:#2563eb; background:#eff6ff; border:1px solid #dbeafe; border-radius:999px; padding:2px 8px; }
+      .ad-cites { display:flex; flex-direction:column; gap:8px; }
+      .ad-cite { background:#fff; border:1px solid #e2e8f0; border-radius:12px; padding:10px 12px; font-size:12px; line-height:1.7; transition:border-color .15s; }
+      .ad-cite:hover { border-color:#c7d2fe; }
+      .ad-cite-top { display:flex; align-items:center; gap:7px; min-width:0; }
+      .ad-cite-idx { width:18px; height:18px; border-radius:6px; background:#f1f5f9; color:#64748b; font-size:10.5px; font-weight:700; display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; }
+      .ad-cite-title { flex:1; min-width:0; font-size:12.5px; color:#1e293b; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      .ad-tag { font-size:10.5px; padding:2px 8px; border-radius:999px; background:#f1f5f9; color:#64748b; white-space:nowrap; flex-shrink:0; }
+      .ad-tag.own { background:#ecfdf5; color:#059669; }
+      .ad-cite-url { display:block; margin-top:5px; color:#2563eb; word-break:break-all; text-decoration:none; font-size:11.5px; }
+      .ad-cite-url:hover { text-decoration:underline; }
+      .ad-empty { font-size:12px; color:#94a3b8; background:#fff; border:1px dashed #cbd5e1; border-radius:12px; padding:14px; text-align:center; }
+      .artPrev h2,.artPrev h3,.artPrev h4,.artPrev h5 { margin:14px 0 8px; line-height:1.4; }
+      .artPrev h2 { font-size:16px; } .artPrev h3 { font-size:15px; } .artPrev h4,.artPrev h5 { font-size:14px; }
+      .artPrev p { margin:8px 0; } .artPrev ul,.artPrev ol { margin:8px 0; padding-left:22px; }
+      .artPrev li { margin:4px 0; } .artPrev blockquote { margin:10px 0; padding:8px 12px; border-left:3px solid #c7d2fe; background:#f5f7ff; color:#475569; border-radius:0 8px 8px 0; }
+      .artPrev code { background:#eef2f7; padding:1px 5px; border-radius:4px; font-size:12.5px; }
+      .artPrev a { color:#2563eb; } .artPrev hr { border:0; border-top:1px solid #e2e8f0; margin:14px 0; }
+      .artPrev table { border-collapse:collapse; margin:12px 0; width:100%; }
+      .artPrev th,.artPrev td { border:1px solid #e2e8f0; padding:7px 10px; font-size:12.5px; line-height:1.7; text-align:left; vertical-align:top; }
+      .artPrev th { background:#f8fafc; font-weight:700; }
+      .artPrev tr:nth-child(even) td { background:#fbfcfe; }
+    </style>
+    <div class="ad-modal">
+      <div class="ad-head">
+        <div class="ad-head-left">
+          <span class="ad-logo" style="background:${platColor}">${esc(platName.slice(0, 2))}</span>
+          <div>
+            <div class="ad-title">AI 回答详情</div>
+            <div class="ad-sub">${esc(platName)} · ${esc((r.collected_at || "").slice(0, 16).replace("T", " ") || "-")}</div>
+          </div>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;margin:2px 0 6px 4px">
-          <span style="width:28px;height:28px;border-radius:9px;background:${platColor};color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;flex-shrink:0;box-shadow:0 2px 6px ${platColor}55">${esc(platName.slice(0, 2))}</span>
-          <span style="font-size:14px;font-weight:700;color:${platColor}">${esc(platName)}</span>
+        <div class="ad-actions">
+          <button class="ad-btn primary" id="adShot" title="把回答排版成一张长图，可放大查看或右键另存">📷 生成对话截图</button>
+          <button class="ad-btn" id="adClose">关闭</button>
+        </div>
+      </div>
+      <div class="ad-meta">${metaPills}</div>
+      <div class="ad-body">
+        <div class="ad-qcard">
+          <span class="ad-qbadge">问</span>
+          <div class="ad-qtext">${esc(r.query_str)}</div>
         </div>
         ${stubBanner}
-        <div style="max-width:94%;background:#fff;border-radius:4px 14px 14px 14px;box-shadow:0 1px 6px rgba(15,23,42,.08);overflow:hidden;${stub ? "border:2px solid #fca5a5" : ""}">
-          <div class="artPrev" style="padding:14px 18px;font-size:13.5px;line-height:1.85;color:#1e293b;max-height:52vh;overflow:auto">${r.answer_text ? mdToHtml(r.answer_text) : '<span style="color:#94a3b8">无回答正文</span>'}</div>
+        <div class="ad-answer-head">
+          <span class="ad-plat" style="color:${platColor};border-color:${platColor}33;background:${platColor}0f">${esc(platName)}</span>
+          <span class="ad-answer-label">AI 回答</span>
+          <span class="ad-answer-len">${(r.answer_text || "").trim().length} 字</span>
         </div>
-        <div style="font-size:13px;font-weight:700;margin:20px 0 8px 2px">引用信源（${(r.citations || []).length}）</div>
-        <div style="max-width:94%">${citeRows}</div>
+        <div class="ad-answer${stub ? " ad-answer-bad" : ""}">
+          <div class="artPrev">${r.answer_text ? renderAnswerForDisplay(r.answer_text, r.query_str) : '<span style="color:#94a3b8">无回答正文</span>'}</div>
+        </div>
+        <div class="ad-sec-title">引用信源 <span class="ad-count">${(r.citations || []).length}</span></div>
+        <div class="ad-cites">${citeRows}</div>
       </div>
     </div>`;
   mask.addEventListener("click", e => { if (e.target === mask) mask.remove(); });
@@ -2953,7 +3284,7 @@ function openAnswerDetail(id) {
     shotBtn.disabled = true;
     shotBtn.textContent = "生成中…（约几秒）";
     try {
-      const d = await adminApi(`/records/${r.id}/answer-shot`, { method: "POST", body: JSON.stringify({ html: mdToHtml(r.answer_text), query: r.query_str, platform_label: platName }) });
+      const d = await adminApi(`/records/${r.id}/answer-shot`, { method: "POST", body: JSON.stringify({ html: renderAnswerForDisplay(r.answer_text, r.query_str, true), query: r.query_str, platform_label: platName }) });
       toast("对话截图已生成");
       openImgLightbox(shotSrc(d.url));
     } catch (e) {
@@ -3278,7 +3609,7 @@ function openCitationsModal(id) {
       <b>${i + 1}. ${esc(x.title || x.domain || "信源")}</b>
       <span class="tag ${x.is_own ? "green" : ""}" style="margin-left:6px">${x.is_own ? "自有域名" : esc(x.domain || "")}</span>
       <span style="color:#64748b;margin-left:6px">采集日期：${esc(collected)}</span>
-      ${x.url ? `<div style="word-break:break-all;margin-top:3px"><a href="${esc(x.url)}" target="_blank" rel="noopener" style="color:#2563eb">${esc(x.url)}</a></div>` : ""}
+      ${x.url ? `<div style="word-break:break-all;margin-top:3px">${safeCitationLink(x.url, { style: "color:#2563eb" })}</div>` : ""}
     </div>`;
   const renderList = () => {
     const start = (page - 1) * PAGE;
@@ -3498,7 +3829,7 @@ async function renderArticles() {
           <span class="code" title="稿件 ID（MCP / 接口定位用），点击复制" style="cursor:pointer" onclick="event.stopPropagation();copyArticleId('${a.id}')">ID：${esc(a.id)}</span>
           <span title="生成时间" style="white-space:nowrap">生成：${esc((a.created_at || "").replace("T", " ").slice(0, 19))}</span>
           <span title="最近修改时间" style="white-space:nowrap">修改：${esc((a.updated_at || "").replace("T", " ").slice(0, 19))}</span>
-          ${a.publish_url ? `<a class="code" href="${esc(a.publish_url)}" target="_blank" rel="noopener" title="点击打开追踪链接" onclick="event.stopPropagation()" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none">${esc(a.publish_url)}</a>
+          ${a.publish_url ? `${safeCitationLink(a.publish_url, { className: "code", title: "点击打开追踪链接", style: "max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none" })}
           <a href="javascript:void(0)" title="复制链接" data-u="${esc(a.publish_url)}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>` : ""}
           ${tr.link_count ? `<span title="最近检测：${esc(tr.last_checked_at || "未检测")}">监控 ${tr.ok_count}/${tr.link_count} 可达 · ${tr.mention_count} 命中品牌</span>` : ""}
           <span style="flex-basis:100%;height:0;overflow:hidden"></span><span style="flex:1"></span>
@@ -3600,7 +3931,7 @@ async function openArticleLinksModal(articleId) {
         return `<div style="border:1px solid #eef2f7;border-radius:10px;padding:10px 12px;margin-bottom:8px">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <span class="tag blue" style="cursor:default">${esc(l.platform_name || "未知平台")}</span>
-            <a class="code" href="${esc(l.url)}" target="_blank" rel="noopener" title="点击打开" onclick="event.stopPropagation()" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none">${esc(l.url)}</a>
+            ${safeCitationLink(l.url, { className: "code", title: "点击打开", style: "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none" })}
             <span class="tag ${sm[1]}">${sm[0]}</span>
             ${l.brand_mention ? '<span class="tag green" style="cursor:default">命中品牌名</span>' : ""}
           </div>
@@ -3695,13 +4026,48 @@ async function copyRichHtml(html, plain) {
 
 /* 轻量 Markdown → HTML（文章预览/复制用）：标题、引用（连续行合并）、有序/无序列表、
    分割线、加粗/斜体/行内代码/链接；其余按段落。不引入外部库。 */
+/* 平台正文/引用链接属于不可信内容：只允许 http/https，
+   javascript:/data:/vbscript:/file: 等协议一律降级为纯文本。 */
+function safeUrl(url) {
+  const s = String(url || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s, window.location.origin);
+    return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+/* 信源链接唯一渲染入口：只有 http/https 生成可点击 <a>；javascript:/data:/vbscript:/file:
+   等协议一律降级为纯文本 <span>，绝不允许进入 href。 */
+function safeCitationLink(url, opts) {
+  const o = opts || {};
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  const href = safeUrl(raw);
+  const cls = o.className ? ` class="${esc(o.className)}"` : "";
+  const style = o.style ? ` style="${esc(o.style)}"` : "";
+  const title = o.title ? ` title="${esc(o.title)}"` : "";
+  const text = esc(o.text != null ? String(o.text) : raw);
+  return href
+    ? `<a${cls} href="${esc(href)}" target="_blank" rel="noopener"${title}${style}>${text}</a>`
+    : `<span${cls}${title}${style}>${text}</span>`;
+}
+
 function mdToHtml(src) {
   const escHtml = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const inline = s => escHtml(s)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
     .replace(/\*([^*\n]+)\*/g, "<i>$1</i>")
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, text, url) => {
+      const href = safeUrl(url);
+      if (!href) return text;
+      // url 已经过 escHtml，&/< /> 已转义；这里只需补引号转义，避免截断 href。
+      const attr = href.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      return `<a href="${attr}" target="_blank" rel="noopener">${text}</a>`;
+    });
   const lines = String(src || "").replace(/\r\n/g, "\n").split("\n");
   const out = [];
   let list = null, bq = null;   // list: "ul"|"ol"|null；bq: 引用块行缓冲
@@ -5307,11 +5673,38 @@ function safeCardUrl(v) {
   }
 }
 
+const PC_PLATFORM_NAMES = {
+  doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
+  kimi: "Kimi", wenxin: "文心一言", chatgpt: "ChatGPT", gemini: "Gemini",
+  perplexity: "Perplexity", claude: "Claude",
+};
+
+function pcPlatTag(code) {
+  const key = String(code || "").toLowerCase();
+  const name = PC_PLATFORM_NAMES[key] || code || "—";
+  const color = ({ doubao: "#3d5afe", qwen: "#7c5cf7", deepseek: "#0d9488",
+    yuanbao: "#0052d9", kimi: "#b45309", chatgpt: "#15803d", gemini: "#d97706" }[key] || "#475569");
+  return `<span class="tag" title="${esc(code || "")}" style="background:${color}14;color:${color};border:1px solid ${color}40;font-weight:600">${esc(name)}</span>`;
+}
+
 let _productCardsCache = [];
 
 async function renderProducts() {
-  const d = await api(`/api/product-cards?brand_id=${BRAND_ID}`);
+  /* 商品卡与回答记录同口径：默认今天，可按预设区间/自定义起止日期查看。 */
+  const f = state.pcFilters ||
+    (state.pcFilters = { range: "today", ..._recRangeOf("today") });
+  const sortMode = state.pcSort || "exposure";
+  const d = await api(`/api/product-cards?brand_id=${BRAND_ID}` +
+    (f.start ? `&start=${encodeURIComponent(f.start)}` : "") +
+    (f.end ? `&end=${encodeURIComponent(f.end)}` : ""));
+  const rangeLabel = f.range === ""
+    ? "全部时间"
+    : `${f.start || "最早"} ~ ${f.end || "今天"}`;
   _productCardsCache = d.list || [];
+  if (sortMode === "recent") {
+    const seen = (x) => String(x.last_seen_at || x.updated_at || x.created_at || "");
+    _productCardsCache.sort((a, b) => seen(b).localeCompare(seen(a)));
+  }
   const thumb = (x) => x.image_url
     ? `<img src="${esc(x.image_url)}" alt="" style="width:38px;height:38px;border-radius:8px;object-fit:cover;border:1px solid #eceef2;background:#f7f8fa" onerror="this.style.visibility='hidden'">`
     : `<span style="display:inline-block;width:38px;height:38px;border-radius:8px;background:#f2f4f7"></span>`;
@@ -5321,12 +5714,21 @@ async function renderProducts() {
       ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;text-decoration:none">查看商品</a>`
       : "—";
   };
+  /* 采集时间：商品卡是快照，页面必须标出这份数据是哪天采到的。 */
+  const fmtSeen = (v) => {
+    if (!v) return "—";
+    return String(v).replace("T", " ").slice(0, 16);
+  };
+  const cardSeen = (x) => x.last_seen_at || x.updated_at || x.created_at;
+  const latestSeen = (d.list || [])
+    .map(cardSeen).filter(Boolean).sort().slice(-1)[0];
   const rows = d.list.map(x => [
     `<div style="display:flex;gap:10px;align-items:center">${thumb(x)}
       <div style="min-width:0">
         <div style="font-weight:600;line-height:1.35">${esc(x.product_name)}</div>
         <div style="color:#98a2b3;font-size:11.5px">${x.pid ? "商品ID " + esc(x.pid) : ""}${x.sku_id ? " · SKU " + esc(x.sku_id) : ""}</div>
       </div></div>`,
+    pcPlatTag(x.platform_code),
     `${esc(x.shop_name) || "—"}
      <div style="color:#98a2b3;font-size:11.5px">
        ${x.shop_label ? `<span class="tag green" style="margin-right:4px">${esc(x.shop_label)}</span>` : ""}
@@ -5336,6 +5738,8 @@ async function renderProducts() {
     `${esc(x.sales_text) || "—"}`,
     `${esc(x.promo_tags) || "—"}${x.coupon_text ? `<div style="color:#e8590c;font-size:11.5px">${esc(x.coupon_text)}</div>` : ""}`,
     cardLink(x),
+    `<div>${fmtSeen(cardSeen(x))}</div>
+     <div style="color:#98a2b3;font-size:11.5px">首次 ${fmtSeen(x.first_seen_at || x.created_at)}</div>`,
     x.card_type === "own" ? '<span class="tag green">本品牌</span>' : '<span class="tag amber">竞品</span>',
     x.exposure_count,
     rowBtn("原始数据", `showCardRaw('${esc(x.id).replace(/'/g, "&#39;")}')`) +
@@ -5344,12 +5748,17 @@ async function renderProducts() {
   ]);
   const s = d.summary || {};
   const ents = d.products || [];
+  if (sortMode === "recent") {
+    ents.sort((a, b) => String(b.last_seen_at || "")
+      .localeCompare(String(a.last_seen_at || "")));
+  }
   const entRows = ents.map(p => [
     `<div style="display:flex;gap:10px;align-items:center">${thumb(p)}
       <div style="min-width:0">
         <div style="font-weight:600;line-height:1.35">${esc(p.name)}</div>
         <div style="color:#98a2b3;font-size:11.5px">${p.pid ? "商品ID " + esc(p.pid) : "未带商品ID"}</div>
       </div></div>`,
+    pcPlatTag(p.platform),
     `${esc(p.brand_name) || "—"}`,
     p.price ? `<b>¥${fmtNum(p.price)}</b>${p.price_label ? `<div style="color:#f59f00;font-size:11.5px">${esc(p.price_label)}</div>` : ""}` : "—",
     p.shops && p.shops.length
@@ -5357,10 +5766,43 @@ async function renderProducts() {
       : "—",
     `${esc(p.sales_text) || "—"}`,
     `${p.exposure} <span style="color:#98a2b3;font-size:11.5px">( ${p.card_count} 张卡)</span>`,
+    `<div>${fmtSeen(p.last_seen_at)}</div>
+     <div style="color:#98a2b3;font-size:11.5px">首次 ${fmtSeen(p.first_seen_at)}</div>`,
     p.card_type === "own" ? '<span class="tag green">本品牌</span>' : '<span class="tag amber">竞品</span>',
   ]);
   document.getElementById("app").innerHTML = `
     ${viewHead("商品 GEO", "提问 → 商品卡 → 商品 → 店铺的曝光链路", rowBtn("＋ 新增商品卡", "addCard()", "primary"))}
+    <div class="card" style="margin-bottom:16px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span style="font-size:12px;color:#64748b">采集日期</span>
+        <select onchange="onPcFilter('range', this.value)" title="按采集时间筛选；商品卡归入对应采集日"
+          style="border:1px solid #e2e8f0;border-radius:9px;padding:7px 10px;font-size:13px;background:#fff;color:#1e293b">
+          <option value="today" ${f.range === "today" ? "selected" : ""}>今天</option>
+          <option value="week" ${f.range === "week" ? "selected" : ""}>本周</option>
+          <option value="month" ${f.range === "month" ? "selected" : ""}>本月</option>
+          <option value="lastmonth" ${f.range === "lastmonth" ? "selected" : ""}>上月</option>
+          <option value="m3" ${f.range === "m3" ? "selected" : ""}>最近3月</option>
+          <option value="m6" ${f.range === "m6" ? "selected" : ""}>最近半年</option>
+          <option value="custom" ${f.range === "custom" ? "selected" : ""}>自定义</option>
+          <option value="" ${!f.range ? "selected" : ""}>全部时间</option>
+        </select>
+        ${f.range === "custom" ? `
+        <input type="date" title="起始日期" value="${f.start || ""}" onchange="onPcFilter('start', this.value)"
+          style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">
+        <span style="font-size:12px;color:#64748b">至</span>
+        <input type="date" title="结束日期（含当天）" value="${f.end || ""}" onchange="onPcFilter('end', this.value)"
+          style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
+        <span style="font-size:12px;color:#64748b">排序</span>
+        <select onchange="onPcSort(this.value)" title="商品列表/明细的排序方式"
+          style="border:1px solid #e2e8f0;border-radius:9px;padding:7px 10px;font-size:13px;background:#fff;color:#1e293b">
+          <option value="exposure" ${sortMode === "exposure" ? "selected" : ""}>曝光优先</option>
+          <option value="recent" ${sortMode === "recent" ? "selected" : ""}>最近采集优先</option>
+        </select>
+        <span style="font-size:12px;color:#94a3b8">商品卡按回答采集时间归日，默认显示今天</span>
+        ${f.range !== "today" ? `<button class="btn" onclick="onPcFilter('clear')">回到今天</button>` : ""}
+      </div>
+    </div>
+    ${(d.list || []).length === 0 ? `<div class="notice" style="margin-bottom:12px">${esc(rangeLabel)} 没有采到商品卡${f.range === "today" ? "；可切换到自定义日期或「全部时间」查看历史快照" : ""}。</div>` : ""}
     <div class="grid four-col">
       <div class="card"><div class="kpi-label">商品卡数量</div><div class="kpi-value">${s.card_count || 0}</div>
         <div class="kpi-foot">商品 ${ents.length} 个 · 覆盖店铺 ${s.stores_count || 0} 家</div></div>
@@ -5371,16 +5813,113 @@ async function renderProducts() {
         <div class="kpi-foot">${s.runs_without_card ?? 0} / ${s.runs_total || 0} 次回答未出卡</div></div>
     </div>
     <div class="card" style="margin-top:16px">
-      <div class="card-title"><h3>商品</h3><span>按商品ID聚合去重 · 共 ${ents.length} 个商品</span></div>
-      ${table(["商品", "品牌", "价格", "在售店铺", "销量", "曝光", "归属"], entRows)}
+      <div class="card-title"><h3>商品</h3><span>按商品ID聚合去重 · 共 ${ents.length} 个商品 · ${esc(rangeLabel)}</span></div>
+      ${table(["商品", "AI平台", "品牌", "价格", "在售店铺", "销量", "曝光", "最近采集", "归属"], entRows)}
     </div>
     <div class="card" style="margin-top:16px">
-      <div class="card-title"><h3>商品卡明细</h3><span>回答 ${s.runs_total || 0} 次 · 出卡 ${s.runs_with_card || 0} 次 · 带券 ${s.coupon_count || 0} 张 · 有主图 ${s.image_count || 0} 张 · 共 ${d.list.length} 条</span></div>
-      ${table(["商品", "店铺", "价格", "销量", "促销权益", "商品链接", "归属", "曝光", "操作"], rows)}
+      <div class="card-title"><h3>商品卡明细</h3><span>回答 ${s.runs_total || 0} 次 · 出卡 ${s.runs_with_card || 0} 次 · 带券 ${s.coupon_count || 0} 张 · 有主图 ${s.image_count || 0} 张 · 共 ${d.list.length} 条 · 最近采集 ${fmtSeen(latestSeen)} · ${esc(rangeLabel)}</span></div>
+      ${table(["商品", "AI平台", "店铺", "价格", "销量", "促销权益", "商品链接", "采集时间", "归属", "曝光", "操作"], rows)}
     </div>`;
 }
 
-/* 商品卡原始数据弹窗：默认不展开，点击“原始数据”再按 JSON 格式化展示 */
+function onPcSort(val) {
+  state.pcSort = val;
+  renderProducts().then(() => window.scrollTo(0, 0));
+}
+
+/* 商品卡日期筛选：与回答记录同一套预设；默认今天 */
+function onPcFilter(kind, val) {
+  const f = state.pcFilters ||
+    (state.pcFilters = { range: "today", ..._recRangeOf("today") });
+  if (kind === "clear") {
+    state.pcFilters = { range: "today", ..._recRangeOf("today") };
+  } else if (kind === "range") {
+    f.range = val;
+    if (val === "custom") {
+      if (!f.start) f.start = _recToday();
+      if (!f.end) f.end = _recToday();
+    } else if (val === "") {
+      f.start = ""; f.end = "";
+    } else {
+      Object.assign(f, _recRangeOf(val));
+    }
+  } else if (kind === "start" || kind === "end") {
+    f[kind] = val;
+    f.range = "custom";
+  }
+  renderProducts().then(() => window.scrollTo(0, 0));
+}
+
+/* 从 raw 中识别商品条目：有子商品时只收子商品，父级组卡不单列。 */
+function collectRawProducts(value, out = [], depth = 0) {
+  if (depth > 30 || out.length >= 100) return out;
+  // raw 里的子节点经常是嵌套 JSON 字符串（豆包 widget_data），先解码再递归。
+  if (typeof value === "string") {
+    let text = value.trim();
+    if (!text) return out;
+    if (!(text.startsWith("{") || text.startsWith("["))) return out;
+    text = text.replace(/&quot;/g, '"').replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'");
+    try {
+      let parsed = JSON.parse(text);
+      if (typeof parsed === "string") {
+        try { parsed = JSON.parse(parsed); } catch (_) { return out; }
+      }
+      if (parsed && typeof parsed === "object") {
+        collectRawProducts(parsed, out, depth + 1);
+      }
+    } catch (_) {}
+    return out;
+  }
+  if (!value || typeof value !== "object") return out;
+  if (Array.isArray(value)) {
+    value.forEach(v => collectRawProducts(v, out, depth + 1));
+    return out;
+  }
+  const name = String(value.product_name || value.name || value.text || value.title || "").trim();
+  const pid = String(value.pid || value.entity_id || value.product_id || "").trim();
+  const hasPrice = value.price !== undefined || value.show_price !== undefined || !!value.price_info;
+  const productLike = !!name && (!!pid || hasPrice || !!value.shop_info);
+  if (productLike) {
+    const children = [];
+    Object.values(value).forEach(v => collectRawProducts(v, children, depth + 1));
+    if (children.length) {
+      out.push(...children);
+      return out;
+    }
+    out.push(value);
+    return out;
+  }
+  Object.values(value).forEach(v => collectRawProducts(v, out, depth + 1));
+  return out;
+}
+
+function rawProductKey(p) {
+  const name = String(p.product_name || p.name || p.text || p.title || "").trim();
+  const shop = String((p.shop_info && p.shop_info.shop_name) || p.shop_name || p.seller_name || "").trim();
+  return String(p.pid || p.entity_id || p.product_id || name) + "|" + name + "|" + shop;
+}
+
+function rawProductView(p) {
+  const name = String(p.product_name || p.name || p.text || p.title || "（未命名商品）").trim();
+  const pid = p.pid || p.entity_id || p.product_id || "";
+  const shop = (p.shop_info && p.shop_info.shop_name) || p.shop_name || p.seller_name || "";
+  const price = p.price ?? p.show_price ??
+    (p.price_info && (p.price_info.show_price ?? p.price_info.price)) ?? "";
+  const img = p.image_url || (p.image && p.image.image_url) ||
+    (Array.isArray(p.images) && p.images[0] && p.images[0].image_url) || "";
+  const url = p.product_detail_schema || p.ecom_search_schema || p.product_url || "";
+  let json = "";
+  try { json = JSON.stringify(p, null, 2); } catch (_) { json = String(p); }
+  return { name, pid, shop, price, img, url, json };
+}
+
+/* 商品卡原始数据弹窗：按商品逐条展示 raw，单条可展开 JSON。 */
+function shortUrl(u, n = 80) {
+  const text = String(u || "");
+  return text.length > n ? text.slice(0, n) + "…" : text;
+}
+
 function showCardRaw(id) {
   const card = (_productCardsCache || []).find(x => x.id === id);
   if (!card) { toast("商品卡不存在，请刷新后重试", false); return; }
@@ -5394,8 +5933,57 @@ function showCardRaw(id) {
   if (raw) {
     try { pretty = JSON.stringify(raw, null, 2); } catch (_) { pretty = String(raw); }
   }
-  const meta = [card.pid ? "商品ID " + esc(card.pid) : "", card.product_url ? "链接 " + esc(card.product_url) : ""]
+  const collected = [];
+  if (raw) collectRawProducts(raw, collected);
+  const seen = new Set();
+  const products = collected.filter(p => {
+    const key = rawProductKey(p);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const meta = [card.pid ? "商品ID " + esc(card.pid) : "",
+    card.product_url ? "链接 " + esc(shortUrl(card.product_url)) : ""]
     .filter(Boolean).join(" · ");
+  const preStyle = "margin:8px 0 0;padding:10px;background:#0f172a;color:#e2e8f0;border-radius:8px;font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow:auto";
+  const rawBody = products.length
+    ? `<div style="font-size:12px;color:#64748b;margin-bottom:8px">原始数据中识别到 <b>${products.length}</b> 条商品，按条展示：</div>
+      <div style="display:flex;flex-direction:column;gap:8px">
+      ${products.map((p, i) => {
+        const v = rawProductView(p);
+        const metaParts = [
+          v.pid ? "商品ID " + esc(v.pid) : "",
+          v.shop ? "店铺 " + esc(v.shop) : "",
+          v.price !== "" && v.price !== null ? "价格 " + esc(String(v.price)) : "",
+        ].filter(Boolean);
+        return `<div style="border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px">
+          <div style="display:flex;gap:10px;align-items:flex-start">
+            ${v.img ? `<img src="${esc(v.img)}" alt="" style="width:46px;height:46px;border-radius:8px;object-fit:cover;border:1px solid #eceef2;background:#f7f8fa" onerror="this.style.visibility='hidden'">` : ""}
+            <div style="min-width:0;flex:1">
+              <div style="font-weight:600;font-size:13px">${i + 1}. ${esc(v.name)}</div>
+              <div style="font-size:11.5px;color:#64748b;margin-top:3px">${metaParts.join(" · ") || "—"}</div>
+              ${v.url ? `<div style="margin-top:3px;display:flex;align-items:center;gap:8px;min-width:0">
+                <a href="${esc(safeCardUrl(v.url) || "#")}" target="_blank" rel="noopener noreferrer" title="${esc(v.url)}"
+                  style="color:#2563eb;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;font-size:11px">${esc(shortUrl(v.url))}</a>
+                <button class="btn" style="padding:2px 8px;font-size:11px;flex:none" data-url="${esc(v.url)}"
+                  onclick="navigator.clipboard.writeText(this.dataset.url).then(()=>toast('链接已复制')).catch(()=>toast('复制失败', false))">复制</button>
+              </div>` : ""}
+            </div>
+          </div>
+          <details style="margin-top:8px">
+            <summary style="cursor:pointer;font-size:11.5px;color:#64748b">展开这条的原始 JSON</summary>
+            <pre style="${preStyle}">${esc(v.json)}</pre>
+          </details>
+        </div>`;
+      }).join("")}
+      </div>
+      <details style="margin-top:12px">
+        <summary style="cursor:pointer;font-size:11.5px;color:#64748b">查看完整原始 JSON</summary>
+        <pre style="${preStyle}">${esc(pretty)}</pre>
+      </details>`
+    : (pretty
+      ? `<pre style="${preStyle}">${esc(pretty)}</pre>`
+      : '<div class="empty">该商品卡没有原始数据。</div>');
   const mask = document.createElement("div");
   mask.id = "cardRawMask";
   mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:90;display:flex;align-items:center;justify-content:center";
@@ -5406,9 +5994,7 @@ function showCardRaw(id) {
         <button class="btn" onclick="document.querySelectorAll('#cardRawMask').forEach(m => m.remove())">关闭</button>
       </div>
       <div style="font-size:12px;color:#64748b;margin-bottom:10px">${meta || "—"}</div>
-      ${pretty
-        ? `<pre style="margin:0;padding:12px;background:#0f172a;color:#e2e8f0;border-radius:10px;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all">${esc(pretty)}</pre>`
-        : '<div class="empty">该商品卡没有原始数据。</div>'}
+      ${rawBody}
     </div>`;
   document.body.appendChild(mask);
   mask.onclick = e => { if (e.target === mask) mask.remove(); };
@@ -5635,7 +6221,7 @@ function renderAiGenView() {
           ${rowBtn("测试", `testAiGen('${code}')`)}
           ${cur.saved ? rowBtn("重置", `resetAiGen('${code}')`) : ""}
         </div>
-        ${cur.note ? `<div style="font-size:12px;color:#64748b;border-top:1px dashed #e2e8f0;padding-top:10px">${esc(cur.note)}${cur.console ? ` · <a href="${esc(cur.console)}" target="_blank" rel="noopener" style="color:#2563eb">去申请 Key</a>` : ""}</div>` : ""}
+        ${cur.note ? `<div style="font-size:12px;color:#64748b;border-top:1px dashed #e2e8f0;padding-top:10px">${esc(cur.note)}${cur.console ? ` · ${safeCitationLink(cur.console, { text: "去申请 Key", style: "color:#2563eb" })}` : ""}</div>` : ""}
       </div>` : `<div style="padding:20px;color:#94a3b8;font-size:13px">暂无可用生文渠道</div>`}
     </div>`;
 }

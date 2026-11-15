@@ -14,6 +14,7 @@ from app.timeutil import now_cn
 from app.platforms import platform_sort_key
 from urllib.parse import parse_qs, unquote, urlparse
 import html as _html
+import json
 import re
 import threading
 import time
@@ -1874,76 +1875,279 @@ def product_flow(brand_id: str, db: Session = Depends(get_db)):
     }
 
 
-def _product_entities(cards):
+# 按天查看时用出现快照覆盖的展示字段（不含 id/brand_id/answer_id 等归属键）
+_SNAPSHOT_FIELDS = (
+    "product_name", "brand_name", "shop_name", "price", "price_label",
+    "sales_text", "promo_tags", "coupon_text", "image_url", "product_url",
+    "shop_label", "sku_detail", "sku_id", "shop_id", "pid", "card_type",
+    "widget", "raw",
+)
+
+
+def _snap_value(snap: dict, key: str, default=None):
+    """快照里存在该键就以此为准（空字符串/0 也是当天真实值，不回退到最新值）。"""
+    return snap[key] if key in snap else default
+
+
+def _merge_snapshot(data: dict, snap) -> dict:
+    if not isinstance(snap, dict):
+        return data
+    for key in _SNAPSHOT_FIELDS:
+        if key in snap:
+            data[key] = snap[key]
+    return data
+
+
+def _product_entities(cards, exposure_override=None, first_seen_override=None,
+                      last_seen_override=None, snapshot_override=None):
     """商品层：商品卡按 平台+商品ID(pid) 聚合成商品实体（无 pid 退回 名称+品牌）。
 
     口径：曝光=各卡 exposure 合计；价格=有价卡里的最低价（对用户最优惠的报价）；
     在售店铺=卡上去重店铺列表；归属=任一张卡是 own 即记 own。
+    按天查看时，曝光/首末次时间/价格/图片等由当天的出现快照覆盖。
     """
+    exposure_override = exposure_override or {}
+    first_seen_override = first_seen_override or {}
+    last_seen_override = last_seen_override or {}
+    snapshot_override = snapshot_override or {}
     ent: dict = {}
     for x in cards:
+        snap = snapshot_override.get(x.id) or {}
+        # 商品实体按「平台 + 商品ID」聚合；没有 pid 时也必须带平台，
+        # 否则同名商品会被不同 AI 平台错误合并成一行。
+        # 按天查看时，pid/名称/品牌/平台也优先用当天快照，避免商品改名后归错。
+        s_pid = _snap_value(snap, "pid", x.pid)
+        s_name = _snap_value(snap, "product_name", x.product_name)
+        s_brand = _snap_value(snap, "brand_name", x.brand_name)
+        s_platform = _snap_value(snap, "platform", x.platform_code)
         key = (
-            f"{x.platform_code or ''}:{x.pid}"
-            if x.pid
-            else f"name:{(x.product_name or '').strip()}|{(x.brand_name or '').strip()}"
+            f"{s_platform or ''}:{s_pid}"
+            if s_pid
+            else f"name:{s_platform or ''}:"
+                 f"{(s_name or '').strip()}|{(s_brand or '').strip()}"
         )
         e = ent.get(key)
         if e is None:
             e = ent[key] = {
-                "name": x.product_name,
-                "brand_name": x.brand_name or "",
-                "pid": x.pid or "",
-                "platform": x.platform_code or "doubao",
-                "image_url": x.image_url or "",
-                "sales_text": x.sales_text or "",
+                "name": s_name,
+                "brand_name": s_brand or "",
+                "pid": s_pid or "",
+                "platform": s_platform or "doubao",
+                "image_url": _snap_value(snap, "image_url", x.image_url) or "",
+                "sales_text": _snap_value(snap, "sales_text", x.sales_text) or "",
                 "price": 0,
                 "price_label": "",
                 "shops": [],
                 "exposure": 0,
                 "card_count": 0,
                 "card_type": "competitor",
+                "first_seen_at": None,
+                "last_seen_at": None,
             }
-        e["exposure"] += x.exposure_count or 0
+        e["exposure"] += exposure_override.get(
+            x.id, x.exposure_count or 0)
         e["card_count"] += 1
-        if x.card_type == "own":
+        ctype = _snap_value(snap, "card_type", x.card_type) or x.card_type
+        if ctype == "own":
             e["card_type"] = "own"
-        if (x.price or 0) > 0 and (not e["price"] or (x.price or 0) < e["price"]):
-            e["price"] = x.price
-            e["price_label"] = x.price_label or ""
-        e["image_url"] = e["image_url"] or (x.image_url or "")
-        e["sales_text"] = e["sales_text"] or (x.sales_text or "")
-        sn = (x.shop_name or "").strip()
+        seen_first = (first_seen_override.get(x.id)
+                      or x.first_seen_at or x.created_at)
+        seen_last = (last_seen_override.get(x.id)
+                     or x.last_seen_at or x.updated_at or x.created_at)
+        if seen_first and (e["first_seen_at"] is None
+                           or seen_first < e["first_seen_at"]):
+            e["first_seen_at"] = seen_first
+        if seen_last and (e["last_seen_at"] is None
+                          or seen_last > e["last_seen_at"]):
+            e["last_seen_at"] = seen_last
+        price = _snap_value(snap, "price", x.price) or 0
+        if price > 0 and (not e["price"] or price < e["price"]):
+            e["price"] = price
+            e["price_label"] = _snap_value(
+                snap, "price_label", x.price_label) or ""
+        e["image_url"] = (e["image_url"]
+                          or (_snap_value(snap, "image_url", x.image_url) or ""))
+        e["sales_text"] = (e["sales_text"]
+                           or (_snap_value(snap, "sales_text", x.sales_text) or ""))
+        sn = (_snap_value(snap, "shop_name", x.shop_name) or "").strip()
         if sn and sn not in [s["name"] for s in e["shops"]]:
-            e["shops"].append({"name": sn, "label": x.shop_label or ""})
+            e["shops"].append({
+                "name": sn,
+                "label": _snap_value(snap, "shop_label", x.shop_label) or "",
+            })
     out = list(ent.values())
     out.sort(key=lambda e: e["exposure"], reverse=True)
     return out
 
 
 @router.get("/product-cards")
-def product_cards(brand_id: str, db: Session = Depends(get_db)):
-    cards = (
-        db.query(m.ProductCard)
-        .filter(m.ProductCard.brand_id == brand_id)
-        .order_by(m.ProductCard.exposure_count.desc())
-        .all()
-    )
-    own = sum(x.exposure_count or 0 for x in cards if x.card_type == "own")
-    competitor = sum(x.exposure_count or 0 for x in cards if x.card_type != "own")
-    priced = [x for x in cards if (x.price or 0) > 0]
-    # 回答运行层：每次采集回答是否挂了卡（商品卡是快照，不按时间过滤；回答取全量）。
+def product_cards(brand_id: str, start: str = "", end: str = "",
+                  db: Session = Depends(get_db)):
+    """商品卡列表：支持按采集日期区间筛选（与回答记录同口径，end 含当日）。
+
+    商品卡实体本身按商品去重、只保留最新快照；按天查看时用
+    product_card_answers（商品卡×回答出现记录）统计当天的曝光次数和首末次时间，
+    保证“哪天采集的商品卡归哪天”。
+    """
+    start_dt = end_excl = None
+    try:
+        if start:
+            d = datetime.strptime(start, "%Y-%m-%d").date()
+            start_dt = datetime(d.year, d.month, d.day)
+        if end:
+            d = datetime.strptime(end, "%Y-%m-%d").date()
+            end_excl = datetime(d.year, d.month, d.day) + timedelta(days=1)
+    except ValueError:
+        start_dt = end_excl = None
+    ranged = bool(start_dt or end_excl)
+
+    cards_q = db.query(m.ProductCard).filter(m.ProductCard.brand_id == brand_id)
+    range_counts: dict[str, int] = {}
+    range_first: dict[str, object] = {}
+    range_last: dict[str, object] = {}
+    snapshots: dict[str, dict] = {}
+    appeared_ids: set[str] = set()
+    if ranged:
+        app_q = (
+            db.query(
+                m.ProductCardAnswer.card_id,
+                func.count(m.ProductCardAnswer.id),
+                func.min(m.AnswerRecord.collected_at),
+                func.max(m.AnswerRecord.collected_at),
+            )
+            .join(m.AnswerRecord,
+                  m.AnswerRecord.id == m.ProductCardAnswer.answer_id)
+            .filter(m.AnswerRecord.brand_id == brand_id)
+        )
+        if start_dt:
+            app_q = app_q.filter(m.AnswerRecord.collected_at >= start_dt)
+        if end_excl:
+            app_q = app_q.filter(m.AnswerRecord.collected_at < end_excl)
+        app_rows = app_q.group_by(m.ProductCardAnswer.card_id).all()
+        for card_id, count, first_at, last_at in app_rows:
+            range_counts[card_id] = int(count or 0)
+            range_first[card_id] = first_at
+            range_last[card_id] = last_at
+        appeared_ids = set(range_counts)
+
+        # 每个商品在区间内“最后一次出现”的快照：历史日期只显示当时的
+        # 价格/图片/销量等，今天的采集不会回写到以前的日期。
+        latest_q = (
+            db.query(
+                m.ProductCardAnswer.card_id.label("card_id"),
+                func.max(m.AnswerRecord.collected_at).label("max_at"),
+            )
+            .join(m.AnswerRecord,
+                  m.AnswerRecord.id == m.ProductCardAnswer.answer_id)
+            .filter(m.AnswerRecord.brand_id == brand_id)
+        )
+        if start_dt:
+            latest_q = latest_q.filter(m.AnswerRecord.collected_at >= start_dt)
+        if end_excl:
+            latest_q = latest_q.filter(m.AnswerRecord.collected_at < end_excl)
+        latest = latest_q.group_by(m.ProductCardAnswer.card_id).subquery()
+        snap_q = (
+            db.query(m.ProductCardAnswer.card_id,
+                     m.ProductCardAnswer.snapshot)
+            .join(m.AnswerRecord,
+                  m.AnswerRecord.id == m.ProductCardAnswer.answer_id)
+            .join(latest, and_(
+                m.ProductCardAnswer.card_id == latest.c.card_id,
+                m.AnswerRecord.collected_at == latest.c.max_at,
+            ))
+            .filter(m.AnswerRecord.brand_id == brand_id)
+            .order_by(m.ProductCardAnswer.id.desc())
+        )
+        for card_id, snap in snap_q.all():
+            if card_id in snapshots:
+                continue
+            if isinstance(snap, str):
+                try:
+                    snap = json.loads(snap)
+                except (TypeError, ValueError):
+                    snap = None
+            if isinstance(snap, dict) and snap:
+                snapshots[card_id] = snap
+
+        # 兼容没有出现记录的历史卡：以 last_seen_at 落在区间内为准。
+        seen_q = cards_q
+        if start_dt:
+            seen_q = seen_q.filter(m.ProductCard.last_seen_at >= start_dt)
+        if end_excl:
+            seen_q = seen_q.filter(m.ProductCard.last_seen_at < end_excl)
+        card_ids = set(range_counts)
+        card_ids.update(c.id for c in seen_q.all())
+        cards = cards_q.filter(m.ProductCard.id.in_(card_ids)).all() if card_ids else []
+        cards.sort(key=lambda c: range_counts.get(c.id, 1), reverse=True)
+    else:
+        cards = cards_q.order_by(m.ProductCard.exposure_count.desc()).all()
+        appeared_ids = product_card_service.appeared_card_ids(db, brand_id)
+
+    def exposure_of(x) -> int:
+        return range_counts.get(x.id, 1) if ranged else (x.exposure_count or 0)
+
+    def effective(x, key, default=None):
+        """按天视图取当天最后一次快照；无快照才回退商品卡当前实体。"""
+        if ranged and x.id in snapshots:
+            return _snap_value(snapshots[x.id], key, default)
+        return getattr(x, key, default)
+
+    own = sum(exposure_of(x) for x in cards
+              if effective(x, "card_type") == "own")
+    competitor = sum(exposure_of(x) for x in cards
+                     if effective(x, "card_type") != "own")
+    priced = [(x, effective(x, "price"))
+              for x in cards if (effective(x, "price") or 0) > 0]
+
+    # 回答运行层：区间内每次采集回答是否挂了卡。
     # 含卡判定以 product_card_answers 出现记录为准（P0-A）：product_cards.answer_id
     # 只保留商品最近一次出现，不能作为唯一依据；历史卡无出现记录时回退到 answer_id。
-    linked_ids = product_card_service.linked_answer_ids(db, brand_id)
-    appeared_ids = product_card_service.appeared_card_ids(db, brand_id)
     runs_q = db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == brand_id)
+    if start_dt:
+        runs_q = runs_q.filter(m.AnswerRecord.collected_at >= start_dt)
+    if end_excl:
+        runs_q = runs_q.filter(m.AnswerRecord.collected_at < end_excl)
     runs_total = runs_q.count()
+    if ranged:
+        linked_q = (
+            db.query(m.ProductCardAnswer.answer_id)
+            .join(m.AnswerRecord,
+                  m.AnswerRecord.id == m.ProductCardAnswer.answer_id)
+            .filter(m.AnswerRecord.brand_id == brand_id)
+        )
+        if start_dt:
+            linked_q = linked_q.filter(m.AnswerRecord.collected_at >= start_dt)
+        if end_excl:
+            linked_q = linked_q.filter(m.AnswerRecord.collected_at < end_excl)
+        linked_ids = [r[0] for r in linked_q.distinct().all()]
+    else:
+        linked_ids = product_card_service.linked_answer_ids(db, brand_id)
     runs_with_card = runs_q.filter(m.AnswerRecord.id.in_(linked_ids)).count() if linked_ids else 0
     runs_without_card = max(0, runs_total - runs_with_card)
+
+    def card_row(x) -> dict:
+        data = row(x)
+        if ranged:
+            data = _merge_snapshot(data, snapshots.get(x.id))
+            data["exposure_count"] = exposure_of(x)
+            if x.id in range_first:
+                data["first_seen_at"] = range_first[x.id]
+            if x.id in range_last:
+                data["last_seen_at"] = range_last[x.id]
+        return data
+
     return {
-        "list": [row(x) for x in cards],
+        "list": [card_row(x) for x in cards],
         # 商品层：卡片按商品ID聚合后的商品实体（漏斗 提问→商品卡→商品→店铺 的"商品"）
-        "products": _product_entities(cards),
+        "products": _product_entities(
+            cards,
+            exposure_override=({x.id: exposure_of(x) for x in cards}
+                               if ranged else None),
+            first_seen_override=range_first if ranged else None,
+            last_seen_override=range_last if ranged else None,
+            snapshot_override=snapshots if ranged else None,
+        ),
+        "range": {"start": start, "end": end},
         "summary": {
             "card_count": len(cards),
             "own_exposure": own,
@@ -1956,11 +2160,21 @@ def product_cards(brand_id: str, db: Session = Depends(get_db)):
             "runs_with_card": runs_with_card,
             "runs_without_card": runs_without_card,
             "no_card_rate": round(runs_without_card / runs_total * 100, 2) if runs_total else 0,
-            # 卡片质量口径：有图/有价/有券/有店铺 ID 的占比，用于判断采到的卡能不能复用
-            "stores_count": len({(x.shop_name or "").strip() for x in cards if (x.shop_name or "").strip()}),
-            "avg_price": round(sum(x.price or 0 for x in priced) / len(priced), 2) if priced else 0,
-            "coupon_count": sum(1 for x in cards if (x.promo_tags or "") or (x.coupon_text or "")),
-            "image_count": sum(1 for x in cards if x.image_url),
+            # 卡片质量口径：有图/有价/有券/有店铺 ID 的占比，用于判断采到的卡能不能复用。
+            # 按天查看时与 list 使用同一份当天快照，不再读商品卡最新实体。
+            "stores_count": len({
+                (effective(x, "shop_name") or "").strip()
+                for x in cards if (effective(x, "shop_name") or "").strip()
+            }),
+            "avg_price": round(
+                sum(price for _x, price in priced) / len(priced), 2
+            ) if priced else 0,
+            "coupon_count": sum(
+                1 for x in cards
+                if (effective(x, "promo_tags") or "")
+                or (effective(x, "coupon_text") or "")
+            ),
+            "image_count": sum(1 for x in cards if effective(x, "image_url")),
         },
     }
 

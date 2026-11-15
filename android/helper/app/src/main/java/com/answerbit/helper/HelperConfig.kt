@@ -67,6 +67,6 @@ class HelperConfig(context: Context) {
         private const val KEY_CANARY_LATEST = "canary_hash_latest"
         private const val KEY_CANARY_PREFIX = "canary_hash_"
         const val DEFAULT_SERVER = "https://geo.zs-sy.com/geomonitor"
-        const val HELPER_VERSION = "0.2.5"
+        const val HELPER_VERSION = "0.2.8"
     }
 }

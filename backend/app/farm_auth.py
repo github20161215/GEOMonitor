@@ -40,6 +40,35 @@ def generate_host_token() -> str:
     return HOST_TOKEN_PREFIX + secrets.token_urlsafe(32)
 
 
+def authenticate_host_share(
+    db: Session, device_id: str, share_token: str,
+) -> tuple[m.FarmDevice, None]:
+    """分享 token 直接作为 Host 凭据（和桌面小组件同一套权限）。
+
+    只允许操作「该分享下已绑定、且处于 active 的设备」：
+    - 分享 token 就是采集链接里的 ?token=，是这批任务的唯一凭据；
+    - 设备必须属于这个分享，防止拿 A 分享的 token 操作 B 分享的设备。
+    """
+    share_token = (share_token or "").strip()
+    device_id = (device_id or "").strip()
+    if not share_token or not device_id:
+        raise HTTPException(status_code=401, detail="invalid share token")
+    share = (
+        db.query(m.CollectShare)
+        .filter(m.CollectShare.token == share_token)
+        .first()
+    )
+    device = db.get(m.FarmDevice, device_id)
+    if (
+        not share
+        or not device
+        or device.status != "active"
+        or device.share_id != share.id
+    ):
+        raise HTTPException(status_code=401, detail="invalid share token")
+    return device, None
+
+
 def device_token_for_host_enabled() -> bool:
     """兼容期开关：默认关闭；本地调试显式设置 =1 才允许 device_token 调 Host。"""
     return (os.getenv("FARM_ALLOW_DEVICE_TOKEN_FOR_HOST", "0").strip().lower()
@@ -77,13 +106,17 @@ def authenticate_device(
 
 def authenticate_device_or_host(
     db: Session, device_id: str, authorization: str | None,
+    share_token: str = "",
 ) -> tuple[m.FarmDevice, m.FarmHostToken | None]:
     """Helper / Host 共用接口鉴权，仅限 environment/check。
 
+    - `X-Share-Token` → 分享 token（一键采集，和桌面小组件同一凭据）；
     - `abht_` → Host Token（短时、可吊销）；
     - `abfh_` / 其它 → Helper device_token；
     - 不能用于 Host-only 接口（host-commands / job state）。
     """
+    if share_token:
+        return authenticate_host_share(db, device_id, share_token)
     token = extract_bearer(authorization)
     if token.startswith(HOST_TOKEN_PREFIX):
         return authenticate_host(db, device_id, authorization)
@@ -92,11 +125,15 @@ def authenticate_device_or_host(
 
 def authenticate_host(
     db: Session, device_id: str, authorization: str | None,
+    share_token: str = "",
 ) -> tuple[m.FarmDevice, m.FarmHostToken | None]:
-    """Host Agent 鉴权：优先 abht_ Host Token，兼容期可回退 device_token。
+    """Host Agent 鉴权。
 
-    返回 (device, host_token_row)；兼容回退时 host_token_row 为 None。
+    优先 `X-Share-Token`（一键采集，分享 token 即凭据）；否则走 `abht_`
+    Host Token，兼容期可回退 device_token。返回 (device, host_token_row)。
     """
+    if share_token:
+        return authenticate_host_share(db, device_id, share_token)
     token = extract_bearer(authorization)
     device_id = (device_id or "").strip()
     if token.startswith(HOST_TOKEN_PREFIX):

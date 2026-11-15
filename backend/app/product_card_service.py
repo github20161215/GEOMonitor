@@ -470,6 +470,9 @@ def _write_batch(db: Session, *, brand: m.Brand, rec: m.AnswerRecord,
                 group_id=group_id,
                 platform_code=platform,
                 position=card["position"],
+                # 本次出现的完整快照：按回答采集时间归日展示，后续采集不覆盖。
+                # 带 platform 便于历史视图按当天平台聚合，避免商品改名/换平台后归错。
+                snapshot={**dict(card), "platform": platform},
                 created_at=now,
             ))
             linked.add(row.id)

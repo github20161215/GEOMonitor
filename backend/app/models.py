@@ -757,6 +757,9 @@ class ProductCardAnswer(Base):
     group_id = Column(String(32), ForeignKey("prompt_groups.id"), nullable=True)
     platform_code = Column(String(50), default="")
     position = Column(Integer, default=0)
+    # 本次出现时的商品卡快照（价格/图片/销量/券等）。按回答采集时间归日，
+    # 历史日期只读当天快照，不被后续采集覆盖。
+    snapshot = Column(JSON, default=dict)
     created_at = Column(DateTime, default=now_cn)
 
 

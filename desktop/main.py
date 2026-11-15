@@ -26,9 +26,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 try:
+    from .android_host import AndroidHost
     from .engine import Engine
     from .version import VERSION
 except ImportError:  # PyInstaller / 直接脚本运行
+    from android_host import AndroidHost
     from engine import Engine
     from version import VERSION
 
@@ -58,8 +60,10 @@ UI_DIR = os.path.join(resource_dir(), "ui")
 class AppHandler(BaseHTTPRequestHandler):
     server_version = f"AnswerBitCollector/{VERSION}"
 
-    def __init__(self, *args, engine: Engine, ui_dir: str, quit_event: threading.Event, **kwargs):
+    def __init__(self, *args, engine: Engine, android: AndroidHost,
+                 ui_dir: str, quit_event: threading.Event, **kwargs):
         self.engine = engine
+        self.android = android
         self.ui_dir = os.path.abspath(ui_dir)
         self.quit_event = quit_event
         super().__init__(*args, **kwargs)
@@ -110,7 +114,9 @@ class AppHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path == "/api/state":
-            self._send_json(self.engine.state())
+            data = self.engine.state()
+            data["android"] = self.android.state()
+            self._send_json(data)
             return
         if path == "/api/verification/screenshot":
             shot = self.engine.verification_screenshot_path()
@@ -148,9 +154,21 @@ class AppHandler(BaseHTTPRequestHandler):
             elif path == "/api/reset_platform":
                 self.engine.reset_platform(str(body.get("platform") or ""))
             elif path == "/api/start":
+                if self.android.state().get("running"):
+                    raise RuntimeError("安卓采集正在运行，请先停止")
                 self.engine.start_collect()
             elif path == "/api/stop":
                 self.engine.stop()
+            elif path == "/api/android/check":
+                result = self.android.check_env()
+            elif path == "/api/android/install":
+                result = self.android.install_env()
+            elif path == "/api/android/start":
+                if self.engine.state().get("collecting"):
+                    raise RuntimeError("网页采集正在进行，请先停止")
+                result = self.android.start(str(body.get("link") or ""))
+            elif path == "/api/android/stop":
+                result = self.android.stop()
             elif path == "/api/verification/focus":
                 result = self.engine.verification_focus()
             elif path == "/api/verification/check":
@@ -215,7 +233,30 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="AnswerBit 采集小组件")
     ap.add_argument("--no-window", action="store_true", help="只启动本地服务，不弹窗口")
     ap.add_argument("--port", type=int, default=0, help="本地端口（默认随机）")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if args.selftest:
+        # 打包回归：确认 Host Agent 与 Appium 客户端已进 EXE。
+        # 结果写到 APPDATA，窗口版 EXE 没有 stdout。
+        import traceback
+        log_path = os.path.join(app_data_dir(), "selftest.log")
+        try:
+            from .android_host import load_agent_class
+        except ImportError:
+            from android_host import load_agent_class
+        try:
+            load_agent_class()
+            from appium import webdriver  # noqa: F401
+            from appium.options.android import UiAutomator2Options  # noqa: F401
+            from appium.webdriver.common.appiumby import AppiumBy  # noqa: F401
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write("OK")
+            return 0
+        except Exception:  # noqa: BLE001
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(traceback.format_exc())
+            return 1
 
     app_dir = app_data_dir()
     logging.basicConfig(
@@ -225,9 +266,11 @@ def main() -> int:
         encoding="utf-8",
     )
     engine = Engine(app_dir)
+    android = AndroidHost(app_dir)
     quit_event = threading.Event()
 
-    handler = partial(AppHandler, engine=engine, ui_dir=UI_DIR, quit_event=quit_event)
+    handler = partial(AppHandler, engine=engine, android=android,
+                      ui_dir=UI_DIR, quit_event=quit_event)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -256,6 +299,10 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            android.stop(wait=False)
+        except Exception:  # noqa: BLE001
+            pass
         engine.shutdown()
         try:
             server.shutdown()

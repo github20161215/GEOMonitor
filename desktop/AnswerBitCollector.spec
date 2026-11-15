@@ -1,12 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import copy_metadata
 
-datas = [('ui', 'ui'), ('../shared', 'shared')]
+datas = [('ui', 'ui'), ('../shared', 'shared'), ('../scripts/farm_host_agent.py', 'scripts')]
 binaries = []
-hiddenimports = ['playwright.sync_api', 'patchright.sync_api', 'greenlet']
+hiddenimports = ['playwright.sync_api', 'patchright.sync_api', 'greenlet', 'appium', 'appium.webdriver', 'appium.options.android', 'appium.webdriver.common.appiumby']
+datas += copy_metadata('Appium-Python-Client')
+datas += copy_metadata('selenium')
 tmp_ret = collect_all('playwright')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('patchright')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('appium')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 

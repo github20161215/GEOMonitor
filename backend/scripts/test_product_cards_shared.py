@@ -166,6 +166,11 @@ def main() -> None:
             links = db.query(m.ProductCardAnswer).filter_by(answer_id=answer1).all()
             assert len(links) == 2
             assert {x.position for x in links} == {1, 2}
+            snap_a = next(x.snapshot for x in links if x.card_id == row_a.id)
+            assert isinstance(snap_a, dict), snap_a
+            assert abs(snap_a["price"] - 363.8) < 1e-6, snap_a
+            assert snap_a["product_name"] == "飞鹰FBS成人轮滑鞋", snap_a
+            assert snap_a["image_url"].endswith(f"{pid_a}.png"), snap_a
 
         # ---------------------------------------------------------------
         # 2) 复用同一分享链接：不重复建卡；只补字段，不清空既有非空字段
@@ -203,6 +208,10 @@ def main() -> None:
             assert abs((row_a.price or 0) - 363.8) < 1e-6, row_a.price
             row_b = db.query(m.ProductCard).filter_by(pid=pid_b).one()
             assert abs((row_b.price or 0) - 999.0) < 1e-6, row_b.price
+            # 同一回答重复回传：商品实体更新了价格，但该次出现的快照保留首次采集值。
+            links2 = db.query(m.ProductCardAnswer).filter_by(answer_id=answer1).all()
+            snap_a2 = next(x.snapshot for x in links2 if x.card_id == row_a.id)
+            assert abs(snap_a2["price"] - 363.8) < 1e-6, snap_a2
 
         # ---------------------------------------------------------------
         # 3) 格式异常（第 2 张不是对象）：回答正文照常入库，整批不写卡

@@ -1,0 +1,419 @@
+"""桌面小组件的「安卓 App 采集」托管。
+
+职责：
+- 从采集分享链接解析服务器地址和分享 token；
+- 向服务端申请绑定二维码，等手机扫码；
+- 自动启动 Appium（如果本机没运行）；
+- 启动 Host Agent（scripts/farm_host_agent.py）线程，直接操作手机。
+
+电脑端只需要在小组件里粘贴一次分享链接、点一次「一键启动安卓采集」；
+手机端扫码后，剩下的全部自动完成。
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from types import SimpleNamespace
+
+import requests
+
+try:
+    from .env_check import Preflight
+    from .remote import parse_share_link
+    from .version import VERSION
+except ImportError:  # PyInstaller / 直接脚本运行
+    from env_check import Preflight
+    from remote import parse_share_link
+    from version import VERSION
+
+DEFAULT_APPIUM = "http://127.0.0.1:4723"
+UA = f"AnswerBitCollector/{VERSION} (+android-host)"
+# 系统代理（127.0.0.1:1080 等）不能用于服务端直连，否则会间歇性超时/重置。
+_HTTP = requests.Session()
+_HTTP.trust_env = False
+
+
+def resource_dir() -> str:
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return base
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_agent_class():
+    """优先按包导入；PyInstaller 单文件里从 scripts/ 数据文件加载。"""
+    try:
+        from scripts.farm_host_agent import HostAgent  # type: ignore
+        return HostAgent
+    except ImportError:
+        pass
+    path = os.path.join(resource_dir(), "scripts", "farm_host_agent.py")
+    spec = importlib.util.spec_from_file_location("answerbit_farm_host_agent", path)
+    if not spec or not spec.loader:
+        raise RuntimeError("找不到 Host Agent：scripts/farm_host_agent.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.HostAgent
+
+
+def appium_ready(url: str) -> bool:
+    try:
+        r = _HTTP.get(url.rstrip("/") + "/status", timeout=2)
+        data = r.json()
+        value = data.get("value") or data
+        return bool(value.get("ready", True))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def adb_serials() -> list[str]:
+    try:
+        p = subprocess.run(["adb", "devices"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=10,
+                           creationflags=getattr(subprocess,
+                                                 "CREATE_NO_WINDOW", 0))
+    except Exception:  # noqa: BLE001
+        return []
+    if p.returncode != 0:
+        return []
+    out = []
+    for line in (p.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            out.append(parts[0])
+    return out
+
+
+class AndroidHost:
+    def __init__(self, app_dir: str):
+        # 荣耀等机型需要 libusb 才能让 adb/Appium 看到设备。
+        os.environ.setdefault("ADB_LIBUSB", "1")
+        self.app_dir = app_dir
+        self.appium_url = DEFAULT_APPIUM
+        self.http = requests.Session()
+        self.http.trust_env = False
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._agent = None
+        self._appium_proc: subprocess.Popen | None = None
+        self._logs: deque[str] = deque(maxlen=300)
+        self.preflight = Preflight(app_dir)
+        self._preflight_items: list[dict] = []
+        self._preflight_ready = False
+        self._preflight_running = False
+        self._preflight_thread: threading.Thread | None = None
+        self._reset()
+
+    # ---- 状态 ----
+    def _reset(self) -> None:
+        self.phase = "idle"
+        self.error = ""
+        self.qr_png = ""
+        self.enrollment_url = ""
+        self.device_id = ""
+        self.serial = ""
+        self.server_status: dict = {}
+        self.base = ""
+        self.token = ""
+        self._agent = None
+
+    def _log(self, message: str) -> None:
+        text = str(message).rstrip()
+        if not text:
+            return
+        stamp = time.strftime("%H:%M:%S")
+        with self._lock:
+            self._logs.append(f"[{stamp}] {text}")
+
+    def state(self) -> dict:
+        with self._lock:
+            return {
+                "running": bool(self._thread and self._thread.is_alive()),
+                "phase": self.phase,
+                "error": self.error,
+                "qr_png": self.qr_png,
+                "enrollment_url": self.enrollment_url,
+                "device_id": self.device_id,
+                "serial": self.serial,
+                "server_status": self.server_status,
+                "logs": list(self._logs),
+                "preflight": {
+                    "running": self._preflight_running,
+                    "ready": self._preflight_ready,
+                    "items": list(self._preflight_items),
+                    "logs": list(self._logs),
+                },
+            }
+
+    # ---- 环境检测 / 一键安装 ----
+    def check_env(self) -> dict:
+        if self._preflight_running:
+            return self.state()
+        self._preflight_running = True
+        self._preflight_ready = False
+        self._preflight_items = []
+        self._preflight_thread = threading.Thread(
+            target=self._preflight_worker, daemon=True, name="android-preflight")
+        self._preflight_thread.start()
+        return self.state()
+
+    def install_env(self) -> dict:
+        if self._preflight_running:
+            return self.state()
+        self._preflight_running = True
+        threading.Thread(target=self._install_worker, daemon=True,
+                         name="android-install-env").start()
+        return self.state()
+
+    def _preflight_worker(self) -> None:
+        try:
+            self._log("开始环境检测…")
+            items = self.preflight.check_all(self._log)
+            self._preflight_items = items
+            self._preflight_ready = all(
+                i["ok"] for i in items if i.get("required", True))
+            self._log("环境检测完成：" +
+                      ("全部就绪" if self._preflight_ready else "仍有缺失项"))
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"环境检测失败：{exc}")
+        finally:
+            self._preflight_running = False
+
+    def _install_worker(self) -> None:
+        try:
+            items = self._preflight_items
+            if not items:
+                items = self.preflight.check_all(self._log)
+                self._preflight_items = items
+            self.preflight.install_missing(items, self._log)
+            items = self.preflight.check_all(self._log)
+            self._preflight_items = items
+            self._preflight_ready = all(
+                i["ok"] for i in items if i.get("required", True))
+            self._log("安装后复检完成：" +
+                      ("全部就绪" if self._preflight_ready else "仍有缺失项"))
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"一键安装失败：{exc}")
+        finally:
+            self._preflight_running = False
+
+    # ---- 外部操作 ----
+    def start(self, link: str) -> dict:
+        if not self._preflight_ready:
+            raise ValueError("请先完成环境检测：缺少的环境安装完成后再启动")
+        self.stop(wait=True)
+        try:
+            base, token = parse_share_link(link)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        self._reset()
+        self.base, self.token = base, token
+        stop_event = threading.Event()
+        self._stop = stop_event
+        self._thread = threading.Thread(target=self._worker, args=(stop_event,),
+                                        daemon=True, name="android-host")
+        self._thread.start()
+        return self.state()
+
+    def stop(self, wait: bool = False) -> dict:
+        self._stop.set()
+        if self.phase not in ("idle", "error"):
+            self.phase = "stopped"
+        # 停止后不再展示旧二维码，避免用户误以为还在等待扫码。
+        with self._lock:
+            self.qr_png = ""
+            self.enrollment_url = ""
+        agent = self._agent
+        if agent is not None:
+            try:
+                agent.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if wait and self._thread is not None:
+            self._thread.join(timeout=8)
+        return self.state()
+
+    # ---- 工作线程 ----
+    def _server_api(self, method: str, path: str, body: dict | None = None,
+                    timeout: int = 30) -> dict:
+        url = self.base.rstrip("/") + path
+        r = self.http.request(method, url, json=body, timeout=timeout,
+                             headers={"User-Agent": UA,
+                                      "Accept": "application/json"})
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        if r.status_code >= 400:
+            detail = data.get("detail") if isinstance(data, dict) else ""
+            raise RuntimeError(detail or f"服务端返回 HTTP {r.status_code}")
+        return data if isinstance(data, dict) else {}
+
+    def _worker(self, stop_event: threading.Event) -> None:
+        try:
+            self._run(stop_event)
+        except Exception as exc:  # noqa: BLE001
+            self.phase = "error"
+            self.error = str(exc)[:400]
+            self._log(f"失败：{self.error}")
+        finally:
+            if stop_event.is_set() and self.phase not in ("error", "finished"):
+                self.phase = "stopped"
+            self._log("安卓采集线程结束")
+
+    def _run(self, stop_event: threading.Event) -> None:
+        token = self.token
+        # 绑定码生成前已存在的设备不算“这次扫码”；否则重新绑定时会提前
+        # 拿到旧设备并启动 Agent。
+        baseline_device_id = ""
+        try:
+            current = self._server_api(
+                "GET", f"/api/collect-share/{token}/android/status")
+            baseline_device_id = str(
+                (current.get("device") or {}).get("device_id") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        self.phase = "qr"
+        self._log(f"申请绑定二维码：{self.base}")
+        qr = self._server_api(
+            "POST", f"/api/collect-share/{token}/android/enrollment-code", {})
+        with self._lock:
+            self.qr_png = str(qr.get("qr_png") or "")
+            self.enrollment_url = str(qr.get("enrollment_url") or "")
+        self.phase = "waiting_scan"
+        self._log("请用手机 AnswerBit Helper 扫描小组件里的二维码")
+
+        device: dict = {}
+        deadline = time.time() + 15 * 60
+        qr_refresh_at = time.time() + 4 * 60   # 绑定码 5 分钟有效，提前刷新
+        while not stop_event.is_set() and time.time() < deadline:
+            try:
+                if time.time() >= qr_refresh_at:
+                    qr = self._server_api(
+                        "POST",
+                        f"/api/collect-share/{token}/android/enrollment-code",
+                        {})
+                    with self._lock:
+                        self.qr_png = str(qr.get("qr_png") or "")
+                        self.enrollment_url = str(
+                            qr.get("enrollment_url") or "")
+                    qr_refresh_at = time.time() + 4 * 60
+                    self._log("二维码已刷新（旧码自动失效）")
+                status = self._server_api(
+                    "GET", f"/api/collect-share/{token}/android/status")
+                with self._lock:
+                    self.server_status = status
+                device = status.get("device") or {}
+                new_device_id = str(device.get("device_id") or "")
+                if new_device_id and new_device_id != baseline_device_id:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"等待扫码：{exc}")
+            stop_event.wait(2)
+        if stop_event.is_set():
+            return
+        if not device.get("device_id"):
+            raise RuntimeError("等待手机扫码超时（15 分钟）")
+
+        self.device_id = str(device["device_id"])
+        self._log(f"扫码成功：{device.get('device_name') or self.device_id}")
+        # 扫码成功后二维码即失效，不再展示，避免误以为还在等待扫码。
+        with self._lock:
+            self.qr_png = ""
+            self.enrollment_url = ""
+
+        serial = str(device.get("adb_serial") or "").strip()
+        if not serial:
+            serials = adb_serials()
+            if len(serials) == 1:
+                serial = serials[0]
+            elif not serials:
+                raise RuntimeError("电脑没有检测到 ADB 手机，请检查 USB 线和调试授权")
+            else:
+                raise RuntimeError(
+                    "检测到多台手机，请只保留一台在线：" + ", ".join(serials))
+        self.serial = serial
+        self._log(f"ADB 串号：{serial}")
+
+        if stop_event.is_set():
+            return
+        self.phase = "starting"
+        self._ensure_appium(stop_event)
+        if stop_event.is_set():
+            return
+        self._log("Appium 已就绪，启动 Host Agent")
+        HostAgent = load_agent_class()
+        args = SimpleNamespace(
+            server=self.base, device_id=self.device_id, token="",
+            host_token="", share_token=token, serial=serial,
+            appium=self.appium_url, execute=True, apk_dir="", interval=3,
+            log_fn=self._log, stop_event=stop_event,
+        )
+        agent = HostAgent(args)
+        self._agent = agent
+        self.phase = "running"
+        threading.Thread(target=agent.run_forever, daemon=True,
+                         name="android-agent").start()
+
+        while not stop_event.is_set():
+            try:
+                status = self._server_api(
+                    "GET", f"/api/collect-share/{token}/android/status")
+                with self._lock:
+                    self.server_status = status
+                summary = (status.get("batch") or {}).get("summary") or {}
+                if summary.get("finished"):
+                    # 没有待执行任务：明确结束，不再刷 [env] READY。
+                    self._log(
+                        "本批次已结束：成功 %s · 失败 %s · 跳过 %s" % (
+                            summary.get("success", 0),
+                            summary.get("failed", 0),
+                            summary.get("skipped", 0)))
+                    self.phase = "finished"
+                    stop_event.set()
+                    break
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"状态刷新失败：{exc}")
+            stop_event.wait(3)
+
+    def _ensure_appium(self, stop_event: threading.Event) -> None:
+        if appium_ready(self.appium_url):
+            return
+        exe = shutil.which("appium") or shutil.which("appium.cmd")
+        if not exe:
+            raise RuntimeError("找不到 appium 命令，请先安装 Appium 2")
+        log_path = os.path.join(self.app_dir, "appium-android.log")
+        logf = open(log_path, "a", encoding="utf-8", buffering=1)
+        env = os.environ.copy()
+        env["ADB_LIBUSB"] = "1"
+        args = ["--log-level", "info", "--log", log_path]
+        if exe.lower().endswith((".cmd", ".bat")):
+            cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/c", exe] + args
+        else:
+            cmd = [exe] + args
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        self._appium_proc = subprocess.Popen(
+            cmd, stdout=logf, stderr=subprocess.STDOUT, env=env,
+            creationflags=flags,
+        )
+        self._log(f"正在启动 Appium：{exe}")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if stop_event.is_set():
+                return
+            if self._appium_proc.poll() is not None:
+                raise RuntimeError(f"Appium 启动失败，日志：{log_path}")
+            if appium_ready(self.appium_url):
+                return
+            time.sleep(0.5)
+        raise RuntimeError(f"Appium 30 秒内未就绪，日志：{log_path}")
+
+
+__all__ = ["AndroidHost", "appium_ready", "adb_serials", "resource_dir"]

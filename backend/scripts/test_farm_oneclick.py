@@ -33,6 +33,7 @@ from app import models as m  # noqa: E402
 from app.database import Base, SessionLocal, engine  # noqa: E402
 from app.farm_service import (  # noqa: E402
     assignments_payload,
+    auto_start_ready_job,
     environment_status,
     ensure_farm_jobs_for_batch,
     create_enrollment_code,
@@ -232,6 +233,54 @@ def main() -> None:
         assert st2.status_code == 200, st2.text
         assert st2.json()["device"]["device_id"] == dev_id, st2.text
         assert st2.json()["batch"]["progress"]["total"] == 3, st2.text
+        summary = st2.json()["batch"]["summary"]
+        assert summary["total"] == 3, summary
+        assert {"success", "failed", "skipped", "pending", "finished"} <= set(summary), summary
+
+    # 僵尸 running：旧 Host 退出后租约过期，新设备环境就绪时应接管并重新启动，
+    # 不能因为 start_requested/running 状态永远卡住。
+    db.expire_all()
+    dev = db.get(m.FarmDevice, dev_id)
+    dev.environment = dict(ready_env)
+    dev.environment_at = now_cn()
+    target = db.get(m.FarmJob, job_id)
+    target.state = "running"
+    target.device_id = device.id          # 已经退出的旧设备
+    target.lease_until = now_cn() - timedelta(minutes=1)
+    target.start_requested_at = now_cn() - timedelta(minutes=20)
+    db.query(m.FarmJob).filter(
+        m.FarmJob.batch_id == batch.id, m.FarmJob.id != job_id
+    ).update({"state": "failed"}, synchronize_session=False)
+    db.commit()
+    taken = auto_start_ready_job(db, dev)
+    assert taken and taken.id == job_id, (taken, target.state, target.lease_until)
+    assert taken.device_id == dev.id and taken.state == "start_requested", taken.state
+
+    # 重新扫码 = 换机/重绑：旧设备立即失效，未完成任务释放，
+    # 新设备不用等旧租约 15 分钟自然过期。
+    code4, _ = create_enrollment_code(db, share, batch, created_by="test")
+    result4, reason4 = redeem_enrollment_code(
+        db, code4, {"device_name": "新采集手机"})
+    assert reason4 == "ok", reason4
+    db.expire_all()
+    assert db.get(m.FarmDevice, dev.id).status == "replaced"
+    released = db.get(m.FarmJob, job_id)
+    assert released.device_id is None, released.device_id
+    assert released.state == "assigned", released.state
+
+    # 删除分配采集分享：安卓链路的设备/任务/绑定码/分享事件必须先清理，
+    # 否则生产 MySQL 外键会拒绝删除。
+    batch_id_value = batch.id
+    collect_share.delete_share(share_id, brand_id=brand.id, db=db)
+    db.expire_all()
+    assert db.get(m.CollectShare, share_id) is None
+    assert db.query(m.CollectShareBatch).filter_by(
+        share_id=share_id).count() == 0
+    assert db.query(m.FarmJob).filter_by(
+        batch_id=batch_id_value).count() == 0
+    assert db.query(m.FarmDevice).filter_by(share_id=share_id).count() == 0
+    assert db.query(m.FarmEnrollmentCode).filter_by(
+        share_id=share_id).count() == 0
 
     db.close()
     print("farm oneclick: OK")
