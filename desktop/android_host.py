@@ -172,10 +172,30 @@ class AndroidHost:
                          name="android-install-env").start()
         return self.state()
 
+    def _auto_start_appium(self, items: list[dict]) -> list[dict]:
+        """Appium 已安装但 Server 未运行时自动拉起，再复检一次。
+
+        文档约定「桌面助手会自动启动 Appium」；检测时先处理这个可恢复项，
+        避免用户看到「缺少 1 项」还要再点一次「一键安装缺失环境」。
+        Appium 未安装时不做任何事，仍按缺失项提示一键安装。
+        """
+        by_key = {i.get("key"): i for i in items}
+        server = by_key.get("appium_server") or {}
+        if server.get("ok") or not (by_key.get("appium") or {}).get("ok"):
+            return items
+        self._log("Appium 已安装但 Server 未运行，自动启动…")
+        try:
+            self.preflight.start_appium(self._log)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"自动启动 Appium 失败：{exc}")
+            return items
+        return self.preflight.check_all(self._log)
+
     def _preflight_worker(self) -> None:
         try:
             self._log("开始环境检测…")
             items = self.preflight.check_all(self._log)
+            items = self._auto_start_appium(items)
             self._preflight_items = items
             self._preflight_ready = all(
                 i["ok"] for i in items if i.get("required", True))

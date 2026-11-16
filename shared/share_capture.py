@@ -117,17 +117,22 @@ class SharePlatformAdapter:
     share_icon_selectors: list[str] = field(default_factory=list)
     # 一条 assistant 回答/轮次的容器；用于把扫描限制在当前消息行。
     message_selectors: list[str] = field(default_factory=list)
+    # 豆包等平台点击分享入口后才出现“复制链接”，点击前扫描既无效又可能
+    # 耗尽 deadline；置 False 可直接进入分享入口点击。
+    direct_copy_before_trigger: bool = True
 
 
 def _adapter(code: str, triggers: list[str] | None = None,
              copies: list[str] | None = None,
              answers: list[str] | None = None,
              icons: list[str] | None = None,
-             messages: list[str] | None = None) -> SharePlatformAdapter:
+             messages: list[str] | None = None,
+             pre_copy: bool = True) -> SharePlatformAdapter:
     return SharePlatformAdapter(
         platform_code=code,
         share_trigger_selectors=triggers or [DEFAULT_TRIGGERS],
         share_copy_selectors=copies or [DEFAULT_COPIES],
+        direct_copy_before_trigger=pre_copy,
         share_modal_selectors=[
             '[role="dialog"]', '[role="menu"]', '[class*="share"]',
             '[class*="modal"]', '[class*="dialog"]', '[class*="popover"]',
@@ -184,7 +189,14 @@ ADAPTERS: dict[str, SharePlatformAdapter] = {
         # 2026-11-09 实测：回答工具栏有直接分享按钮，优先精确命中。
         '[data-testid="message_action_share"]',
         DEFAULT_TRIGGERS,
-    ], messages=['[data-testid="receive_message"]']),
+    ], copies=[
+        # 2026-11-16 实测：点分享后进入“选择对话”，底部出现
+        # “分享图片 / 复制链接”；复制按钮是稳定 data-testid。
+        'button[data-testid="thread_share_copy_btn"]',
+        DEFAULT_COPIES,
+    ], messages=['[data-testid="receive_message"]'],
+        # 点击前扫描不到“复制链接”，只会白耗 deadline。
+        pre_copy=False),
     "kimi": _adapter("kimi", answers=[
         # 2026-11-09 实测：回答单元是 .chat-content-item-assistant；
         # [class*="markdown"] 会命中正文里的 markdown-table，不能作为 scope。
@@ -415,7 +427,9 @@ class ShareUrlCapturer:
                 # 复制入口不需要先打开分享菜单；如果放到通用分享入口扫描之后，
                 # 扫描会耗尽 deadline，私有链接分类和 clipboard_unchanged
                 # 都不会被记录（Codex 2026-11-12 P0）。
-                if self._try_direct_copy(result, attempt_errors):
+                # 豆包等平台复制入口在分享选择栏里，点击前扫描只会耗 deadline。
+                if (self.adapter.direct_copy_before_trigger
+                        and self._try_direct_copy(result, attempt_errors)):
                     return self._finish(result, started)
                 clicked = False
                 if not self._expired():
@@ -1681,6 +1695,31 @@ class ShareUrlCapturer:
         copies = self.selectors.get("share_copy") or self.adapter.share_copy_selectors
         if isinstance(copies, str):
             copies = [copies]
+        # 平台精确复制入口（如豆包 thread_share_copy_btn）：点击分享后才会
+        # 显示，直接按 data-testid 命中，避免整页文字扫描拖慢/超时。
+        precise: list[str] = []
+        for source in (copies, self.adapter.share_copy_selectors):
+            if isinstance(source, str):
+                source = [source]
+            precise.extend(str(x or "").strip() for x in (source or []))
+        for selector in precise:
+            selector = str(selector or "").strip()
+            if "data-testid" not in selector:
+                continue
+            if self._expired():
+                return False
+            try:
+                item = self._visible_first(self.page.locator(selector))
+            except Exception:
+                item = None
+            if item is None or self._is_link(item):
+                continue
+            try:
+                item.click(timeout=2500)
+                self.page.wait_for_timeout(500)
+                return True
+            except Exception:
+                continue
         for root in self._modal_roots():
             for selector in copies:
                 selector = str(selector or "").strip()

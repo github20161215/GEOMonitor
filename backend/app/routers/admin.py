@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import csv
 import hashlib
+import http.client
 import io
 import json
 import re
@@ -831,12 +832,33 @@ def _check_link_url(url: str, brand_name: str) -> dict:
         if e.code in (403, 412, 418, 429):
             return {"status": "blocked", "brand_mention": 0, "message": f"平台反爬拦截（HTTP {e.code}），链接需人工打开核验"}
         return {"status": "unreachable", "brand_mention": 0, "message": f"HTTP {e.code}"}
+    except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+            ConnectionResetError, BrokenPipeError):
+        # 目标站 WAF 对云服务器出口 IP 直接断开（Empty reply），真实浏览器
+        # 通常仍能打开；不能判成链接失效，标为反爬拦截待人工核验。
+        return {"status": "blocked", "brand_mention": 0,
+                "message": "目标站拒绝服务器访问（空响应/连接被重置），"
+                           "链接本身可能正常，需人工打开核验"}
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", None)
+        if isinstance(reason, (http.client.RemoteDisconnected,
+                               http.client.BadStatusLine,
+                               ConnectionResetError, BrokenPipeError)):
+            return {"status": "blocked", "brand_mention": 0,
+                    "message": "目标站拒绝服务器访问（空响应/连接被重置），"
+                               "链接本身可能正常，需人工打开核验"}
+        return {"status": "unreachable", "brand_mention": 0,
+                "message": f"无法访问：{str(e)[:200]}"}
     except Exception as e:
         return {"status": "unreachable", "brand_mention": 0, "message": f"无法访问：{str(e)[:200]}"}
 
 
 class ArticleLinkCreate(BaseModel):
     url: str
+
+
+class ArticleLinkRename(BaseModel):
+    platform_name: str
 
 
 def _link_rows(db: Session, article_id: str) -> list[dict]:
@@ -873,6 +895,16 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
         raise HTTPException(400, "请填写 http(s):// 开头的发布链接")
     brand = db.get(m.Brand, a.brand_id)
     code, name = _detect_platform(url, brand)
+    # 自动识别为“其他平台”时，优先沿用文章已手动填写的发布平台名，
+    # 避免同一发布链接同时被算成「凤凰科技网」+「其他平台」两个平台。
+    generic_names = ("", "其他平台", "其他")
+    if code == "other":
+        labels = [str(x).strip() for x in (a.published_platforms or [])
+                  if str(x).strip() and str(x).strip() not in generic_names]
+        pub_url = (a.publish_url or "").strip().rstrip("/")
+        link_url = url.rstrip("/")
+        if labels and (len(set(labels)) == 1 or (pub_url and link_url == pub_url)):
+            name = labels[0]
     link = m.ArticleLink(
         id=_new_id(), brand_id=a.brand_id, article_id=a.id,
         platform=code, platform_name=name, url=url, status="pending",
@@ -894,6 +926,49 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
     _audit(db, "关联文章链接（开始追踪）", "article", a.id, {"title": a.title, "url": url, "platform": name})
     db.commit()
     return {"link": row(link), "article_state": a.article_state, "platforms": a.published_platforms}
+
+
+@router.patch("/articles/links/{link_id}")
+def article_link_rename(link_id: str, payload: ArticleLinkRename,
+                        db: Session = Depends(get_db)):
+    """手写追踪链接的平台名（其他平台可自定义，填什么显示什么）。
+
+    留空回退为「其他平台」。同步文章 published_platforms：旧名没有其他链接
+    继续使用时替换为新名，避免同一链接被算成两个平台。
+    """
+    x = db.get(m.ArticleLink, link_id)
+    if not x:
+        raise HTTPException(404, "link not found")
+    old = (x.platform_name or "").strip()
+    name = (payload.platform_name or "").strip()[:64] or "其他平台"
+    if name != old:
+        a = db.get(m.Article, x.article_id)
+        if a:
+            _assert_owner_or_public(a)
+        x.platform_name = name
+        if a:
+            platforms = [str(p).strip() for p in (a.published_platforms or [])
+                         if str(p).strip()]
+            still_used = db.query(m.ArticleLink.id).filter(
+                m.ArticleLink.article_id == a.id,
+                m.ArticleLink.id != x.id,
+                m.ArticleLink.platform_name == old,
+            ).first() is not None
+            if old and not still_used:
+                platforms = [name if p == old else p for p in platforms]
+            if name not in platforms:
+                platforms.append(name)
+            a.published_platforms = list(dict.fromkeys(platforms))
+            a.updated_at = now_cn()
+        _audit(db, "修改追踪链接平台名", "article", x.article_id,
+               {"link_id": x.id, "url": x.url, "old": old, "new": name})
+        db.commit()
+    d = row(x)
+    d["brand_mention"] = bool(x.brand_mention)
+    d["last_checked_at"] = (x.last_checked_at.strftime("%Y-%m-%d %H:%M")
+                            if x.last_checked_at else "")
+    a = db.get(m.Article, x.article_id)
+    return {"link": d, "article_platforms": (a.published_platforms if a else [])}
 
 
 @router.delete("/articles/links/{link_id}")
@@ -956,6 +1031,100 @@ def article_links_check_all(article_id: str, db: Session = Depends(get_db)):
     db.commit()
     _audit(db, "检测追踪链接", "article", article_id, {"count": len(results)})
     return {"list": results, "checked": len(results)}
+
+
+@router.get("/articles/links/{link_id}/citations")
+def article_link_citations(link_id: str, limit: int = 200,
+                           db: Session = Depends(get_db)):
+    """某条发布链接对应的信源（citations）及其所属对话。
+
+    匹配口径：
+    - 信源 URL 精确等于登记链接（去尾斜杠），或以该链接开头后接 ?/#（平台
+      分享链接常带 query 或尾斜杠）；
+    - 信源标题与文章标题完全一致（兜底，覆盖短链/跳转后 URL 不一致的情况）。
+    """
+    x = db.get(m.ArticleLink, link_id)
+    if not x:
+        raise HTTPException(404, "link not found")
+    article = db.get(m.Article, x.article_id)
+    if article:
+        _assert_owner_or_public(article, "查看")
+    title = (article.title or "").strip() if article else ""
+    base = (x.url or "").strip().rstrip("/")
+    conds = []
+    if base:
+        esc = (base.replace("\\", "\\\\")
+                   .replace("%", "\\%").replace("_", "\\_"))
+        conds.extend([
+            m.Citation.url == base,
+            m.Citation.url == base + "/",
+            m.Citation.url.like(f"{esc}?%", escape="\\"),
+            m.Citation.url.like(f"{esc}/?%", escape="\\"),
+            m.Citation.url.like(f"{esc}#%", escape="\\"),
+        ])
+    if title:
+        conds.append(m.Citation.title == title)
+    link_info = {"id": x.id, "url": x.url or "",
+                 "platform_name": x.platform_name or "",
+                 "article_title": title}
+    if not conds:
+        return {"link": link_info, "total": 0, "answers": 0,
+                "platforms": [], "list": []}
+
+    limit = max(1, min(int(limit or 200), 500))
+    query = (db.query(m.Citation, m.AnswerRecord)
+             .join(m.AnswerRecord, m.Citation.answer_id == m.AnswerRecord.id)
+             .filter(m.AnswerRecord.brand_id == x.brand_id, or_(*conds)))
+    total = query.count()
+    answers = (
+        db.query(func.count(func.distinct(m.Citation.answer_id)))
+        .join(m.AnswerRecord, m.Citation.answer_id == m.AnswerRecord.id)
+        .filter(m.AnswerRecord.brand_id == x.brand_id, or_(*conds))
+        .scalar()
+    ) or 0
+    platform_rows = (
+        db.query(m.AnswerRecord.platform_code, func.count(m.Citation.id))
+        .join(m.Citation, m.Citation.answer_id == m.AnswerRecord.id)
+        .filter(m.AnswerRecord.brand_id == x.brand_id, or_(*conds))
+        .group_by(m.AnswerRecord.platform_code)
+        .all()
+    )
+    rows = (query.order_by(m.AnswerRecord.collected_at.desc())
+            .limit(limit).all())
+    items = []
+    for c, ar in rows:
+        cu = (c.url or "").strip()
+        url_match = bool(base and (
+            cu == base or cu == base + "/"
+            or cu.startswith(base + "?") or cu.startswith(base + "/?")
+            or cu.startswith(base + "#")))
+        code = ar.platform_code or ""
+        items.append({
+            "citation_id": c.id,
+            "url": c.url or "",
+            "title": c.title or "",
+            "domain": c.domain or "",
+            "match": "url" if url_match else "title",
+            "answer_id": ar.id,
+            "platform_code": code,
+            "platform_label": _platform_label(code) if code else "",
+            "query_str": ar.query_str or "",
+            "collected_at": (ar.collected_at.strftime("%Y-%m-%d %H:%M")
+                             if ar.collected_at else ""),
+            "answer_excerpt": (ar.answer_text or "")[:300],
+        })
+    return {
+        "link": link_info,
+        "total": total,
+        "answers": answers,
+        "platforms": [
+            {"code": code or "",
+             "label": _platform_label(code) if code else "",
+             "count": count}
+            for code, count in sorted(platform_rows, key=lambda kv: -kv[1])
+        ],
+        "list": items,
+    }
 
 
 class ArticleImportLocal(BaseModel):
@@ -1234,6 +1403,24 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
         label = _platform_label(payload.publish_platform.strip())
         a.published_platforms = [label] if label else []
         changed["publish_platform"] = label or "（已清空）"
+        # 手动填写的平台名同步到同 URL 的「其他平台」追踪链接，避免列表里
+        # 同一发布链接被算成「凤凰科技网」+「其他平台」两个平台。
+        if label and label not in ("其他平台", "其他"):
+            target = (a.publish_url or "").strip().rstrip("/")
+            for lk in db.query(m.ArticleLink).filter(
+                    m.ArticleLink.article_id == a.id).all():
+                if (lk.platform_name or "").strip() in ("", "其他平台", "其他"):
+                    if target and (lk.url or "").strip().rstrip("/") == target:
+                        lk.platform_name = label
+    # 「已追踪」必须有追踪链接或发布链接；清空发布链接且没有关联链接时
+    # 自动退回「发布中」，避免文章停在空链接的已追踪状态。
+    has_link = db.query(m.ArticleLink.id).filter(
+        m.ArticleLink.article_id == a.id).first() is not None
+    if a.article_state == "tracked" and not has_link and not (a.publish_url or "").strip():
+        if payload.article_state == "tracked":
+            raise HTTPException(400, "请先添加关联链接或填写发布链接，再标记为已追踪")
+        a.article_state = "publishing"
+        changed["article_state"] = "publishing"
     if payload.summary is not None:
         a.summary = payload.summary[:500]
         changed["summary"] = a.summary
@@ -1247,28 +1434,71 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
 
 
 @router.get("/articles/domain-ranking")
-def article_domain_ranking(brand_id: str, days: int = 30, limit: int = 10, db: Session = Depends(get_db)):
-    """文章引用域名排行：citations 按 brand + 时间窗实算（对齐内容管理页右侧栏）。"""
-    from datetime import timedelta
+def article_domain_ranking(brand_id: str, days: int = 30, limit: int = 10,
+                           query_id: str = "", db: Session = Depends(get_db)):
+    """文章引用域名排行：citations 按 brand + 时间窗实算（对齐内容管理页右侧栏）。
 
-    from sqlalchemy import func
-
+    query_id 非空时只统计该提问的回答（内容管理按提问筛选时跟随）。
+    """
     _brand_or_404(db, brand_id)
     cutoff = now_cn() - timedelta(days=days)
+    filters = [
+        m.AnswerRecord.brand_id == brand_id,
+        m.AnswerRecord.collected_at >= cutoff,
+        m.Citation.domain != "",
+    ]
+    if query_id:
+        filters.append(m.AnswerRecord.prompt_id == query_id)
     rows = (
         db.query(m.Citation.domain, func.count(m.Citation.id).label("cnt"))
         .join(m.AnswerRecord, m.AnswerRecord.id == m.Citation.answer_id)
-        .filter(
-            m.AnswerRecord.brand_id == brand_id,
-            m.AnswerRecord.collected_at >= cutoff,
-            m.Citation.domain != "",
-        )
+        .filter(*filters)
         .group_by(m.Citation.domain)
         .order_by(func.count(m.Citation.id).desc())
         .limit(max(1, min(limit, 50)))
         .all()
     )
-    return {"list": [{"domain": d, "count": c} for d, c in rows], "days": days}
+    return {"list": [{"domain": d, "count": c} for d, c in rows],
+            "days": days, "query_id": query_id}
+
+
+@router.get("/articles/citation-url-ranking")
+def article_citation_url_ranking(brand_id: str, days: int = 30, limit: int = 10,
+                                 query_id: str = "", db: Session = Depends(get_db)):
+    """AI 引用信源 URL 排行：按 citation.url 聚合，带标题与域名。
+
+    与域名排行同一时间窗/筛选口径；query_id 非空时只统计该提问的回答。
+    """
+    _brand_or_404(db, brand_id)
+    cutoff = now_cn() - timedelta(days=days)
+    filters = [
+        m.AnswerRecord.brand_id == brand_id,
+        m.AnswerRecord.collected_at >= cutoff,
+        m.Citation.url != "",
+    ]
+    if query_id:
+        filters.append(m.AnswerRecord.prompt_id == query_id)
+    cnt = func.count(m.Citation.id)
+    rows = (
+        db.query(
+            m.Citation.url.label("url"),
+            func.max(m.Citation.title).label("title"),
+            func.max(m.Citation.domain).label("domain"),
+            cnt.label("cnt"),
+        )
+        .join(m.AnswerRecord, m.AnswerRecord.id == m.Citation.answer_id)
+        .filter(*filters)
+        .group_by(m.Citation.url)
+        .order_by(cnt.desc())
+        .limit(max(1, min(limit, 50)))
+        .all()
+    )
+    return {
+        "list": [{"url": u or "", "title": t or "", "domain": d or "",
+                  "count": c} for u, t, d, c in rows],
+        "days": days,
+        "query_id": query_id,
+    }
 
 
 # --------------------------------------------------------------------------

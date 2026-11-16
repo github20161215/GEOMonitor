@@ -78,7 +78,60 @@ def run_case(baseline_id: str, poll_ids: list[str]):
     return state, agent_args
 
 
+class FakePreflight:
+    """只关心 Appium 安装/Server 两个检测项。"""
+
+    def __init__(self, installed: bool, server_ok: bool):
+        self.installed = installed
+        self.server_ok = server_ok
+        self.starts = 0
+        self.checks = 0
+
+    def check_all(self, log):
+        self.checks += 1
+        return [
+            {"key": "appium", "name": "Appium 2", "ok": self.installed,
+             "detail": "", "fixable": True, "required": True},
+            {"key": "appium_server", "name": "Appium Server", "ok": self.server_ok,
+             "detail": "" if self.server_ok else "未运行", "fixable": True,
+             "required": True},
+        ]
+
+    def start_appium(self, log):
+        self.starts += 1
+        if self.installed:
+            self.server_ok = True
+
+
+def check_auto_appium() -> None:
+    # Appium 已安装、Server 未运行：检测阶段自动拉起，复检后 READY。
+    host = android_host.AndroidHost(tempfile.mkdtemp(prefix="ab_android_"))
+    host.preflight = FakePreflight(installed=True, server_ok=False)
+    host._preflight_worker()
+    assert host._preflight_ready, host.state()
+    assert host.preflight.starts == 1, host.preflight.starts
+    assert host.preflight.checks == 2, host.preflight.checks
+    assert all(i["ok"] for i in host._preflight_items), host._preflight_items
+
+    # Appium 未安装：不要盲目启动，仍按缺失项提示一键安装。
+    host2 = android_host.AndroidHost(tempfile.mkdtemp(prefix="ab_android_"))
+    host2.preflight = FakePreflight(installed=False, server_ok=False)
+    host2._preflight_worker()
+    assert not host2._preflight_ready, host2.state()
+    assert host2.preflight.starts == 0, host2.preflight.starts
+
+    # Server 已就绪：不重复启动，也不额外复检。
+    host3 = android_host.AndroidHost(tempfile.mkdtemp(prefix="ab_android_"))
+    host3.preflight = FakePreflight(installed=True, server_ok=True)
+    host3._preflight_worker()
+    assert host3._preflight_ready, host3.state()
+    assert host3.preflight.starts == 0, host3.preflight.starts
+    assert host3.preflight.checks == 1, host3.preflight.checks
+
+
 def main() -> None:
+    check_auto_appium()
+
     # 环境未 READY 时必须拒绝启动
     not_ready = android_host.AndroidHost(tempfile.mkdtemp(prefix="ab_android_"))
     try:

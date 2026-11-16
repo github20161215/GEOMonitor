@@ -3787,8 +3787,13 @@ async function renderArticles() {
     : "";
 
   let ranking = [];
+  let urlRanking = [];
+  const rankQuery = artState.queryId ? `&query_id=${encodeURIComponent(artState.queryId)}` : "";
   try {
-    ranking = (await adminApi(`/articles/domain-ranking?brand_id=${BRAND_ID}&days=30&limit=10`)).list || [];
+    ranking = (await adminApi(`/articles/domain-ranking?brand_id=${BRAND_ID}&days=30&limit=10${rankQuery}`)).list || [];
+  } catch (e) {}
+  try {
+    urlRanking = (await adminApi(`/articles/citation-url-ranking?brand_id=${BRAND_ID}&days=30&limit=10${rankQuery}`)).list || [];
   } catch (e) {}
   const tagStat = {};
   list.forEach(a => (a.tags || []).forEach(x => { tagStat[x] = (tagStat[x] || 0) + 1; }));
@@ -3872,13 +3877,27 @@ async function renderArticles() {
           <div style="display:flex;gap:6px;flex-wrap:wrap">${tagChips || '<span style="font-size:12px;color:#94a3b8">暂无标签，点右上角链接查看</span>'}</div>
         </div>
         <div class="card">
-          <div class="card-title"><h3 style="font-size:14px" title="数据来源：AI 采集时，各 AI 引擎回答本品牌提问所引用的信源网站域名（按被引用次数排序）">AI 引用域名排行</h3><span>近 30 天</span></div>
+          <div class="card-title"><h3 style="font-size:14px" title="数据来源：AI 采集时，各 AI 引擎回答本品牌提问所引用的信源网站域名（按被引用次数排序）">AI 引用域名排行</h3><span>近 30 天${artState.queryId ? " · 当前提问" : ""}</span></div>
           ${ranking.length ? ranking.map((r, i) => `
             <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px dashed #f1f5f9;font-size:12px">
               <span style="width:18px;color:#94a3b8">${i + 1}</span>
               <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" class="code">${esc(r.domain)}</span>
               <b>${r.count}</b>
             </div>`).join("") : '<div style="font-size:12px;color:#94a3b8">暂无引用数据（采集后自动累计）</div>'}
+        </div>
+        <div class="card" style="margin-top:14px">
+          <div class="card-title"><h3 style="font-size:14px" title="数据来源：AI 回答引用的信源链接，按 URL 聚合；显示标题、URL 与引用次数">AI 引用信源排行</h3><span>近 30 天${artState.queryId ? " · 当前提问" : ""}</span></div>
+          ${urlRanking.length ? urlRanking.map((r, i) => `
+            <div style="padding:6px 0;border-bottom:1px dashed #f1f5f9">
+              <div style="display:flex;gap:6px;align-items:center;font-size:12px">
+                <span style="width:18px;color:#94a3b8">${i + 1}</span>
+                <span style="flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.title || r.url)}">${esc(r.title || r.domain || "未命名信源")}</span>
+                <b>${r.count}</b>
+              </div>
+              <div style="margin-left:24px;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                ${safeCitationLink(r.url, { className: "code", title: "点击打开信源", style: "display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none" })}
+              </div>
+            </div>`).join("") : '<div style="font-size:12px;color:#94a3b8">暂无信源引用（采集后自动累计）</div>'}
         </div>
       </div>
     </div>`;
@@ -3924,13 +3943,13 @@ async function openArticleLinksModal(articleId) {
         <b>为什么发布后还要监控？</b>文章离开本系统后就归平台管了：第三方平台可能拒审、折叠、限流、设为仅自己可见甚至删除。
         「可达性」检查链接是否还公开能打开；「品牌命中」不是怕品牌消失，而是<b>验证页面真实公开可见的探针</b>——
         如果文章被折叠成仅自己可见或正文没渲染出来，抓取时就检测不到品牌，等于这篇文章对 AI 引擎不存在（GEO 的核心前提）。
-        登记第一条链接后，文章状态自动变为「已追踪」。
+        <b>点击平台标签可手写平台名</b>（填什么显示什么，留空 = 其他平台）。登记第一条链接后，文章状态自动变为「已追踪」。
       </div>
       ${links.map(l => {
         const sm = LINK_STATUS_MAP[l.status] || ["未知", "gray"];
         return `<div style="border:1px solid #eef2f7;border-radius:10px;padding:10px 12px;margin-bottom:8px">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <span class="tag blue" style="cursor:default">${esc(l.platform_name || "未知平台")}</span>
+            <span class="tag blue" style="cursor:pointer" title="点击修改平台名（填什么显示什么，留空 = 其他平台）" data-lid="${esc(l.id)}" data-pname="${esc(l.platform_name || "")}" onclick="alRename(this)">${esc(l.platform_name || "未知平台")}</span>
             ${safeCitationLink(l.url, { className: "code", title: "点击打开", style: "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none" })}
             <span class="tag ${sm[1]}">${sm[0]}</span>
             ${l.brand_mention ? '<span class="tag green" style="cursor:default">命中品牌名</span>' : ""}
@@ -3938,6 +3957,7 @@ async function openArticleLinksModal(articleId) {
           <div style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:11px;color:#94a3b8">
             <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.last_message || "")}">${esc(l.last_message || "尚未检测")}${l.last_checked_at ? " · " + esc(l.last_checked_at) : ""} · 已检测 ${l.check_count || 0} 次</span>
             ${rowBtn("检测", `alCheck('${l.id}')`)}
+            ${rowBtn("信源关联", `alCitations('${l.id}')`)}
             ${rowBtn("删除", `alDelete('${l.id}')`)}
           </div>
         </div>`;
@@ -3984,6 +4004,82 @@ async function openArticleLinksModal(articleId) {
     if (msg) { msg.style.color = ""; msg.textContent = "正在逐条抓取检测…"; }
     try { await adminApi(`/articles/${articleId}/links/check-all`, { method: "POST" }); }
     catch (e) { toast("检测失败：" + e.message, false); }
+    await refresh(); renderArticles();
+  };
+  /* 信源关联：列出引用这条发布链接的信源（URL/标题命中）及其对话 */
+  window.alCitations = async (linkId) => {
+    document.querySelectorAll("#alCitMask").forEach(m => m.remove());
+    const mask = document.createElement("div");
+    mask.id = "alCitMask";
+    Object.assign(mask.style, {
+      position: "fixed", inset: "0", background: "rgba(15,23,42,.45)", zIndex: 95,
+      display: "flex", alignItems: "center", justifyContent: "center",
+    });
+    mask.innerHTML = `
+      <div style="background:#fff;border-radius:14px;width:min(860px,94vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden">
+        <div style="display:flex;align-items:center;gap:8px;padding:16px 20px;border-bottom:1px solid #f1f5f9">
+          <b style="font-size:15px;flex:1">信源关联</b>
+          <button class="btn" id="alCitClose">关闭</button>
+        </div>
+        <div id="alCitBody" style="padding:16px 20px;overflow-y:auto">
+          <div style="color:#94a3b8;font-size:13px">正在匹配信源…</div>
+        </div>
+      </div>`;
+    mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
+    document.body.appendChild(mask);
+    mask.querySelector("#alCitClose").onclick = () => mask.remove();
+    const body = mask.querySelector("#alCitBody");
+    try {
+      const d = await adminApi(`/articles/links/${linkId}/citations`);
+      const rows = d.list || [];
+      const link = d.link || {};
+      const platName = (code) => ({
+        doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
+        kimi: "Kimi", chatgpt: "ChatGPT", gemini: "Gemini", claude: "Claude",
+        wenxin: "文心一言", perplexity: "Perplexity",
+      }[code] || code || "其他平台");
+      const plats = (d.platforms || []).map(p =>
+        `<span class="tag blue" style="cursor:default">${esc(platName(p.code))} ${p.count}</span>`).join("");
+      body.innerHTML = `
+        <div style="font-size:12px;color:#64748b;margin-bottom:10px;line-height:1.7;background:#f8fafc;border-radius:8px;padding:8px 12px">
+          匹配口径：信源 URL 命中登记链接，或信源标题与文章标题一致。
+          共 <b>${d.total || 0}</b> 条信源，涉及 <b>${d.answers || 0}</b> 个对话${rows.length < (d.total || 0) ? `，当前显示前 ${rows.length} 条` : ""}。
+          ${link.url ? `<br>登记链接：<span class="code">${esc(link.url)}</span>` : ""}
+        </div>
+        ${plats ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">${plats}</div>` : ""}
+        ${rows.map(r => `
+          <div style="border:1px solid #eef2f7;border-radius:10px;padding:10px 12px;margin-bottom:8px">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:4px">
+              <span class="tag blue" style="cursor:default">${esc(platName(r.platform_code))}</span>
+              <span class="tag ${r.match === "url" ? "green" : "gray"}" style="cursor:default">${r.match === "url" ? "链接匹配" : "标题匹配"}</span>
+              <span style="font-size:11px;color:#94a3b8">${esc(r.collected_at || "")}</span>
+            </div>
+            <div style="font-size:13px;font-weight:600;color:#0f172a;margin-bottom:2px">${esc(r.title || r.domain || "信源")}</div>
+            ${r.url ? `<div style="margin:2px 0 4px">${safeCitationLink(r.url, { className: "code", title: "点击打开信源", style: "display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#2563eb;text-decoration:none" })}</div>` : ""}
+            <div style="font-size:12px;color:#334155;margin-top:4px"><b>提问：</b>${esc(r.query_str || "-")}</div>
+            <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6"><b>对话摘要：</b>${esc(r.answer_excerpt || "-")}</div>
+          </div>`).join("") || `<div style="color:#94a3b8;font-size:13px;padding:12px 0">没有找到引用这个链接的信源。</div>`}
+      `;
+    } catch (e) {
+      body.innerHTML = `<div style="color:#b91c1c;font-size:13px">读取失败：${esc(e.message || e)}</div>`;
+    }
+  };
+  /* 点击平台标签手写平台名：填什么显示什么，留空回退为「其他平台」 */
+  window.alRename = async (el) => {
+    const linkId = el.dataset.lid;
+    const current = el.dataset.pname || "";
+    const input = prompt("平台名称（填什么显示什么；留空 = 其他平台）",
+      current === "其他平台" ? "" : current);
+    if (input === null) return;
+    try {
+      await adminApi(`/articles/links/${linkId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ platform_name: input.trim() }),
+      });
+      toast("平台名已更新");
+    } catch (e) {
+      toast("更新失败：" + e.message, false);
+    }
     await refresh(); renderArticles();
   };
 

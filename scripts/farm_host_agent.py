@@ -47,6 +47,10 @@ UI2_TEST = "io.appium.uiautomator2.server.test"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+class NoShareLink(RuntimeError):
+    """回答已完成但页面没有分享入口（例如千问购物/Agent 回答）。"""
+
+
 def run(cmd, timeout=30):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
@@ -202,6 +206,7 @@ class HostAgent:
         try:
             from appium import webdriver
             from appium.options.android import UiAutomator2Options
+            from appium.webdriver.client_config import AppiumClientConfig
             from appium.webdriver.common.appiumby import AppiumBy  # noqa: F401
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(
@@ -220,7 +225,11 @@ class HostAgent:
         # 不限制等待具体 Activity，否则 Session 会报 never started。
         options.set_capability("appium:appWaitActivity", "*")
         options.set_capability("appium:androidInstallTimeout", 300000)
-        return webdriver.Remote(self.appium_url, options=options)
+        # 单条 Appium HTTP 命令最多等 60 秒：Ui2 卡死/页面无响应时快速失败，
+        # 不允许分享面板、找按钮这类调用无限挂住整批任务。
+        client_config = AppiumClientConfig(self.appium_url, timeout=60)
+        return webdriver.Remote(
+            self.appium_url, options=options, client_config=client_config)
 
     @staticmethod
     def _tap(driver, element):
@@ -295,11 +304,14 @@ class HostAgent:
         value = m.group(1)
         try:
             decoded = base64.b64decode(value).decode("utf-8")
-            if decoded.startswith("http"):
-                return decoded
+            if "http" in decoded:
+                value = decoded
         except Exception:  # noqa: BLE001
             pass
-        return value
+        # Kimi 等平台复制的是“点击查看 Kimi 的对话 https://…”整段文本，
+        # 不能要求剪贴板以 http 开头，直接从文本里提取第一个 URL。
+        m2 = re.search(r'https?://[^\s，。；、）)"\']+', value or "")
+        return m2.group(0) if m2 else ""
 
     @staticmethod
     def _link_matches_platform(platform: str, url: str) -> bool:
@@ -332,12 +344,19 @@ class HostAgent:
             self.log(f"[job] 剪贴板链接平台不匹配：{host}")
         return ""
 
+    def _force_stop_other_apps(self, package):
+        """清掉其他 AI App 的悬浮窗/教程页，避免盖住当前 App 的发送键。"""
+        for pkg in set(PLATFORM_PACKAGES.values()):
+            if pkg and pkg != package:
+                self.adb("shell", "am", "force-stop", pkg)
+
     def type_query(self, query, package):
         """adb 启动/点击 + Appium 只做 mobile:type。"""
         w, h = self.screen_size()
         # 扫码后自动执行：先把屏幕唤醒并收起锁屏，避免息屏导致输入失败。
         self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         self.adb("shell", "wm", "dismiss-keyguard")
+        self._force_stop_other_apps(package)
         self.adb("shell", "am", "force-stop",
                  "io.appium.uiautomator2.server")
         self.adb("shell", "am", "force-stop",
@@ -519,8 +538,21 @@ class HostAgent:
                     continue
                 visible = [e for e in els if e.is_displayed()]
                 if visible:
-                    # 回答操作栏在页面靠下，取最后一个匹配，避免顶部工具栏。
-                    return visible[-1]
+                    # 回答操作栏在页面靠下：取 y 最大（最靠下）的匹配，
+                    # 避免点到顶部工具栏或正文里的“分享”文字。
+                    def _y(el):
+                        try:
+                            return el.rect.get("y", 0)
+                        except Exception:  # noqa: BLE001
+                            return 0
+                    try:
+                        height = driver.get_window_size()["height"]
+                    except Exception:  # noqa: BLE001
+                        height = 0
+                    if height:
+                        visible = [e for e in visible if _y(e) > height * 0.15]
+                    if visible:
+                        return max(visible, key=_y)
         return None
 
     def _dismiss_blockers(self, driver, package):
@@ -574,6 +606,8 @@ class HostAgent:
                  {"device_id": self.device_id, "state": "running"})
         # 从干净首页开始，避免上次会话/弹窗影响输入框和分享入口。
         self.adb("shell", "am", "force-stop", package)
+        # 上一个平台的 App 可能停在悬浮窗/教程页，会盖住当前 App 的发送键。
+        self._force_stop_other_apps(package)
         # UiAutomator2 instrumentation 长时间运行会偶发崩溃；每轮先停掉，
         # 让 Appium 重新拉起一个干净的 instrumentation。
         self.adb("shell", "am", "force-stop", "io.appium.uiautomator2.server")
@@ -660,35 +694,40 @@ class HostAgent:
             share = None
             if package == "com.larus.nova":
                 w, h = self.screen_size()
+                scrolls = 0
                 while time.time() < deadline:
                     time.sleep(4)
-                    # 豆包回答操作栏不在当前视口时不会出现在控件树里；
-                    # 反复滚到最新回答底部，让「分享」进入可见区域。
+                    stop = self._find_clickable(driver, list(stop_markers))
+                    shares = _share_elements()
+                    if shares and not stop:
+                        share = shares[-1]
+                        stable += 1
+                        if stable >= 2:
+                            break
+                        continue
+                    stable = 0
+                    if stop:
+                        # 回答还在生成：不滚动，避免生成过程中屏幕上下抖。
+                        continue
+                    # 回答结束后最多滚 3 轮找操作栏；仍没有分享入口就跳过，
+                    # 不再无限滚动把屏幕抖到超时。
+                    if scrolls >= 3:
+                        raise NoShareLink("豆包回答已完成但找不到分享入口")
+                    scrolls += 1
                     for _ in range(4):
                         self.adb("shell", "input", "swipe",
                                  str(w // 2), str(int(h * 0.75)),
                                  str(w // 2), str(int(h * 0.25)), "250")
                         time.sleep(0.3)
-                    shares = _share_elements()
-                    if shares:
-                        share = shares[-1]
-                        stop = self._find_clickable(driver, list(stop_markers))
-                        if not stop:
-                            stable += 1
-                            if stable >= 2:
-                                break
-                        else:
-                            stable = 0
-                    else:
-                        stable = 0
                 if share is None:
-                    raise RuntimeError("回答结束但找不到分享按钮")
+                    raise NoShareLink("豆包回答已完成但找不到分享入口")
             else:
                 # Compose 页面 driver.page_source 会卡死；改用控件探测：
                 # “停止”消失且“分享”出现，连续两次即认为回答结束。
                 saw_stop = False
                 wait_started = time.time()
                 last_scroll = 0.0
+                scrolls = 0
                 while time.time() < deadline:
                     time.sleep(2)
                     stop = self._find_clickable(driver, list(stop_markers))
@@ -700,10 +739,14 @@ class HostAgent:
                         if stable >= 2:
                             break
                     elif (not stop
-                          and (saw_stop or time.time() - wait_started > 15)
+                          and (saw_stop or time.time() - wait_started > 90)
                           and time.time() - last_scroll > 6):
-                        # 分享入口通常在回答底部操作栏；每次只滚一下，
-                        # 避免连续上下拉但一直找不到按钮。
+                        # 只有回答结束（或长时间没有“停止”）后才滚动找分享，
+                        # 最多 3 次；仍没有分享入口就标记跳过，绝不无限空滚。
+                        if scrolls >= 3:
+                            raise NoShareLink(
+                                f"{package} 回答已完成但找不到分享入口")
+                        scrolls += 1
                         self._scroll_to_answer_bottom(driver, package)
                         last_scroll = time.time()
                         share_now = self._find_share(driver, package)
@@ -717,24 +760,44 @@ class HostAgent:
                         stable = 0
                 share = self._find_share(driver, package)
                 if not share:
-                    for _ in range(2):
-                        self._scroll_to_answer_bottom(driver, package)
-                    share = self._find_share(driver, package)
-                if not share:
                     menu = self._find_clickable(driver, ["更多", "More"])
                     if menu:
                         self._tap(driver, menu)
                         time.sleep(1)
                         share = self._find_share(driver, package)
                 if not share:
-                    raise RuntimeError("回答结束但找不到分享按钮")
+                    raise NoShareLink(f"{package} 回答已完成但找不到分享入口")
             before_summary = self.share_status()[0] if self.share_token else {}
             before_count = (int(before_summary.get("success", 0)) +
                             int(before_summary.get("failed", 0)))
             self._tap(driver, share)
-            time.sleep(1.5)
+            time.sleep(1.0)
             # 只认「复制链接」，不能用裸「复制」，否则会点到回答正文的复制。
-            copy = self._find_clickable(driver, ["复制链接", "Copy link"])
+            # 分享面板有动画/二次渲染，轮询等待而不是只看一次。
+            copy = None
+            for _ in range(6):
+                copy = self._find_clickable(driver, ["复制链接", "Copy link"])
+                if copy:
+                    break
+                time.sleep(0.8)
+            if not copy:
+                # 分享面板的选项是横向滚动的：Kimi 的「复制链接」在右侧，
+                # 不左滑时不可见，旧的固定坐标会误点「复制文本」。
+                size = driver.get_window_size()
+                sheet = self._find_clickable(
+                    driver, ["分享至", "生成图片", "导出Word", "复制文本",
+                             "保存图片", "分享到"])
+                if sheet:
+                    for _ in range(3):
+                        driver.swipe(
+                            int(size["width"] * 0.9), int(size["height"] * 0.93),
+                            int(size["width"] * 0.25), int(size["height"] * 0.93),
+                            300)
+                        time.sleep(1.0)
+                        copy = self._find_clickable(
+                            driver, ["复制链接", "Copy link"])
+                        if copy:
+                            break
             helper = self._find_clickable(driver, ["AnswerBit Helper"])
             ratios = {
                 "com.moonshot.kimichat": (0.968, 0.959),
@@ -762,7 +825,9 @@ class HostAgent:
                                  int(size["height"] * ratio[1]))])
                     url = self.grab_share_link(platform)
                 if not url:
-                    raise RuntimeError("未取到有效分享链接（剪贴板无匹配 URL）")
+                    # 分享面板没有复制出链接：按“无分享入口”快速跳过，
+                    # 不把整批拖成失败。
+                    raise NoShareLink("分享面板未复制出匹配的分享链接")
                 self.send_to_helper(job_id, platform, url)
             self.log(f"[job] {job_id} 已触发分享，等待 Helper 回传")
             if self.share_token:
@@ -782,6 +847,9 @@ class HostAgent:
                 else:
                     raise RuntimeError(
                         "分享已触发但 Helper 120 秒未回传（剪贴板可能不匹配）")
+        except NoShareLink:
+            # 交给主循环统一上报 skipped_no_share，避免被 host_appium_error 覆盖。
+            raise
         except Exception as exc:  # noqa: BLE001
             try:
                 self.api("POST", f"/jobs/{job_id}/state", {
@@ -813,6 +881,19 @@ class HostAgent:
                         continue
                     try:
                         self.execute_command(cmd)
+                    except NoShareLink as exc:
+                        # 回答完成但没有分享入口（购物/Agent 回答）：跳过，
+                        # 不计入 failed，也不让整批停在 running。
+                        self.log(f"[job] 无分享入口，跳过：{exc}")
+                        try:
+                            self.api("POST", f"/jobs/{cmd['job_id']}/state", {
+                                "device_id": self.device_id,
+                                "state": "failed",
+                                "error_code": "skipped_no_share",
+                                "error_message": str(exc)[:400],
+                            })
+                        except Exception as api_exc:  # noqa: BLE001
+                            self.log(f"[job] 状态上报失败：{api_exc}")
                     except Exception as exc:  # noqa: BLE001
                         self.log(f"[job] 执行失败：{exc}")
                         # 通用平台失败必须回写 failed，否则 job 会一直停在

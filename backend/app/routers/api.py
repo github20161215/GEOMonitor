@@ -2282,6 +2282,18 @@ def articles(
         ts = lk.last_checked_at.strftime("%Y-%m-%d %H:%M") if lk.last_checked_at else ""
         if ts > t["last_checked_at"]:
             t["last_checked_at"] = ts
+    # 修复历史脏数据：状态「已追踪」但既没有关联链接也没有发布链接，
+    # 说明追踪关系已不存在，退回「发布中」，避免内容管理里出现空链接已追踪。
+    repaired = False
+    for a in items:
+        if (a.article_state == "tracked"
+                and not (a.publish_url or "").strip()
+                and track_map.get(a.id, {}).get("link_count", 0) == 0):
+            a.article_state = "publishing"
+            a.updated_at = now_cn()
+            repaired = True
+    if repaired:
+        db.commit()
     # 「仅看我的」：发布链接命中品牌自有登记（官网域名 / 登记的发布链接）
     own_hosts, own_urls = _own_markers(db, brand_id)
     out = []
