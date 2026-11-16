@@ -5,7 +5,8 @@
 - 轮询 /api/farm/devices/{id}/host-commands；
 - 检查 Host/ADB/Appium/UiAutomator2/Appium Settings/AI App 并上报环境；
 - Helper 点击“开始采集”后，创建 UiAutomator2 Session，自动输入/发送/等待/分享；
-- 分享链接由 Helper App 回传，本 Agent 不上传正文。
+- 有分享链接时由 Helper App 回传；无分享入口时 Host 直接回传当前可见正文、
+  信源 URL 和手机截图。
 
 依赖（Host 机器）：
   pip install requests Appium-Python-Client
@@ -50,6 +51,10 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 class NoShareLink(RuntimeError):
     """回答已完成但页面没有分享入口（例如千问购物/Agent 回答）。"""
 
+    def __init__(self, message, direct_payload=None):
+        super().__init__(message)
+        self.direct_payload = dict(direct_payload or {})
+
 
 def run(cmd, timeout=30):
     try:
@@ -60,6 +65,17 @@ def run(cmd, timeout=30):
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except Exception as exc:  # noqa: BLE001
         return 1, f"{type(exc).__name__}: {exc}"
+
+
+def run_bytes(cmd, timeout=30):
+    try:
+        p = subprocess.run(
+            cmd, capture_output=True, timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return p.returncode, p.stdout or b"", p.stderr or b""
+    except Exception as exc:  # noqa: BLE001
+        return 1, b"", str(exc).encode("utf-8", "replace")
 
 
 class HostAgent:
@@ -112,6 +128,164 @@ class HostAgent:
         if r.status_code >= 400:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
         return r.json() if r.text.strip() else {}
+
+    def capture_screen_b64(self) -> str:
+        """直接通过 adb 抓当前屏幕，不依赖 Appium screenshot 接口。"""
+        code, out, err = run_bytes(
+            ["adb", "-s", self.serial, "exec-out", "screencap", "-p"],
+            timeout=20,
+        )
+        if code == 0 and out.startswith(b"\x89PNG\r\n\x1a\n"):
+            return base64.b64encode(out).decode("ascii")
+        self.log(
+            "[direct] 屏幕截图失败："
+            + (err or out)[:160].decode("utf-8", "replace")
+        )
+        return ""
+
+    @staticmethod
+    def _direct_payload_from_texts(texts, query: str) -> dict:
+        norm = lambda s: re.sub(
+            r"[\s？?！!。.，,、；;：:/／]+", "", str(s or "")
+        ).lower()
+        qn = norm(query)
+        urls: list[str] = []
+        lines: list[str] = []
+        seen = set()
+        noise = {
+            "分享", "分享回答", "分享与模型的对话", "复制", "复制链接",
+            "复制文本", "生成图片", "保存图片", "分享至", "更多",
+            "停止", "发送", "重新生成", "继续生成", "新对话", "新建对话",
+            "下载APP", "打开APP", "登录", "设置", "我的", "返回",
+        }
+        for value in texts:
+            text = re.sub(r"\s+", " ", str(value or "")).strip()
+            if not text:
+                continue
+            urls.extend(re.findall(
+                r'https?://[^\s，。；、）)\]"\']+', text))
+            n = norm(text)
+            if not n or (qn and (n == qn or (qn in n and len(n) <= len(qn) + 20))):
+                continue
+            if text in noise or re.fullmatch(r"\d{1,2}:\d{2}", text):
+                continue
+            if text in seen:
+                continue
+            seen.add(text)
+            lines.append(text)
+        urls = list(dict.fromkeys(urls))[:200]
+        return {
+            "answer_text": "\n".join(lines)[:100_000],
+            "citations": urls,
+            "screenshot_b64": "",
+            "complete": True,
+            "source": "android_screen",
+        }
+
+    def _direct_payload_from_driver(self, driver, query: str) -> dict:
+        """从当前可见控件提取正文和 URL；失败时仍返回截图。"""
+        texts: list[str] = []
+        try:
+            from appium.webdriver.common.appiumby import AppiumBy
+            elements = driver.find_elements(
+                AppiumBy.XPATH, "//*[@text or @content-desc]")
+            rows = []
+            for el in elements:
+                try:
+                    if not el.is_displayed():
+                        continue
+                    text = (el.get_attribute("text") or
+                            el.get_attribute("content-desc") or
+                            el.text or "").strip()
+                    if not text:
+                        continue
+                    rect = getattr(el, "rect", {}) or {}
+                    rows.append((
+                        int(rect.get("y") or 0),
+                        int(rect.get("x") or 0),
+                        text,
+                    ))
+                except Exception:  # noqa: BLE001
+                    continue
+            rows.sort(key=lambda row: (row[0], row[1]))
+            texts = [row[2] for row in rows]
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[direct] 读取页面文本失败：{exc}")
+        payload = self._direct_payload_from_texts(texts, query)
+        payload["screenshot_b64"] = self.capture_screen_b64()
+        return payload
+
+    def _direct_payload_from_adb(self, query: str) -> dict:
+        """DeepSeek 等 Compose 页面用 uiautomator dump 兜底提取可见文本。"""
+        texts: list[str] = []
+        code, out = run([
+            "adb", "-s", self.serial, "shell", "uiautomator", "dump",
+            "--compressed", "/sdcard/answerbit-direct.xml",
+        ], timeout=20)
+        if code == 0:
+            code, xml, _err = run([
+                "adb", "-s", self.serial, "shell", "cat",
+                "/sdcard/answerbit-direct.xml",
+            ], timeout=20)
+            if code == 0 and xml.strip():
+                try:
+                    root = ET.fromstring(xml)
+                    rows = []
+                    for node in root.iter("node"):
+                        text = (node.attrib.get("text") or
+                                node.attrib.get("content-desc") or "").strip()
+                        if not text:
+                            continue
+                        m = re.search(
+                            r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",
+                            node.attrib.get("bounds") or "",
+                        )
+                        y = int(m.group(2)) if m else 0
+                        x = int(m.group(1)) if m else 0
+                        rows.append((y, x, text))
+                    rows.sort(key=lambda row: (row[0], row[1]))
+                    texts = [row[2] for row in rows]
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"[direct] 解析 uiautomator dump 失败：{exc}")
+        payload = self._direct_payload_from_texts(texts, query)
+        payload["screenshot_b64"] = self.capture_screen_b64()
+        payload["source"] = "android_adb_screen"
+        return payload
+
+    def _no_share(self, message: str, *, driver=None, query: str = "") -> NoShareLink:
+        payload = (
+            self._direct_payload_from_driver(driver, query)
+            if driver is not None else self._direct_payload_from_adb(query)
+        )
+        self.log(
+            "[direct] 无分享入口，准备直接回传："
+            f"正文 {len(payload.get('answer_text') or '')} 字 · "
+            f"信源 {len(payload.get('citations') or [])} 条 · "
+            f"截图 {'有' if payload.get('screenshot_b64') else '无'}"
+        )
+        return NoShareLink(message, payload)
+
+    def send_direct_result(self, job_id: str, payload: dict) -> dict:
+        if not payload:
+            raise RuntimeError("无内容可回传")
+        body = {"device_id": self.device_id, **payload}
+        try:
+            return self.api(
+                "POST", f"/jobs/{job_id}/direct-result", body, timeout=90)
+        except RuntimeError as exc:
+            # 截图本身有问题（过大/非法）时，正文和信源仍然有价值：
+            # 去掉截图重传一次，避免整条结果被当成“无内容”跳过。
+            reason = str(exc)
+            if body.get("screenshot_b64") and (
+                    "screenshot_too_large" in reason
+                    or "invalid_screenshot" in reason):
+                self.log("[direct] 截图被服务端拒绝，改为只回传正文/信源")
+                retry = dict(body)
+                retry["screenshot_b64"] = ""
+                return self.api(
+                    "POST", f"/jobs/{job_id}/direct-result", retry,
+                    timeout=90)
+            raise
 
     # ---- 环境检查 ----
     def adb_packages(self):
@@ -468,9 +642,14 @@ class HostAgent:
                 if url.startswith("http"):
                     break
             if not url.startswith("http"):
-                raise RuntimeError("分享链接复制失败（剪贴板无 URL）")
+                raise self._no_share(
+                    "DeepSeek 分享链接复制失败（剪贴板无 URL）",
+                    query=query,
+                )
             self.send_to_helper(job_id, platform, url)
             self.log(f"[job] {job_id} 已回传分享链接")
+        except NoShareLink:
+            raise
         except Exception as exc:  # noqa: BLE001
             try:
                 self.api("POST", f"/jobs/{job_id}/state", {
@@ -712,7 +891,10 @@ class HostAgent:
                     # 回答结束后最多滚 3 轮找操作栏；仍没有分享入口就跳过，
                     # 不再无限滚动把屏幕抖到超时。
                     if scrolls >= 3:
-                        raise NoShareLink("豆包回答已完成但找不到分享入口")
+                        raise self._no_share(
+                            "豆包回答已完成但找不到分享入口",
+                            driver=driver, query=query,
+                        )
                     scrolls += 1
                     for _ in range(4):
                         self.adb("shell", "input", "swipe",
@@ -720,7 +902,10 @@ class HostAgent:
                                  str(w // 2), str(int(h * 0.25)), "250")
                         time.sleep(0.3)
                 if share is None:
-                    raise NoShareLink("豆包回答已完成但找不到分享入口")
+                    raise self._no_share(
+                        "豆包回答已完成但找不到分享入口",
+                        driver=driver, query=query,
+                    )
             else:
                 # Compose 页面 driver.page_source 会卡死；改用控件探测：
                 # “停止”消失且“分享”出现，连续两次即认为回答结束。
@@ -744,8 +929,10 @@ class HostAgent:
                         # 只有回答结束（或长时间没有“停止”）后才滚动找分享，
                         # 最多 3 次；仍没有分享入口就标记跳过，绝不无限空滚。
                         if scrolls >= 3:
-                            raise NoShareLink(
-                                f"{package} 回答已完成但找不到分享入口")
+                            raise self._no_share(
+                                f"{package} 回答已完成但找不到分享入口",
+                                driver=driver, query=query,
+                            )
                         scrolls += 1
                         self._scroll_to_answer_bottom(driver, package)
                         last_scroll = time.time()
@@ -766,7 +953,10 @@ class HostAgent:
                         time.sleep(1)
                         share = self._find_share(driver, package)
                 if not share:
-                    raise NoShareLink(f"{package} 回答已完成但找不到分享入口")
+                    raise self._no_share(
+                        f"{package} 回答已完成但找不到分享入口",
+                        driver=driver, query=query,
+                    )
             before_summary = self.share_status()[0] if self.share_token else {}
             before_count = (int(before_summary.get("success", 0)) +
                             int(before_summary.get("failed", 0)))
@@ -827,7 +1017,15 @@ class HostAgent:
                 if not url:
                     # 分享面板没有复制出链接：按“无分享入口”快速跳过，
                     # 不把整批拖成失败。
-                    raise NoShareLink("分享面板未复制出匹配的分享链接")
+                    try:
+                        driver.back()
+                        time.sleep(0.5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise self._no_share(
+                        "分享面板未复制出匹配的分享链接",
+                        driver=driver, query=query,
+                    )
                 self.send_to_helper(job_id, platform, url)
             self.log(f"[job] {job_id} 已触发分享，等待 Helper 回传")
             if self.share_token:
@@ -882,9 +1080,23 @@ class HostAgent:
                     try:
                         self.execute_command(cmd)
                     except NoShareLink as exc:
-                        # 回答完成但没有分享入口（购物/Agent 回答）：跳过，
-                        # 不计入 failed，也不让整批停在 running。
-                        self.log(f"[job] 无分享入口，跳过：{exc}")
+                        # 回答完成但没有分享入口：先把当前可见正文、信源和
+                        # 截图直接入库；只有确实什么都取不到时才标记 skipped。
+                        self.log(f"[job] 无分享入口：{exc}")
+                        if exc.direct_payload:
+                            try:
+                                direct = self.send_direct_result(
+                                    cmd["job_id"], exc.direct_payload)
+                                self.log(
+                                    "[job] 已直接回传："
+                                    f"answer={direct.get('answer_id')} · "
+                                    f"正文 {direct.get('text_length', 0)} 字 · "
+                                    f"信源 {direct.get('citation_count', 0)} 条 · "
+                                    f"截图={'有' if direct.get('has_screenshot') else '无'}"
+                                )
+                                continue
+                            except Exception as api_exc:  # noqa: BLE001
+                                self.log(f"[job] 直接回传失败，转为跳过：{api_exc}")
                         try:
                             self.api("POST", f"/jobs/{cmd['job_id']}/state", {
                                 "device_id": self.device_id,

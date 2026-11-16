@@ -161,6 +161,96 @@ def test_run_forever_marks_skipped() -> None:
     assert skipped[0]["state"] == "failed", skipped
 
 
+def test_run_forever_sends_direct_result() -> None:
+    agent = make_agent()
+    posts: list[tuple[str, dict]] = []
+
+    class FakeApi:
+        def __init__(self) -> None:
+            self.served = False
+
+        def __call__(self, method, path, body=None, timeout=20):
+            if method == "GET" and path.endswith("/host-commands"):
+                if self.served:
+                    return {"commands": []}
+                self.served = True
+                return {"commands": [{
+                    "job_id": "job-direct", "platform_code": "qwen",
+                    "query_str": "测试直传",
+                }]}
+            if method == "POST":
+                posts.append((path, body or {}))
+                if path.endswith("/direct-result"):
+                    return {
+                        "answer_id": "answer-direct",
+                        "text_length": 8,
+                        "citation_count": 1,
+                        "has_screenshot": True,
+                    }
+            return {}
+
+    payload = {
+        "answer_text": "这是直接回传的回答正文",
+        "citations": ["https://example.com/source"],
+        "screenshot_b64": "iVBORw0KGgo=",
+        "complete": True,
+        "source": "android_screen",
+    }
+    agent.api = FakeApi()
+    agent.check_environment = lambda: {}
+    agent.execute_command = lambda cmd: (_ for _ in ()).throw(
+        fha.NoShareLink("没有分享入口", payload))
+    agent.stop_event = StopAfterWait()
+    agent.run_forever()
+
+    direct = [x for x in posts if x[0].endswith("/direct-result")]
+    assert len(direct) == 1, posts
+    assert direct[0][1]["answer_text"] == "这是直接回传的回答正文", direct
+    assert direct[0][1]["citations"] == ["https://example.com/source"], direct
+    assert not [x for x in posts if x[1].get("error_code") == "skipped_no_share"]
+
+
+def test_direct_result_retries_without_bad_screenshot() -> None:
+    agent = make_agent()
+    bodies: list[dict] = []
+
+    class FakeApi:
+        def __call__(self, method, path, body=None, timeout=20):
+            bodies.append(dict(body or {}))
+            if len(bodies) == 1:
+                raise RuntimeError(
+                    'HTTP 400: {"detail":"screenshot_too_large"}')
+            return {"answer_id": "answer-retry", "has_screenshot": False}
+
+    agent.api = FakeApi()
+    result = agent.send_direct_result("job-retry", {
+        "answer_text": "正文仍然要保留",
+        "citations": ["https://example.com/a"],
+        "screenshot_b64": "iVBORw0KGgo=",
+    })
+    assert result["answer_id"] == "answer-retry", result
+    assert len(bodies) == 2, bodies
+    assert bodies[0]["screenshot_b64"], bodies
+    assert bodies[1]["screenshot_b64"] == "", bodies
+    assert bodies[1]["answer_text"] == "正文仍然要保留", bodies
+
+
+def test_extract_visible_content() -> None:
+    payload = fha.HostAgent._direct_payload_from_texts([
+        "测试问题",
+        "这是回答正文第一段。",
+        "参考来源 https://example.com/a",
+        "分享",
+        "复制链接",
+        "这是回答正文第一段。",
+    ], "测试问题")
+    assert payload["answer_text"].splitlines() == [
+        "这是回答正文第一段。",
+        "参考来源 https://example.com/a",
+    ], payload
+    assert payload["citations"] == ["https://example.com/a"], payload
+
+
 def test_read_clipboard_extracts_url() -> None:
     agent = make_agent()
     import base64
@@ -224,6 +314,9 @@ def test_swipe_to_reveal_copy_link() -> None:
 def main() -> None:
     test_scroll_budget()
     test_run_forever_marks_skipped()
+    test_run_forever_sends_direct_result()
+    test_direct_result_retries_without_bad_screenshot()
+    test_extract_visible_content()
     test_read_clipboard_extracts_url()
     test_swipe_to_reveal_copy_link()
     print("farm host no-share skip: OK")

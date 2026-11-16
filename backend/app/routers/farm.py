@@ -31,6 +31,7 @@ from ..farm_service import (
     handle_share_event,
     host_commands_payload,
     job_status_payload,
+    persist_direct_result,
     redeem_enrollment_code,
     start_farm_job,
     update_device_environment,
@@ -79,6 +80,15 @@ class JobStateBody(BaseModel):
     state: str
     error_code: str = ""
     error_message: str = ""
+
+
+class DirectResultBody(BaseModel):
+    device_id: str
+    answer_text: str = ""
+    citations: list = []
+    screenshot_b64: str = ""
+    complete: bool = True
+    source: str = "android_direct"
 
 
 def _server_base(request: Request) -> str:
@@ -288,6 +298,32 @@ def set_job_state(job_id: str, payload: JobStateBody,
     if not job:
         return JSONResponse(status_code=400, content={"detail": reason})
     return {"ok": True, "job_id": job.id, "state": job.state}
+
+
+@router.post("/jobs/{job_id}/direct-result")
+def direct_result(job_id: str, payload: DirectResultBody,
+                  authorization: str = Header(default=""),
+                  x_share_token: str = Header(default="",
+                                              alias="X-Share-Token"),
+                  db: Session = Depends(get_db)):
+    """无分享入口时，Host 直接回传正文、可见信源和屏幕截图。"""
+    device, _host = authenticate_host(
+        db, payload.device_id, authorization, share_token=x_share_token)
+    result, reason = persist_direct_result(
+        db, device, job_id,
+        answer_text=payload.answer_text,
+        citations=payload.citations,
+        screenshot_b64=payload.screenshot_b64,
+        complete=payload.complete,
+        source=payload.source,
+    )
+    if not result:
+        status = 409 if reason == "job_finished" else 400
+        return JSONResponse(
+            status_code=status,
+            content={"detail": reason, "status": reason},
+        )
+    return {"ok": True, "job_id": job_id, **result}
 
 
 @router.get("/devices/{device_id}/host-commands")

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import base64
 import logging
 import math
 import os
@@ -71,6 +72,7 @@ FARM_PLATFORM_RULES = {
 }
 
 MAX_CAPTURE_TEXT = 100_000
+MAX_DIRECT_SCREENSHOT_BYTES = 8 * 1024 * 1024
 CAPTURED_AT_EARLY_GRACE = timedelta(seconds=30)
 CAPTURED_AT_FUTURE_GRACE = timedelta(seconds=60)
 RETRY_BACKOFF_SECONDS = (15, 30, 60, 120)
@@ -1280,6 +1282,155 @@ def _persist_success(db: Session, event: m.FarmShareEvent, job: m.FarmJob,
         raise
     db.refresh(event)
     return event
+
+
+def persist_direct_result(
+    db: Session,
+    device: m.FarmDevice,
+    job_id: str,
+    *,
+    answer_text: str,
+    citations: list,
+    screenshot_b64: str,
+    complete: bool = True,
+    source: str = "android_direct",
+) -> tuple[dict | None, str]:
+    """无分享入口时，直接保存 Host 从手机页面提取的正文、信源和截图。"""
+    job = db.get(m.FarmJob, job_id)
+    if not job or job.device_id != device.id:
+        return None, "job_not_found"
+    if job.state == "done" or job.answer_id:
+        return {"answer_id": job.answer_id, "status": "duplicate"}, "ok"
+    if job.state not in ACTIVE_JOB_STATES:
+        return None, "job_not_active"
+
+    text = (answer_text or "").strip()[:MAX_CAPTURE_TEXT]
+    citation_items = list(citations or [])
+    png = b""
+    raw_b64 = (screenshot_b64 or "").strip()
+    if raw_b64.startswith("data:image/"):
+        raw_b64 = raw_b64.split(",", 1)[-1]
+    if raw_b64:
+        try:
+            png = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            return None, "invalid_screenshot"
+        if len(png) > MAX_DIRECT_SCREENSHOT_BYTES:
+            return None, "screenshot_too_large"
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None, "invalid_screenshot"
+    if not text and not citation_items and not png:
+        return None, "no_content"
+    # 只在归一化后仍有有效信源时才算“有内容”，避免 [""] 这类空 shell 误判。
+    cites = citations_from_items(citation_items, "", job.platform_code)
+    if not text and not cites and not png:
+        return None, "no_content"
+
+    prompt = db.get(m.Prompt, job.prompt_id)
+    if not prompt:
+        return None, "prompt_not_found"
+    brand = db.get(m.Brand, prompt.brand_id)
+    if not brand or brand.deleted_at is not None:
+        return None, "brand_not_found"
+    batch = db.get(m.CollectShareBatch, job.batch_id)
+    if not batch:
+        return None, "batch_not_found"
+    share = db.get(m.CollectShare, batch.share_id)
+    if not share:
+        return None, "share_not_found"
+    if job.prompt_id not in (batch.prompt_ids or []):
+        return None, "prompt_not_in_batch"
+
+    raw = collector.RawAnswer(
+        answer_text=text,
+        citations=cites,
+        share_url="",
+        share_capture={
+            "status": "success",
+            "source": source,
+            "reason": "no_share_link",
+            "job_id": job.id,
+        },
+    )
+    rec = collector.write_answer(
+        db, brand, prompt, raw, job.platform_code,
+        is_complete=bool(complete),
+    )
+
+    final_shot = SHOT_DIR / f"{rec.id}.png"
+    temp_shot = SHOT_DIR / f"direct_{job.id}_{secrets.token_hex(4)}.tmp.png"
+    try:
+        if png:
+            SHOT_DIR.mkdir(parents=True, exist_ok=True)
+            temp_shot.write_bytes(png)
+            os.replace(temp_shot, final_shot)
+            rec.share_thumb = f"{SHOT_URL_PREFIX}{rec.id}/share-shot.png"
+            rec.screenshot_path = f"data/share_shots/{rec.id}.png"
+            rec.raw = {
+                **(rec.raw or {}),
+                "share_thumb_status": "screenshot",
+                "share_thumb_source": source,
+            }
+
+        already = collector.successful_platforms(
+            db, brand.id, [prompt.id], since=batch.created_at,
+        ).get(prompt.id, set())
+        successes = set(already) | {job.platform_code}
+        allowed = {
+            p["code"] for p in required_platforms(db, brand.id, [prompt.id])
+        }
+        if not allowed:
+            allowed = {job.platform_code}
+        sync_prompt_platform_results(
+            db, batch, prompt.id,
+            reported_statuses={
+                job.platform_code: {"status": "success", "error": ""},
+            },
+            allowed=allowed,
+            successes=successes,
+            failures=[],
+        )
+        reconcile_batch_completion(db, share, batch)
+
+        now = now_cn()
+        updated = db.execute(
+            update(m.FarmJob)
+            .where(
+                m.FarmJob.id == job.id,
+                m.FarmJob.device_id == device.id,
+                m.FarmJob.state.in_(ACTIVE_JOB_STATES),
+                m.FarmJob.answer_id.is_(None),
+            )
+            .values(
+                state="done", answer_id=rec.id, finished_at=now,
+                error_code="", error_message="",
+                processing_event_id=None,
+            )
+        )
+        if updated.rowcount != 1:
+            db.rollback()
+            final_shot.unlink(missing_ok=True)
+            temp_shot.unlink(missing_ok=True)
+            return None, "job_finished"
+        device.last_seen = now
+        db.commit()
+    except Exception:
+        db.rollback()
+        final_shot.unlink(missing_ok=True)
+        temp_shot.unlink(missing_ok=True)
+        raise
+
+    log.info(
+        "farm direct result job=%s answer=%s text=%s citations=%s shot=%s",
+        job.id, rec.id, len(text), len(cites), bool(png),
+    )
+    return {
+        "answer_id": rec.id,
+        "status": "success",
+        "text_length": len(text),
+        "citation_count": len(cites),
+        "has_screenshot": bool(png),
+    }, "ok"
 
 
 def _claim_and_process(db: Session, event: m.FarmShareEvent,
