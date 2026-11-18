@@ -1,81 +1,232 @@
-# 2026-11-15 P2 返工最终验收报告
+# 2026-11-17 桌面助手多手机监控与独立任务需求
 
-- 验收方：Codex
-- 交付方：Claude
-- 总体结论：**通过。上一轮唯一的 P2 测试可复现性问题已修复，未发现新的代码或回归问题。**
+## 一、目标
 
-## 一、验收结果
+把当前“一个桌面助手只能托管一台手机”的采集模式，升级为：
 
-| 项目 | 结论 | 说明 |
-|---|---|---|
-| 浏览器启动公共模块 | PASS | `launch_chromium()` 优先使用 Playwright Chromium，缺失时回退系统 Chrome |
-| Android Tab UI 原命令 | PASS | 未注入 `executable_path`，直接运行通过 |
-| 回退逻辑单测 | PASS | 覆盖主路径、候选顺序、`headless` 透传和全部缺失时的失败提示 |
-| P1-1 信源链接安全 | PASS | 公共启动模块接入后安全测试仍通过 |
-| Helper 发布文档 | PASS | 控制字符检查通过 |
-| P0-2 / 桌面回归 | PASS | 关联测试无回归 |
+> 一个桌面助手统一监控多部手机，但每部手机独立执行、独立状态、独立领取 3 条 query。
 
-## 二、实测输出
+首版不做“一个二维码供所有手机反复扫描”，而是每台手机一个一次性二维码。
 
-按要求在未注入 `executable_path` 的情况下直接执行：
+## 二、已确认的产品规则
+
+1. 桌面助手在一个界面统一展示所有已连接手机。
+2. 每部手机的环境检测、Host Agent、Appium Session、任务、进度、日志和停止操作必须相互独立。
+3. 每部手机分别生成一个一次性绑定二维码。
+4. 每部手机扫码后领取自己的 3 条 query，不能与其他手机重复。
+5. “3 条 query”指 3 条提问；每条提问仍按当前启用的平台生成 FarmJob。
+   例如启用 5 个平台时，每台手机实际会执行 `3 × 5 = 15` 个平台任务。
+6. 保留现有单手机模式，不能破坏当前已经工作的单设备采集。
+7. 第一版不支持一个公共二维码被任意数量手机重复扫描。
+
+## 三、桌面助手要求
+
+### 3.1 多设备发现
+
+- 枚举 `adb devices` 中所有状态为 `device` 的手机，不再要求只能连接一台。
+- 每个串号对应一个稳定的设备槽位。
+- 同一串号重复出现时必须复用原设备卡片，不能重复创建。
+- 多台手机同时在线时，环境检测页面不能整体报“请只保留一台在线”。
+
+### 3.2 统一监控界面
+
+增加“手机设备列表”，建议每台手机一张卡片，至少展示：
+
+- 设备名称/型号
+- ADB serial
+- 当前连接状态
+- 环境检测状态和缺失项
+- 绑定二维码状态
+- 当前 query
+- 已完成/总数
+- 当前平台
+- 最后心跳时间
+- 独立日志
+- 单设备“开始采集”“停止采集”“重新检测”“重新绑定”按钮
+- 可选“全部开始”“全部停止”操作
+
+单台设备失败或断线不能影响其他手机继续执行。
+
+### 3.3 独立环境检测
+
+对每个 serial 分别检测：
+
+- ADB 授权
+- 手机亮屏/解锁
+- Appium Settings
+- UiAutomator2 Server/Test
+- 五个 AI App 是否安装
+- 电池/在线状态
+- 当前 App 环境是否 READY
+
+环境检查结果必须按设备保存，禁止用一个全局 ready 状态覆盖全部手机。
+
+### 3.4 独立执行器
+
+每台手机必须有独立的 AndroidHost / HostAgent 实例，至少隔离：
+
+- `serial`
+- `device_id`
+- `share_token`
+- job 轮询
+- 日志
+- 停止事件
+- 当前 query
+- 风控/验证码状态
+
+停止其中一台手机时，其他手机继续保持运行。
+
+### 3.5 Appium 多 Session 隔离
+
+同一 Appium Server 可以承载多个 Session，但必须为每台手机分配不冲突的：
+
+- `systemPort`
+- `mjpegServerPort`
+- WebSocket/相关监听端口
+- UiAutomator2 instrumentation 标识
+
+实现时优先采用单一 Appium Server + 每设备唯一端口；如果实测仍不稳定，可改为每台手机独立 Appium Server，但不得共用同一个端口和 Session。
+
+## 四、服务端要求
+
+### 4.1 多设备归属
+
+- 同一 `CollectShare` 下允许多个 `FarmDevice.status=active`。
+- 取消当前“新设备扫码后让该分享所有旧设备立即 replaced”的全局逻辑。
+- 单设备兼容模式继续保留。
+- 多设备模式下，重新绑定只允许替换指定设备槽位，不能影响其他活动手机。
+
+### 4.2 二维码
+
+每台手机一个一次性二维码：
+
+- 二维码绑定到明确的目标设备槽位。
+- 同一分享可以同时存在多个不同槽位的活动绑定码。
+- 同一个绑定码只能兑换一次。
+- 二维码过期、已使用、槽位不匹配时必须拒绝。
+- 为某个槽位刷新二维码，不能让其他槽位的二维码失效。
+- 分享 token、绑定码不得写进普通运行日志。
+
+### 4.3 任务分配
+
+每部手机扫码或开始后，独立领取 3 条未分配 query：
+
+- 分配过程必须在数据库事务内完成。
+- 多台手机并发扫码时，不能领取到重复 query。
+- 每台设备的 3 条 query 组成独立批次。
+- 每条 query 继续按启用平台生成 FarmJob，并绑定到对应 `device_id`。
+- 剩余 query 不足 3 条时，最后一部手机领取剩余数量。
+- 没有剩余 query 时，接口返回明确状态，不应生成空批次。
+
+建议使用用户已有的提问池和批次锁逻辑，不要复制新的分配算法；需要把当前“按分享单设备”的约束改成“按设备槽位/设备批次”的约束。
+
+### 4.4 查询接口
+
+需要提供多设备状态，至少包含：
+
+- share 下全部设备列表
+- 每台设备当前批次
+- 每台设备完成/失败/跳过/待执行数量
+- 每台设备当前 job
+- 每台设备最后心跳
+- 二维码槽位和设备绑定状态
+
+现有单设备 `/android/status` 可以保留兼容，但多设备模式不能只返回最新一个设备。
+
+### 4.5 设备上限
+
+必须有并发设备上限，避免一个分享被无限设备领取。
+
+- 上限需可配置。
+- 超过上限的新扫码/绑定应返回明确提示。
+- 后台可查看当前 share 已占用设备数和上限。
+
+## 五、兼容与数据
+
+- 现有 `FarmDevice`、`FarmEnrollmentCode`、`CollectShareBatch`、`FarmJob` 数据必须兼容。
+- 旧数组/JSON 字段结构若不兼容，需要提供幂等迁移。
+- 不物理删除历史回答、信源、截图和历史 FarmJob。
+- 现有单手机流程、分享页、Helper 0.2.8 和历史任务必须继续工作。
+- 代码和数据库迁移需可回滚或有备份方案。
+
+## 六、并发和异常处理
+
+必须覆盖：
+
+- 两台手机同时扫码
+- 两台手机同时领取 query
+- 某台手机重复扫码
+- 二维码被第二台手机扫描
+- 某台手机 ADB 断线
+- 某台手机 Appium Session 崩溃
+- 某台手机风控/验证码暂停
+- 某台手机 Host Agent 重启
+- 桌面助手关闭后重新打开
+- 同一 serial 重新连接
+
+任何单设备异常都不能阻塞其他设备领取和执行。
+
+## 七、验收标准
+
+### 功能验收
+
+1. Windows 同时连接 3 部手机时，桌面助手显示 3 张设备卡片。
+2. 3 部手机分别得到独立的 ONE-TIME 二维码。
+3. 扫描第 1 部手机的码不会让第 2、3 部手机失效。
+4. 每个二维码只能成功兑换一次。
+5. 3 部手机分别领取 3 条 query，共 9 条 query，且互不重复。
+6. 5 个平台启用时，每部手机对应 15 个平台 FarmJob。
+7. 每台手机的环境检测、日志、进度、停止按钮独立。
+8. 停止第 1 部手机后，第 2、3 部继续运行。
+9. 第 1 部手机断线后，第 2、3 部的 job 不中断。
+10. 重新给第 1 部手机生成二维码，不会替换第 2、3 部设备。
+11. 4 条剩余 query 分给多台手机时，最后结果应为 `3 + 1`，不能重复。
+12. 没有剩余 query 时，新手机收到明确“已分配完”提示。
+
+### 回归验收
+
+必须复跑并通过：
 
 ```text
-collect android tab ui: OK
+collect share batch size
+android daily batch
+batch summary fallback
+farm oneclick
+farm api
+farm state machine
+farm job lock
+desktop android host
+desktop preflight
+farm share host auth
 ```
 
-其余实测：
+另外增加：
 
 ```text
-browser launch fallback: OK
-admin answer link safety: OK
-release docs clean: OK (36 files)
-batch summary fallback: OK
-desktop android host: OK
-desktop preflight: OK
-admin inline JS syntax: OK
+desktop multi device discovery
+desktop multi device environment isolation
+server concurrent 3-device assignment
+duplicate query prevention
+per-slot enrollment code isolation
 ```
 
-## 三、代码复核
+## 八、交付要求
 
-### 1. 公共回退
+Claude 完成后需要提供：
 
-`scripts/browser_launch.py` 的行为符合要求：
+1. 修改文件清单。
+2. 数据库迁移说明或“无需迁移”的证据。
+3. 多设备 UI 截图。
+4. 3 部手机或可验证模拟环境的领取结果。
+5. 每台设备 query、FarmJob 和进度明细。
+6. 并发扫码/重复 query 的测试日志。
+7. 单手机模式回归结果。
+8. 部署步骤和回滚步骤。
 
-1. 先调用 Playwright 自带 Chromium；
-2. 失败后按 Program Files、Program Files (x86)、LocalAppData 顺序查找系统 Chrome；
-3. 保持传入的 `headless` 参数；
-4. 全部不可用时抛 `RuntimeError`，包含 Playwright 安装命令和原始异常。
+## 九、第一版明确不做
 
-### 2. 测试接入
-
-以下两个脚本已统一复用公共入口：
-
-- `backend/scripts/test_collect_android_tab_ui.py`；
-- `scripts/test_admin_answer_link_safety.py`。
-
-`test_collect_android_tab_ui.py` 保留全部页面断言，没有跳过 UI 验证。
-
-### 3. APK
-
-本轮未重新构建 APK，产物保持不变：
-
-```text
-size:    2,840,473 bytes
-sha256:  9d70eaef3ccfa8828800abd665f97e8128f32bdb406adde7ad9e28a62ea68cb5
-```
-
-与既有 `.sha256` 和发布说明一致。
-
-## 四、后续事项
-
-没有新的 Claude 开发需求。
-
-以下事项仍需用户明确决定或授权：
-
-- 227 旧 41 批次下 205 个 `assigned` FarmJob 的物理删除；
-- 本地代码提交 Git；
-- 两台生产服务器部署本轮修复。
-
-## 五、最终结论
-
-本轮 P2 返工可以关闭。
+- 一个公共二维码无限绑定设备。
+- 手机间共享同一个 Appium Session。
+- 多台手机共用同一个设备状态或同一个停止开关。
+- 跨分享自动借调手机。
+- 未经授权物理清理历史 task/answer/screenshot。

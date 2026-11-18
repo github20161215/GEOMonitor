@@ -205,6 +205,22 @@ DEFAULT_SELECTORS = {
 
 # 各平台实测过的选择器预设（用户配置的 selectors 优先级更高）
 PLATFORM_SELECTORS = {
+    # 百度AI+：搜索结果页顶部的 AI 总结（不是文心聊天页）。
+    # 桌面端按 search_mode 直接打开搜索 URL；这里保留同一组元数据，
+    # 供后台配置检查和旧客户端兜底。
+    "baidu_ai": {
+        "search_mode": True,
+        "search_url": "https://www.baidu.com/s?ie=utf-8&wd={query}",
+        "new_chat": "",
+        "input": "textarea",
+        "send": "",
+        "answer": "div.result-op.c-container.new-pmd",
+        "answer_candidates": ["div.cosc-card"],
+        "cite": "",
+        "ready_timeout": 15,
+        "ready_timeout_cold": 20,
+        "share_deadline_secs": 10,
+    },
     # 通义千问已跳转 www.qianwen.com：输入框是 contenteditable div，回答区无 <main>；
     # 引用来源折叠在「共参考 N 篇资料」面板里，需展开 + hover 来源卡才渲染出 <a>
     "qwen": {

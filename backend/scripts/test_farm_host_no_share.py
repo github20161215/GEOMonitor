@@ -30,12 +30,13 @@ class FakeTime:
 
 class FakeElement:
     rect = {"x": 100, "y": 2400, "width": 1000, "height": 80}
+    text = ""
 
     def clear(self) -> None:
-        pass
+        self.text = ""
 
     def send_keys(self, text: str) -> None:
-        pass
+        self.text = text
 
     def is_displayed(self) -> bool:
         return True
@@ -44,6 +45,7 @@ class FakeElement:
 class FakeDriver:
     def __init__(self) -> None:
         self.swipes = 0
+        self.edit = FakeElement()
 
     def update_settings(self, *args, **kwargs) -> None:
         pass
@@ -56,7 +58,7 @@ class FakeDriver:
 
     def find_elements(self, by, selector):
         if selector == "android.widget.EditText":
-            return [FakeElement()]
+            return [self.edit]
         return []
 
     def get_window_size(self):
@@ -100,6 +102,7 @@ def test_scroll_budget() -> None:
     agent._driver = lambda package: FakeDriver()
     agent._dismiss_blockers = lambda driver, package: None
     agent._find_clickable = lambda driver, texts: None
+    agent._wait_question_sent = lambda driver, query: True
     agent._find_share = lambda driver, package: None
     agent._scroll_to_answer_bottom = lambda driver, package: scrolls.append(1)
     agent.screen_size = lambda: (1280, 2788)
@@ -276,6 +279,7 @@ def test_swipe_to_reveal_copy_link() -> None:
     driver = FakeDriver()
     agent._driver = lambda package: driver
     agent._dismiss_blockers = lambda driver, package: None
+    agent._wait_question_sent = lambda driver, query: True
     agent._find_share = lambda driver, package: FakeElement()
     agent._quit = lambda driver, timeout=8: None
     agent.grab_share_link = lambda platform: "https://www.kimi.com/share/abc"

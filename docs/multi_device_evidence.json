@@ -1,0 +1,117 @@
+{
+  "generated_at": "2026-11-18T15:44:02.001759",
+  "mode": "simulated_3_devices",
+  "share_id": "cs1794987840828f584ca",
+  "device_limit": 3,
+  "simultaneous_enroll": "SER-B/SER-C 两个线程并发兑换，均 200",
+  "devices": [
+    {
+      "slot_id": "serial:SER-A",
+      "device_id": "abdev_00f4ff01b8fa",
+      "adb_serial": "SER-A",
+      "batch_id": "cs17949878408283a9b6d",
+      "batch_status": "assigned",
+      "query_ids": [
+        "multi-p0",
+        "multi-p1",
+        "multi-p2"
+      ],
+      "queries": [
+        "multi 问题 0",
+        "multi 问题 1",
+        "multi 问题 2"
+      ],
+      "job_total": 15,
+      "jobs_by_platform": {
+        "deepseek": 3,
+        "doubao": 3,
+        "kimi": 3,
+        "qwen": 3,
+        "yuanbao": 3
+      },
+      "progress": {
+        "completed": 0,
+        "total": 15
+      }
+    },
+    {
+      "slot_id": "serial:SER-B",
+      "device_id": "abdev_1e5ce9c36c7c",
+      "adb_serial": "SER-B",
+      "batch_id": "cs17949878415967dafa5",
+      "batch_status": "assigned",
+      "query_ids": [
+        "multi-p3",
+        "multi-p4",
+        "multi-p8"
+      ],
+      "queries": [
+        "multi 问题 3",
+        "multi 问题 4",
+        "multi 问题 8"
+      ],
+      "job_total": 15,
+      "jobs_by_platform": {
+        "deepseek": 3,
+        "doubao": 3,
+        "kimi": 3,
+        "qwen": 3,
+        "yuanbao": 3
+      },
+      "progress": {
+        "completed": 0,
+        "total": 15
+      }
+    },
+    {
+      "slot_id": "serial:SER-C",
+      "device_id": "abdev_db073c7a314f",
+      "adb_serial": "SER-C",
+      "batch_id": "cs1794987841702f6b7c5",
+      "batch_status": "assigned",
+      "query_ids": [
+        "multi-p6",
+        "multi-p5",
+        "multi-p7"
+      ],
+      "queries": [
+        "multi 问题 6",
+        "multi 问题 5",
+        "multi 问题 7"
+      ],
+      "job_total": 15,
+      "jobs_by_platform": {
+        "deepseek": 3,
+        "doubao": 3,
+        "kimi": 3,
+        "qwen": 3,
+        "yuanbao": 3
+      },
+      "progress": {
+        "completed": 0,
+        "total": 15
+      }
+    }
+  ],
+  "concurrency": {
+    "two_requests_parallel": true,
+    "batch_sizes": [
+      3,
+      3
+    ],
+    "unique_queries": 6,
+    "duplicates": 0
+  },
+  "remainder_4": {
+    "batch_sizes": [
+      1,
+      3
+    ],
+    "unique_queries": 4
+  },
+  "no_remaining": {
+    "second_device_status": 400,
+    "detail": "本分享今天没有可分配的提问了",
+    "empty_batches": 0
+  }
+}

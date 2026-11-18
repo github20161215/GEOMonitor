@@ -121,6 +121,8 @@ def _sse_events(text: str) -> list[tuple[str, str]]:
 _STREAM_MARKER_RE = re.compile(
     r"\[\[(?:source_group_web|inline_action_reply|inline_action|reply)[^\]]*\]\]"
     r"|\[citation:\d+\]"
+    # 元宝新版正文标记：[](@mark_underline=55) / [](@replace=bypass_xxx)
+    r"|\[\]\(@[^)]*\)"
 )
 
 
@@ -809,7 +811,11 @@ def parse_yuanbao(body) -> StreamParse:
             complete = True
             out.finish_reason = str(event.get("stopReason") or "")
         elif kind in ("text", "answer", "markdown"):
-            content = event.get("content")
+            # 2026-11-18 实测：元宝改为 {"type":"text","msg":"增量"}；
+            # 旧版仍用 content；两者都按增量收集，最后用 _accumulate 兼容累计帧。
+            content = event.get("msg")
+            if not isinstance(content, str) or not content:
+                content = event.get("content")
             if isinstance(content, str) and content:
                 fallback_parts.append(content)
 

@@ -10,7 +10,7 @@ let CONNECTING = false;
 const ANDROID_PHASE_TEXT = {
   idle: "未启动",
   qr: "申请二维码",
-  waiting_scan: "等待扫码",
+  waiting_scan: "等待手机绑定",
   starting: "启动 Appium",
   running: "采集中",
   finished: "已结束",
@@ -24,9 +24,7 @@ const ANDROID_PHASE_CLASS = {
   finished: "run",
   error: "bad",
 };
-let ANDROID_PREFLIGHT_AUTO = false;
-/* 环境全部通过后只自动收起一次；用户手动展开后不再强制收起。 */
-let ANDROID_CHECKS_AUTO_COLLAPSED = false;
+let ANDROID_SIG = "";
 
 function escCheck(v) {
   return String(v ?? "").replace(/[&<>"']/g, (s) => ({
@@ -34,17 +32,33 @@ function escCheck(v) {
   }[s]));
 }
 
-async function doAndroidCheck() {
+function androidDevices(s) {
+  return (s && s.android && s.android.devices) || [];
+}
+
+async function androidPost(path, body) {
+  return api(path, body || {});
+}
+
+async function doAndroidScan() {
   try {
-    await api("/api/android/check", {});
-    toast("开始检测电脑和手机环境…");
+    await androidPost("/api/android/scan", {});
+    toast("已重新扫描 ADB 设备");
     refresh();
   } catch (e) { toast(e.message); }
 }
 
-async function doAndroidInstall() {
+async function doAndroidCheck(serial) {
   try {
-    await api("/api/android/install", {});
+    await androidPost("/api/android/check", { serial: serial || "" });
+    toast(serial ? "开始检测该手机环境…" : "开始检测全部手机环境…");
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function doAndroidInstall(serial) {
+  try {
+    await androidPost("/api/android/install", { serial: serial || "" });
     toast("开始安装缺失环境，请按提示操作…");
     refresh();
   } catch (e) { toast(e.message); }
@@ -85,6 +99,30 @@ function toast(msg) {
   t.classList.add("on");
   clearTimeout(t._timer);
   t._timer = setTimeout(() => t.classList.remove("on"), 3200);
+}
+
+/* 紧凑的自定义确认框，替代原生 confirm（原生弹窗在小窗口里太宽）。 */
+function uiConfirm(message, opts = {}) {
+  const mask = $("confirmMask");
+  const ok = $("confirmOk");
+  const cancel = $("confirmCancel");
+  $("confirmTitle").textContent = opts.title || "确认操作";
+  $("confirmMsg").textContent = message;
+  ok.textContent = opts.okText || "确定";
+  ok.className = "btn " + (opts.danger === false ? "primary" : "danger");
+  mask.classList.remove("hidden");
+  return new Promise((resolve) => {
+    const done = (value) => {
+      mask.classList.add("hidden");
+      ok.onclick = null;
+      cancel.onclick = null;
+      mask.onclick = null;
+      resolve(value);
+    };
+    ok.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+    mask.onclick = (e) => { if (e.target === mask) done(false); };
+  });
 }
 
 async function api(path, body) {
@@ -169,6 +207,7 @@ function render() {
 function renderPlatforms(s) {
   const sig = JSON.stringify(s.platforms.map((p) => [
     p.code, p.configured, p.verified, !!p.chat_url, p.risk_cooldown,
+    !!p.login_free,
   ]));
   if (sig === PLATFORM_SIG) return;
   PLATFORM_SIG = sig;
@@ -183,6 +222,8 @@ function renderPlatforms(s) {
       act = '<span class="tag amber">未配置对话页</span>';
     } else if (Number(p.risk_cooldown || 0) > 0) {
       act = `<span class="tag red">风控冷却 ${duration(p.risk_cooldown)}</span><button class="mini" data-reset="${esc(p.code)}">重新登录</button>`;
+    } else if (p.login_free) {
+      act = '<span class="tag green">✔ 无需登录</span>';
     } else if (p.configured && p.verified) {
       act = `<span class="tag green">✔ 登录有效</span><button class="mini" data-reset="${esc(p.code)}">重新登录</button>`;
     } else if (p.configured) {
@@ -276,132 +317,138 @@ function renderLogs(s) {
   if (AUTO_SCROLL) box.scrollTop = box.scrollHeight;
 }
 
-function renderAndroid(a) {
-  if (!a) return;
-  const p = a.preflight || {};
-  const preRunning = !!p.running;
-  const preReady = !!p.ready;
+function androidCleanLogs(logs) {
+  return (logs || []).filter((line) => !line.includes("[env] READY")).slice(-8);
+}
+
+function androidEnvText(dev) {
+  const p = dev.preflight || {};
+  const items = p.items || [];
+  const missing = items.filter((x) => !x.ok);
+  if (p.running) return "环境检测中…";
+  if (!items.length) return dev.online ? "未检测" : "手机离线";
+  if (!missing.length) return "环境就绪";
+  return "缺少 " + missing.length + " 项：" + missing
+    .map((x) => x.name).slice(0, 3).join("、");
+}
+
+function androidCard(dev) {
+  const p = dev.preflight || {};
   const items = p.items || [];
   const missing = items.filter((x) => !x.ok);
   const fixable = missing.filter((x) => x.fixable);
-
-  const checksBox = $("androidChecksBox");
-  const checksSummary = $("androidChecksSummary");
-  if (checksSummary) {
-    checksSummary.textContent = "环境检测详情" + (
-      preRunning ? "（检测中…）" :
-      items.length
-        ? `（${items.length} 项${missing.length ? "，缺少 " + missing.length + " 项" : "，全部通过"}）`
-        : "");
-  }
-  if (checksBox) {
-    if (!preReady || preRunning || !items.length) {
-      checksBox.open = true;
-      ANDROID_CHECKS_AUTO_COLLAPSED = false;
-    } else if (!ANDROID_CHECKS_AUTO_COLLAPSED) {
-      checksBox.open = false;
-      ANDROID_CHECKS_AUTO_COLLAPSED = true;
-    }
-  }
-
-  const envStatus = $("androidEnvStatus");
-  envStatus.textContent = preRunning ? "检测中…" :
-    (preReady ? "环境就绪" : (items.length ? "缺少 " + missing.length + " 项" : "未检测"));
-  envStatus.className = "tag " + (preRunning ? "blue" : preReady ? "green" :
-    (items.length ? "red" : "gray"));
-
-  const checkBox = $("androidChecks");
-  const sig = JSON.stringify(items.map((x) => [x.key, x.ok, x.detail, x.fixable]));
-  if (checkBox.dataset.sig !== sig) {
-    checkBox.dataset.sig = sig;
-    checkBox.innerHTML = items.map((x) => {
-      const dot = x.ok ? "ok" : (x.fixable ? "warn" : "bad");
-      return `<div class="check"><span class="dot ${dot}"></span>` +
-        `<div><span class="nm">${escCheck(x.name)}</span>` +
-        `<span class="dt">${escCheck(x.detail || "")}</span></div></div>`;
-    }).join("");
-  }
-
-  const checkBtn = $("androidCheckBtn");
-  checkBtn.disabled = preRunning;
-  checkBtn.textContent = preRunning ? "检测中…" : (items.length ? "重新检测" : "开始检测");
-  const installBtn = $("androidInstallBtn");
-  installBtn.classList.toggle("hidden", !fixable.length);
-  installBtn.disabled = preRunning;
-  installBtn.textContent = preRunning ? "处理中…" :
-    "一键安装缺失环境（" + fixable.length + "）";
-  $("androidEnvHint").textContent = preRunning
-    ? "正在检测/安装，请稍候；日志见下方。"
-    : (preReady
-      ? "环境全部就绪，可以填写采集链接。"
-      : (fixable.length
-        ? "可一键安装：" + fixable.map((x) => x.name).join("、") + "；其余项需按提示手动处理。"
-        : "请先按提示处理缺失环境，然后点「重新检测」。"));
-  const envLog = $("androidEnvLog");
-  const envText = (p.logs || []).slice(-20).join("\n");
-  if (envLog.dataset.sig !== envText) {
-    envLog.dataset.sig = envText;
-    envLog.textContent = envText || "等待环境检测…";
-    envLog.scrollTop = envLog.scrollHeight;
-  }
-  $("androidStartArea").classList.toggle("hidden", !preReady);
-  if (!preReady && !preRunning && !items.length && !ANDROID_PREFLIGHT_AUTO) {
-    ANDROID_PREFLIGHT_AUTO = true;
-    doAndroidCheck();
-  }
-
-  $("androidPhase").textContent = ANDROID_PHASE_TEXT[a.phase] || a.phase || "-";
-  const batch = (a.server_status && a.server_status.batch) || {};
-  const summary = batch.summary || null;
-  const summaryBox = $("androidSummary");
-  if (summary && summary.total) {
-    const parts = ["成功 " + (summary.success || 0),
-                   "失败 " + (summary.failed || 0)];
-    if (summary.skipped) parts.push("跳过 " + summary.skipped);
-    if (!summary.finished) parts.push("待执行 " + (summary.pending || 0));
-    summaryBox.textContent =
-      (summary.finished ? "本批次已结束：" : "本批次进行中：") +
-      parts.join(" · ") + " · 共 " + summary.total + " 条";
-    summaryBox.classList.toggle("summary-done", !!summary.finished);
-    summaryBox.classList.remove("hidden");
-    if (summary.finished) $("androidPhase").textContent = "已结束";
-  } else {
-    summaryBox.textContent = "";
-    summaryBox.classList.add("hidden");
-  }
-  const dev = a.server_status && a.server_status.device;
-  $("androidDevice").textContent = a.device_id
-    ? ((dev && (dev.device_name || dev.model)) || a.device_id)
-    : "-";
-  $("androidSerial").textContent = a.serial || "-";
-  const err = $("androidError");
-  err.textContent = a.error || "";
-  err.classList.toggle("hidden", !a.error);
-
-  const qrBox = $("androidQrBox");
-  const qr = $("androidQr");
-  if (a.qr_png) {
-    if (qr.dataset.src !== a.qr_png) {
-      qr.src = a.qr_png;
-      qr.dataset.src = a.qr_png;
-    }
-    qrBox.classList.remove("hidden");
-  } else {
-    qrBox.classList.add("hidden");
-  }
-  const urlBox = $("androidUrl");
-  if (urlBox) {
-    urlBox.textContent = (!a.qr_png && a.enrollment_url)
-      ? "二维码生成失败，可直接复制绑定链接：" + a.enrollment_url : "";
-    urlBox.classList.toggle("hidden", !urlBox.textContent);
-  }
-
-  const startBtn = $("androidStartBtn");
-  const stopBtn = $("androidStopBtn");
-  startBtn.disabled = !!a.running;
-  startBtn.textContent = a.running ? "安卓采集运行中" : "一键启动安卓采集";
-  stopBtn.classList.toggle("hidden", !a.running);
+  const phase = !dev.online ? "离线"
+    : (ANDROID_PHASE_TEXT[dev.phase] || dev.phase || "未启动");
+  const phaseClass = !dev.online ? "gray"
+    : (ANDROID_PHASE_CLASS[dev.phase] || (dev.phase === "idle" ? "gray" : "blue"));
+  const summary = dev.summary || {};
+  const prog = dev.progress || {};
+  const job = dev.current_job || {};
+  const heartbeat = (dev.last_seen || "").replace("T", " ").slice(11, 19);
+  const qrHint = dev.auto_enroll
+    ? `桌面已自动触发 <b>${esc(dev.serial)}</b> 绑定，无需扫码；若手机未响应可扫上面的码`
+    : `请用 <b>${esc(dev.serial)}</b> 这台手机扫码`;
+  const qr = dev.qr_png ? `<div class="dev-qr"><img src="${esc(dev.qr_png)}" alt="扫码绑定">
+      <p class="hint">${qrHint}</p></div>` : "";
+  const progressText = prog.total
+    ? `进度 ${Number(prog.done || 0)}/${Number(prog.total || 0)}`
+    : (dev.batch_id ? "进度 0/3" : "尚未领取批次");
+  const summaryText = summary.total
+    ? `成功 ${summary.success || 0} · 失败 ${summary.failed || 0}` +
+      (summary.skipped ? ` · 跳过 ${summary.skipped}` : "") +
+      (summary.finished ? " · 已结束" : ` · 待执行 ${summary.pending || 0}`)
+    : "";
+  const currentText = job.query_str
+    ? `「${esc(String(job.query_str).slice(0, 42))}」· ${esc(job.platform_name || job.platform_code || "")}`
+    : (dev.running ? "等待 Host 领取任务…" : "暂无当前任务");
+  const envDetail = items.length ? `<details class="dev-checks">
+      <summary>环境检测详情（${items.length} 项）</summary>
+      ${items.map((x) => `<div class="check"><span class="dot ${x.ok ? "ok" : (x.fixable ? "warn" : "bad")}"></span>
+        <div><span class="nm">${escCheck(x.name)}</span><span class="dt">${escCheck(x.detail || "")}</span></div></div>`).join("")}
+    </details>` : "";
+  const logs = androidCleanLogs(dev.logs);
+  return `<div class="dev-card" data-serial="${esc(dev.serial)}">
+    <div class="dev-head">
+      <b>${esc(dev.name || dev.serial || "手机")}</b>
+      <span class="code">${esc(dev.serial || "-")}</span>
+      <span class="tag ${dev.online ? "green" : "gray"}">${dev.online ? "在线" : "离线"}</span>
+      <span class="tag ${phaseClass}">${esc(phase)}</span>
+      ${dev.device_id ? '<span class="tag green">已绑定</span>'
+        : (dev.qr_png ? '<span class="tag amber">待扫码</span>' : "")}
+    </div>
+    <div class="dev-meta">
+      <span>设备 ${esc((dev.device_id || "-").slice(0, 14))}</span>
+      <span>心跳 ${esc(heartbeat || "-")}</span>
+      <span>${esc(androidEnvText(dev))}</span>
+    </div>
+    ${envDetail}
+    <div class="dev-progress">
+      <div>${esc(progressText)} <span class="hint">${esc(summaryText)}</span></div>
+      <div class="dev-current">${currentText}</div>
+    </div>
+    ${qr}
+    ${dev.error ? `<p class="hint error">${esc(dev.error)}</p>` : ""}
+    <div class="dev-actions">
+      <button class="mini" data-dev="check" data-serial="${esc(dev.serial)}" ${p.running ? "disabled" : ""}>${p.running ? "检测中…" : "重新检测"}</button>
+      ${fixable.length ? `<button class="mini primary" data-dev="install" data-serial="${esc(dev.serial)}" ${p.running ? "disabled" : ""}>安装缺失（${fixable.length}）</button>` : ""}
+      ${dev.running
+        ? `<button class="mini" data-dev="stop" data-serial="${esc(dev.serial)}">停止采集</button>` +
+          (dev.phase === "waiting_scan"
+            ? `<button class="mini" data-dev="rebind" data-serial="${esc(dev.serial)}">重新绑定</button>`
+            : "")
+        : `<button class="mini primary" data-dev="${dev.device_id ? "rebind" : "start"}" data-serial="${esc(dev.serial)}">${dev.device_id ? "重新绑定" : "开始采集"}</button>`}
+    </div>
+    <details class="dev-logbox"><summary>独立日志</summary>
+      <div class="dev-log">${esc(logs.join("\n") || "等待日志…")}</div>
+    </details>
+  </div>`;
 }
+
+function renderAndroid(a) {
+  if (!a) return;
+  const devices = a.devices || [];
+  $("androidEmptyHint").classList.toggle("hidden", !!devices.length);
+
+  const sig = JSON.stringify(devices.map((d) => [
+    d.serial, d.online, d.phase, d.running, d.device_id, d.qr_png,
+    d.auto_enroll, d.error, d.device_name, d.last_seen, d.batch_id, d.progress,
+    d.summary, d.current_job && d.current_job.job_id,
+    (d.preflight || {}).running, (d.preflight || {}).ready,
+    ((d.preflight || {}).items || []).map((x) => [x.key, x.ok, x.detail]),
+    androidCleanLogs(d.logs),
+  ]));
+  if (sig !== ANDROID_SIG) {
+    ANDROID_SIG = sig;
+    $("androidDeviceList").innerHTML = devices.map(androidCard).join("");
+  }
+
+  const online = devices.filter((d) => d.online);
+  const ready = devices.filter((d) => (d.preflight || {}).ready);
+  const anyFixable = devices.some((d) => ((d.preflight || {}).items || [])
+    .some((x) => !x.ok && x.fixable));
+  const envStatus = $("androidEnvStatus");
+  envStatus.textContent = devices.length
+    ? `在线 ${online.length}/${devices.length} · 环境就绪 ${ready.length}/${devices.length}`
+    : "未检测到手机";
+  envStatus.className = "tag " + (devices.length && online.length === devices.length
+    && ready.length === devices.length ? "green" : (devices.length ? "amber" : "gray"));
+
+  const installAll = $("androidInstallAllBtn");
+  installAll.classList.toggle("hidden", !anyFixable);
+  $("androidEnvHint").textContent = devices.length
+    ? "每台手机独立检测、独立领取 3 条 query、独立启动/停止；一台异常不影响其他手机。"
+    : "未检测到手机：请连接 USB 并开启调试授权，然后点「重新扫描设备」。";
+  $("androidCheckAllBtn").disabled = devices.some((d) => (d.preflight || {}).running);
+  $("androidStartAllBtn").disabled = !online.length;
+  $("androidStopAllBtn").disabled = !devices.some((d) => d.running);
+
+  if (MODE === "android" && !devices.length && !ANDROID_AUTO_SCAN) {
+    ANDROID_AUTO_SCAN = true;
+    doAndroidScan();
+  }
+}
+
+let ANDROID_AUTO_SCAN = false;
 
 function renderLogin(s) {
   const running = !!s.login_running;
@@ -571,7 +618,8 @@ async function doCancelLogin() {
 }
 
 async function doResetLogin(code) {
-  if (!confirm("将清除该平台在本机的登录数据并重新打开登录窗口，确定吗？")) return;
+  if (!(await uiConfirm("将清除该平台在本机的登录数据并重新打开登录窗口，确定吗？",
+    { title: "重新登录", okText: "清除并登录" }))) return;
   try {
     await api("/api/reset_platform", { platform: code });
     PLATFORM_SIG = "";
@@ -603,7 +651,8 @@ async function doStart() {
 }
 
 async function doStop() {
-  if (!confirm("确定停止本次采集吗？当前这条回答结束后停止，已完成的结果会保留。")) return;
+  if (!(await uiConfirm("确定停止本次采集吗？当前这条回答结束后停止，已完成的结果会保留。",
+    { title: "停止采集", okText: "停止" }))) return;
   try {
     await api("/api/stop", {});
     toast("已请求停止");
@@ -614,7 +663,8 @@ async function doStop() {
 }
 
 async function doQuit() {
-  if (!confirm("退出采集小组件？正在进行的采集会停止。")) return;
+  if (!(await uiConfirm("退出采集小组件？正在进行的采集会停止。",
+    { title: "退出小组件", okText: "退出" }))) return;
   try { await api("/api/quit", {}); } catch (e) { /* 退出时忽略 */ }
   window.close();
 }
@@ -639,7 +689,8 @@ async function doVerifyCheck() {
 }
 
 async function doVerifyPause() {
-  if (!confirm("暂停该平台？当前问题保留未完成，平台会进入风控冷却。")) return;
+  if (!(await uiConfirm("暂停该平台？当前问题保留未完成，平台会进入风控冷却。",
+    { title: "暂停该平台", okText: "暂停" }))) return;
   try {
     await api("/api/verification/pause", {});
     toast("已暂停该平台");
@@ -654,29 +705,80 @@ async function doVerifyNotify() {
   } catch (e) { toast(e.message); }
 }
 
-/* ---------- 安卓 App 采集 ---------- */
-async function doAndroidStart() {
+/* ---------- 安卓 App 采集（多设备） ---------- */
+function androidLink() {
   const link = $("androidLinkInput").value.trim();
-  if (!link) { toast("请先粘贴分配采集链接"); return; }
-  $("androidStartBtn").disabled = true;
-  try {
-    await api("/api/android/start", { link });
-    toast("已启动，请用手机扫码");
-    refresh();
-  } catch (e) {
-    toast(e.message);
-  } finally {
-    if (STATE) renderAndroid(STATE.android);
-  }
+  if (!link) { toast("请先粘贴分配采集链接"); return ""; }
+  return link;
 }
 
-async function doAndroidStop() {
-  if (!confirm("停止安卓采集？正在执行的任务会中断。")) return;
+async function doAndroidStart(serial) {
+  const link = androidLink();
+  if (!link) return;
   try {
-    await api("/api/android/stop", {});
-    toast("已停止安卓采集");
+    await androidPost("/api/android/start", { link, serial });
+    toast(serial ? "已启动，请用该手机扫码" : "已启动");
     refresh();
   } catch (e) { toast(e.message); }
+}
+
+async function doAndroidStop(serial) {
+  if (!(await uiConfirm("停止这台手机的安卓采集？正在执行的任务会中断，其他手机不受影响。",
+    { title: "停止这台手机", okText: "停止" }))) return;
+  try {
+    await androidPost("/api/android/stop", { serial });
+    toast("已停止该手机采集");
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function doAndroidRebind(serial) {
+  if (!(await uiConfirm("重新绑定这台手机？会停止当前采集并生成新的专属二维码，其他手机不受影响。",
+    { title: "重新绑定", okText: "重新绑定" }))) return;
+  const link = androidLink();
+  if (!link) return;
+  try {
+    await androidPost("/api/android/stop", { serial });
+    await androidPost("/api/android/start", { link, serial });
+    toast("已重新生成该手机的二维码");
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function doAndroidStartAll() {
+  const link = androidLink();
+  if (!link) return;
+  try {
+    const r = await androidPost("/api/android/start_all", { link });
+    const errors = (r && r.errors) || [];
+    toast(errors.length ? `部分手机未启动：${errors[0]}` : "已启动全部手机，请分别扫码");
+    const box = $("androidGlobalError");
+    box.textContent = errors.join("；");
+    box.classList.toggle("hidden", !errors.length);
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function doAndroidStopAll() {
+  if (!(await uiConfirm("停止全部手机的安卓采集？各手机已完成的结果会保留。",
+    { title: "停止全部手机", okText: "全部停止" }))) return;
+  try {
+    await androidPost("/api/android/stop_all", {});
+    toast("已停止全部手机采集");
+    refresh();
+  } catch (e) { toast(e.message); }
+}
+
+async function onDeviceAction(ev) {
+  const btn = ev.target.closest("[data-dev]");
+  if (!btn) return;
+  const serial = btn.dataset.serial || "";
+  const action = btn.dataset.dev;
+  if (action === "check") await doAndroidCheck(serial);
+  else if (action === "install") await doAndroidInstall(serial);
+  else if (action === "start") await doAndroidStart(serial);
+  else if (action === "stop") await doAndroidStop(serial);
+  else if (action === "rebind") await doAndroidRebind(serial);
 }
 
 /* ---------- 绑定 ---------- */
@@ -689,10 +791,12 @@ document.querySelectorAll(".mode").forEach((btn) => {
     render();
   };
 });
-$("androidCheckBtn").onclick = doAndroidCheck;
-$("androidInstallBtn").onclick = doAndroidInstall;
-$("androidStartBtn").onclick = doAndroidStart;
-$("androidStopBtn").onclick = doAndroidStop;
+$("androidScanBtn").onclick = doAndroidScan;
+$("androidCheckAllBtn").onclick = () => doAndroidCheck("");
+$("androidInstallAllBtn").onclick = () => doAndroidInstall("");
+$("androidStartAllBtn").onclick = doAndroidStartAll;
+$("androidStopAllBtn").onclick = doAndroidStopAll;
+$("androidDeviceList").addEventListener("click", onDeviceAction);
 $("connectBtn").onclick = doConnect;
 $("linkInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doConnect(); });
 $("saveLoginBtn").onclick = doSaveLogin;

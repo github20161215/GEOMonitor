@@ -26,11 +26,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 try:
-    from .android_host import AndroidHost
+    from .android_host import AndroidHostManager
     from .engine import Engine
     from .version import VERSION
 except ImportError:  # PyInstaller / 直接脚本运行
-    from android_host import AndroidHost
+    from android_host import AndroidHostManager
     from engine import Engine
     from version import VERSION
 
@@ -60,7 +60,7 @@ UI_DIR = os.path.join(resource_dir(), "ui")
 class AppHandler(BaseHTTPRequestHandler):
     server_version = f"AnswerBitCollector/{VERSION}"
 
-    def __init__(self, *args, engine: Engine, android: AndroidHost,
+    def __init__(self, *args, engine: Engine, android: AndroidHostManager,
                  ui_dir: str, quit_event: threading.Event, **kwargs):
         self.engine = engine
         self.android = android
@@ -160,15 +160,24 @@ class AppHandler(BaseHTTPRequestHandler):
             elif path == "/api/stop":
                 self.engine.stop()
             elif path == "/api/android/check":
-                result = self.android.check_env()
+                result = self.android.check_env(str(body.get("serial") or ""))
             elif path == "/api/android/install":
-                result = self.android.install_env()
+                result = self.android.install_env(str(body.get("serial") or ""))
+            elif path == "/api/android/scan":
+                result = self.android.scan()
             elif path == "/api/android/start":
                 if self.engine.state().get("collecting"):
                     raise RuntimeError("网页采集正在进行，请先停止")
-                result = self.android.start(str(body.get("link") or ""))
+                result = self.android.start(str(body.get("link") or ""),
+                                            str(body.get("serial") or ""))
             elif path == "/api/android/stop":
-                result = self.android.stop()
+                result = self.android.stop(str(body.get("serial") or ""))
+            elif path == "/api/android/start_all":
+                if self.engine.state().get("collecting"):
+                    raise RuntimeError("网页采集正在进行，请先停止")
+                result = self.android.start_all(str(body.get("link") or ""))
+            elif path == "/api/android/stop_all":
+                result = self.android.stop_all()
             elif path == "/api/verification/focus":
                 result = self.engine.verification_focus()
             elif path == "/api/verification/check":
@@ -266,7 +275,8 @@ def main() -> int:
         encoding="utf-8",
     )
     engine = Engine(app_dir)
-    android = AndroidHost(app_dir)
+    android = AndroidHostManager(app_dir)
+    android.start_discovery()
     quit_event = threading.Event()
 
     handler = partial(AppHandler, engine=engine, android=android,
@@ -300,7 +310,7 @@ def main() -> int:
         pass
     finally:
         try:
-            android.stop(wait=False)
+            android.shutdown()
         except Exception:  # noqa: BLE001
             pass
         engine.shutdown()

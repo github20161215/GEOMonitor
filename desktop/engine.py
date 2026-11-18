@@ -195,15 +195,20 @@ class Engine:
         with self._lock:
             platforms = []
             for p in self._platforms:
+                code = p.get("code") or ""
+                # 百度AI+ 这类搜索结果页平台不需要登录，不能因为缺少
+                # answerbit_login.flag 就把「开始采集」锁死。
+                login_free = bool(
+                    self._collector.selectors_for(p).get("search_mode")
+                )
                 platforms.append({
-                    "code": p.get("code") or "",
-                    "name": p.get("name") or p.get("code") or "",
+                    "code": code,
+                    "name": p.get("name") or code,
                     "chat_url": p.get("chat_url") or "",
-                    "configured": self._collector.is_logged_in(p.get("code") or ""),
-                    "verified": self._collector.is_login_verified(p.get("code") or ""),
-                    "risk_cooldown": self._collector.risk_cooldown_remaining(
-                        p.get("code") or ""
-                    ),
+                    "configured": login_free or self._collector.is_logged_in(code),
+                    "verified": self._collector.is_login_verified(code),
+                    "login_free": login_free,
+                    "risk_cooldown": self._collector.risk_cooldown_remaining(code),
                 })
             batch = self._batch or {}
             prompts = [
@@ -537,6 +542,7 @@ class Engine:
                 p.get("code") for p in self._platforms
                 if p.get("chat_url")
                 and (require_all or (p.get("code") or "") in needed_codes)
+                and not self._collector.selectors_for(p).get("search_mode")
                 and not self._collector.is_logged_in(p.get("code") or "")
             ]
             if missing:

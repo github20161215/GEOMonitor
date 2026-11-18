@@ -1086,6 +1086,7 @@ async function renderAssignStats(body) {
       </div>
       <div style="display:flex;gap:14px;font-size:12.5px;flex-wrap:wrap;margin-bottom:8px">
         <span>共 <b>${s.total}</b> 条</span>
+        <span>手机 <b>${Number(s.device_count || 0)}/${Number(s.device_limit || 0) || "-"}</b></span>
         <span style="color:#059669">已完成 <b>${s.done}</b></span>
         <span style="color:#2563eb">采集中/已领 <b>${s.active}</b></span>
         <span style="color:#b45309">待分配 <b>${s.remaining}</b></span>
@@ -1465,9 +1466,28 @@ function switchMaterialTab(mode) {
   document.getElementById("mmPaneFile").style.display = mode === "file" ? "" : "none";
   document.getElementById("mmPaneUrl").style.display = mode === "url" ? "" : "none";
 }
+const MATERIAL_ALLOWED_EXTS = new Set([".txt", ".md", ".markdown", ".csv", ".pdf", ".docx", ".xlsx"]);
+function materialFileError(f) {
+  const dot = (f.name || "").lastIndexOf(".");
+  const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : "";
+  const shown = ext || "无扩展名";
+  if (!MATERIAL_ALLOWED_EXTS.has(ext)) {
+    return `不支持 ${shown} 格式。知识库仅允许 TXT / Markdown / CSV / PDF / Word(docx) / Excel(xlsx)，请转换后重新上传。`;
+  }
+  if (f.size > 20 * 1024 * 1024) return "文件超过 20MB 上限";
+  if (!f.size) return "文件为空，无法上传";
+  return "";
+}
 function mmFilePicked(input) {
   const f = input.files[0];
   if (!f) return;
+  const err = materialFileError(f);
+  if (err) {
+    input.value = "";
+    document.getElementById("mmFileName").textContent = "点击选择文件";
+    toast(err, false);
+    return;
+  }
   document.getElementById("mmFileName").textContent = `${f.name}（${(f.size / 1024).toFixed(0)} KB）`;
   const t = document.getElementById("mmTitle");
   if (!t.value) t.value = f.name.replace(/\.[^.]+$/, "");
@@ -1483,6 +1503,8 @@ async function submitMaterialModal() {
     if (isFile) {
       const f = document.getElementById("mmFile").files[0];
       if (!f) { toast("请先选择文件", false); return; }
+      const fileError = materialFileError(f);
+      if (fileError) { toast(fileError, false); return; }
       const fd = new FormData();
       fd.append("brand_id", BRAND_ID);
       fd.append("file", f);
@@ -1490,9 +1512,7 @@ async function submitMaterialModal() {
       const res = await fetch("/api/admin/materials/upload", { method: "POST", body: fd });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || res.statusText);
-      toast(data.parse_status === 2
-        ? `素材已上传，正文提取 ${(data.content || "").length} 字`
-        : "素材已上传（该格式暂无法提取正文，按「仅文件」保存）");
+      toast(`素材已上传，正文提取 ${(data.content || "").length} 字`);
     } else {
       const url = (document.getElementById("mmUrl").value || "").trim();
       if (!url) { toast("请填写网页地址", false); return; }
@@ -2863,11 +2883,22 @@ function previewRecord(id) {
     position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
     zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
   });
+  /* 顶部标题右侧只放「分享链接」这一个链接；分享链接卡片仍在正文原位不动 */
+  const shareLink = (r.share_url || "").trim()
+    ? safeCitationLink(r.share_url, {
+        title: r.share_url,
+        style: "display:inline-block;min-width:0;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#7c3aed;text-decoration:underline;text-underline-offset:2px",
+      })
+    : "";
+  const headRight = `<div style="display:flex;align-items:center;gap:10px;flex-shrink:0;max-width:48%;min-width:0">
+      ${shareLink}
+      <button class="btn" id="prClose" style="flex-shrink:0">关闭</button>
+    </div>`;
   mask.innerHTML = `
     <div style="width:1280px;max-width:97vw;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:22px 24px;max-height:95vh;display:flex;flex-direction:column">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px">
-        <h3 style="margin:0;font-size:16px;line-height:1.5">${esc(r.query_str)}</h3>
-        <button class="btn" id="prClose" style="flex-shrink:0">关闭</button>
+        <h3 style="margin:0;font-size:16px;line-height:1.5;flex:1;min-width:0">${esc(r.query_str)}</h3>
+        ${headRight}
       </div>
       <div style="font-size:12px;color:#64748b;margin-bottom:14px">${meta}</div>
       <div style="overflow:auto;padding-right:4px;flex:1;min-height:0">
@@ -4036,7 +4067,7 @@ async function openArticleLinksModal(articleId) {
       const platName = (code) => ({
         doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
         kimi: "Kimi", chatgpt: "ChatGPT", gemini: "Gemini", claude: "Claude",
-        wenxin: "文心一言", perplexity: "Perplexity",
+        wenxin: "文心一言", baidu_ai: "百度AI+", perplexity: "Perplexity",
       }[code] || code || "其他平台");
       const plats = (d.platforms || []).map(p =>
         `<span class="tag blue" style="cursor:default">${esc(platName(p.code))} ${p.count}</span>`).join("");
@@ -4279,6 +4310,10 @@ async function showArticleDetail(id) {
         <button class="btn" id="artDetailClose">关闭</button>
       </div>
       <div style="padding:16px 20px;overflow-y:auto">
+        <div style="margin-bottom:14px">
+          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">标题</div>
+          <input type="text" id="art_title" value="${esc(a.title || "")}" maxlength="300" placeholder="文章标题（不能为空）" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">
+        </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px">
           <div><div style="font-size:11px;color:#94a3b8">状态</div>
             <select id="art_state" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">${opts}</select></div>
@@ -4363,7 +4398,9 @@ async function showArticleDetail(id) {
   syncArtPlatOther();
   /* 标题点击复制 */
   mask.querySelector("#artDetailTitle").onclick = async () => {
-    (await copyPlain(a.title)) ? toast("标题已复制") : toast("复制失败，请手动复制", false);
+    // 复制输入框里的当前标题（未保存的修改也能复制），空则回退原标题
+    const t = (mask.querySelector("#art_title")?.value || "").trim() || a.title;
+    (await copyPlain(t)) ? toast("标题已复制") : toast("复制失败，请手动复制", false);
   };
   /* 正文 编辑 / HTML 预览 切换（默认预览） */
   const artTa = mask.querySelector("#art_content");
@@ -4403,6 +4440,7 @@ async function showArticleDetail(id) {
       await adminApi(`/articles/${a.id}/meta`, {
         method: "PATCH",
         body: JSON.stringify({
+          title: mask.querySelector("#art_title").value,
           article_state: mask.querySelector("#art_state").value,
           article_type: mask.querySelector("#art_type").value,
           origin: mask.querySelector("#art_origin").value,
@@ -5771,7 +5809,8 @@ function safeCardUrl(v) {
 
 const PC_PLATFORM_NAMES = {
   doubao: "豆包", qwen: "千问", deepseek: "DeepSeek", yuanbao: "腾讯元宝",
-  kimi: "Kimi", wenxin: "文心一言", chatgpt: "ChatGPT", gemini: "Gemini",
+  kimi: "Kimi", wenxin: "文心一言", baidu_ai: "百度AI+",
+  chatgpt: "ChatGPT", gemini: "Gemini",
   perplexity: "Perplexity", claude: "Claude",
 };
 

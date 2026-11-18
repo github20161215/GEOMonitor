@@ -77,7 +77,7 @@ function shortDate(v) {
 }
 
 function platformName(code) {
-  const map = { doubao: "豆包", yuanbao: "元宝", deepseek: "DeepSeek", kimi: "Kimi", qwen: "千问", wenxin: "文心一言", chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", perplexity: "Perplexity" };
+  const map = { doubao: "豆包", yuanbao: "元宝", deepseek: "DeepSeek", kimi: "Kimi", qwen: "千问", wenxin: "文心一言", baidu_ai: "百度AI+", chatgpt: "ChatGPT", claude: "Claude", gemini: "Gemini", perplexity: "Perplexity" };
   return map[code] || code || "-";
 }
 
@@ -1883,7 +1883,7 @@ async function anEvMore() {
 
 /* ---------------- 曝光效果分数趋势 · 热力图（洞察分析，9.36/9.40 三指标） ---------------- */
 const HM_COLORS = ["#eef1fb", "#dce3f8", "#b9c4f1", "#8391e9", "#4f5bd5"];
-const HM_AVATARS = { doubao: "#10b981", yuanbao: "#e0508c", deepseek: "#3b82f6", kimi: "#111827", qwen: "#7c5cf0", wenxin: "#f59e0b", chatgpt: "#10a37f", claude: "#d97757", gemini: "#4285f4", perplexity: "#20808d" };
+const HM_AVATARS = { doubao: "#10b981", yuanbao: "#e0508c", deepseek: "#3b82f6", kimi: "#111827", qwen: "#7c5cf0", wenxin: "#f59e0b", baidu_ai: "#2932e1", chatgpt: "#10a37f", claude: "#d97757", gemini: "#4285f4", perplexity: "#20808d" };
 
 /* 大模型平台 logo（白色剪影 + 品牌色底）：DeepSeek/Kimi 为官方 path，豆包/元宝为近似手绘 */
 const PL_LOGOS = {

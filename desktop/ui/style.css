@@ -162,6 +162,22 @@ input:focus { border-color: #93c5fd; background: #fff; }
 }
 .toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+/* 自定义确认框：替代原生 confirm，宽度固定 300px，不会被系统弹窗拉宽 */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 100; padding: 16px;
+  background: rgba(15, 23, 42, .38);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal-card {
+  width: 300px; max-width: 100%; background: #fff;
+  border-radius: 14px; padding: 16px;
+  box-shadow: 0 18px 50px rgba(15, 23, 42, .25);
+}
+.modal-card h3 { font-size: 14px; margin-bottom: 7px; }
+.modal-card p { font-size: 12.5px; line-height: 1.65; color: #475569; }
+.modal-actions { display: flex; gap: 8px; margin-top: 14px; }
+.modal-actions .btn { flex: 1; padding: 8px 10px; font-size: 12.5px; }
+
 /* 安卓 App 采集 */
 .modes {
   display: flex; gap: 6px; margin-bottom: 12px; flex-shrink: 0;
@@ -206,3 +222,41 @@ input:focus { border-color: #93c5fd; background: #fff; }
 #androidEnvLog { margin-top: 10px; max-height: 160px; }
 
 #androidSummary.summary-done { color: #047857; font-weight: 600; }
+
+/* 多手机设备卡片 */
+.devices { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.dev-card {
+  border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px;
+  background: #fbfcfe;
+}
+.dev-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.dev-head b { font-size: 13px; }
+.dev-head .code { font-size: 10.5px; color: #94a3b8; }
+.dev-meta {
+  display: flex; gap: 10px; flex-wrap: wrap; margin-top: 5px;
+  font-size: 11px; color: var(--muted);
+}
+.dev-progress {
+  margin-top: 7px; font-size: 12px; background: #fff; border: 1px solid var(--line);
+  border-radius: 9px; padding: 7px 9px;
+}
+.dev-progress .hint { margin: 0 0 0 4px; }
+.dev-current { margin-top: 3px; color: #334155; font-size: 11.5px; word-break: break-all; }
+.dev-qr { text-align: center; margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.dev-qr img {
+  width: 150px; height: 150px; image-rendering: pixelated;
+  border: 1px solid var(--line); border-radius: 9px; background: #fff;
+}
+.dev-qr .hint { margin-top: 4px; }
+.dev-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+.dev-checks { margin-top: 7px; border-top: 1px dashed var(--line); padding-top: 5px; }
+.dev-checks summary { cursor: pointer; font-size: 11px; color: var(--muted); }
+.dev-checks .check { margin-top: 5px; }
+.dev-logbox { margin-top: 7px; }
+.dev-logbox summary { cursor: pointer; font-size: 11px; color: var(--muted); }
+.dev-log {
+  margin-top: 6px; background: #0f172a; color: #a5f3fc; border-radius: 8px;
+  font-family: Consolas, "Courier New", monospace; font-size: 10px; line-height: 1.6;
+  padding: 8px; max-height: 150px; overflow-y: auto; white-space: pre-wrap;
+  word-break: break-all;
+}

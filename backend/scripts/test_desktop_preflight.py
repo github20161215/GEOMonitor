@@ -29,6 +29,9 @@ def patch_ready():
                         lambda name: "java" if name in ("java", "java.exe") else None)
 
     def fake_run(cmd, timeout=20):
+        if "ime" in cmd and "list" in cmd:
+            return 0, ("io.appium.settings/.UnicodeIME\n"
+                       "com.android.adbkeyboard/.AdbIME\n")
         if cmd[-1] == "--version":
             return 0, "v20.0.0"
         if "-version" in cmd:

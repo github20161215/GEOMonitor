@@ -18,7 +18,9 @@ import base64
 import logging
 import math
 import os
+import re
 import secrets
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -53,9 +55,32 @@ log = logging.getLogger("farm")
 ACTIVE_JOB_STATES = ("assigned", "active", "start_requested", "running")
 # 安卓扫码领取批次时使用的临时指纹；设备兑换绑定码后会改成 abdev:<device_id>。
 ANDROID_BATCH_FP = "android:pool"
+# 多手机：每个设备槽位独立批次指纹，扫码前先按槽位占住 3 条，避免两台手机抢同一批。
+ANDROID_SLOT_FP_PREFIX = "android-slot:"
 PROCESSING_STALE_MINUTES = 10
 ENROLLMENT_TTL_MINUTES = 5
 JOB_LEASE_MINUTES = 15
+DEFAULT_MAX_DEVICES_PER_SHARE = 4
+
+
+def slot_id_from_serial(serial: str) -> str:
+    """ADB 串号 → 稳定设备槽位。桌面端与服务端使用同一规则。"""
+    raw = str(serial or "").strip()
+    return f"serial:{raw}"[:200] if raw else ""
+
+
+def normalize_slot_id(value: str) -> str:
+    return str(value or "").strip()[:200]
+
+
+def max_devices_per_share() -> int:
+    """单个分享允许同时绑定的手机数，可用环境变量配置（默认 4）。"""
+    raw = os.environ.get("FARM_MAX_DEVICES_PER_SHARE", "")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_DEVICES_PER_SHARE
+    return max(1, min(value, 64))
 # 默认平台 App 包名/规则；Host 可下发覆盖。真实版本需在设备上校准。
 FARM_PLATFORM_RULES = {
     "deepseek": {"platform_name": "DeepSeek", "app_package": "com.deepseek.chat",
@@ -73,6 +98,64 @@ FARM_PLATFORM_RULES = {
 
 MAX_CAPTURE_TEXT = 100_000
 MAX_DIRECT_SCREENSHOT_BYTES = 8 * 1024 * 1024
+# 直接回传正文中的登录/封禁/额度限制页面文案：不是模型回答，服务端兜底拒绝。
+DIRECT_INVALID_MARKERS = (
+    "账号已被禁言", "违反用户使用规范", "请登录", "扫码登录",
+    "手机号登录", "验证码", "登录后", "立即登录", "未登录",
+    "账号异常", "账号存在风险", "登录/注册",
+    "额度已用尽", "额度不足", "余额不足", "免费额度已用完",
+    "免费额度已用尽", "今日免费额度", "对话数已达上限",
+)
+DIRECT_MIN_ANSWER_CHARS = 10
+# 千问 AI 生图模板库 / 手机桌面应用抽屉：不是模型回答。
+DIRECT_UI_JUNK_MARKERS = (
+    "积分特惠", "人用过", "会员5折起", "图片超清", "爆款复刻",
+    "描述你想要的画面", "一键同款", "测一测",
+    "第 1 屏，共 2 屏", "双指上滑即可展示服务卡片",
+    "远程协助", "我的荣耀", "荣耀亲选", "未成年人模式", "条通知",
+)
+RELEVANCE_STOPGRAMS = {
+    "什么", "怎么", "怎样", "如何", "哪些", "哪个", "是否", "有没",
+    "没有", "可以", "会不会", "是不是", "这个", "那个", "请问",
+}
+
+
+def direct_answer_invalid(text: str) -> bool:
+    value = (text or "").strip()
+    if len(value) < DIRECT_MIN_ANSWER_CHARS:
+        return True
+    if any(marker in value for marker in DIRECT_INVALID_MARKERS):
+        return True
+    return any(marker in value for marker in DIRECT_UI_JUNK_MARKERS)
+
+
+def direct_answer_relevant(text: str, query: str) -> bool:
+    """正文是否和问题相关：问题 2-4 字片段至少命中两个，或命中一个四字片段。
+
+    只用于直接回传兜底：纯界面文案通常不含问题里的品牌/产品/机构等实体。
+    问题太短时不做限制，避免误杀。
+    """
+    def norm(value: str) -> str:
+        return re.sub(
+            r"[\s？?！!。.，,、；;：:/／\-_（）()\[\]【】\"']+",
+            "", str(value or "")).lower()
+
+    q, t = norm(query), norm(text)
+    if len(q) < 4 or not t:
+        return True
+    grams = set()
+    for n in (2, 3, 4):
+        for i in range(len(q) - n + 1):
+            gram = q[i:i + n]
+            if gram.isdigit() or gram in RELEVANCE_STOPGRAMS:
+                continue
+            grams.add(gram)
+    if not grams:
+        return True
+    hits = [gram for gram in grams if gram in t]
+    if any(len(gram) >= 4 for gram in hits):
+        return True
+    return len(hits) >= 2
 CAPTURED_AT_EARLY_GRACE = timedelta(seconds=30)
 CAPTURED_AT_FUTURE_GRACE = timedelta(seconds=60)
 RETRY_BACKOFF_SECONDS = (15, 30, 60, 120)
@@ -221,8 +304,12 @@ def ensure_farm_jobs_for_batch(db: Session, batch: m.CollectShareBatch,
 
 def create_enrollment_code(db: Session, share: m.CollectShare,
                            batch: m.CollectShareBatch | None = None,
-                           created_by: str = "") -> tuple[str, m.FarmEnrollmentCode]:
-    """生成 5 分钟一次性绑定码；库内只存 SHA-256。"""
+                           created_by: str = "",
+                           slot_id: str = "") -> tuple[str, m.FarmEnrollmentCode]:
+    """生成 5 分钟一次性绑定码；库内只存 SHA-256。
+
+    slot_id 非空表示码只允许绑定到该设备槽位；空字符串保留旧版单设备行为。
+    """
     if batch is None:
         batch = (
             db.query(m.CollectShareBatch)
@@ -234,6 +321,7 @@ def create_enrollment_code(db: Session, share: m.CollectShare,
     row = m.FarmEnrollmentCode(
         id=_new_id("en"), code_hash=sha256_text(code),
         share_id=share.id, batch_id=batch.id if batch else None,
+        slot_id=normalize_slot_id(slot_id),
         status="active", created_by=(created_by or "")[:100],
         created_at=now_cn(),
         expires_at=now_cn() + timedelta(minutes=ENROLLMENT_TTL_MINUTES),
@@ -243,21 +331,52 @@ def create_enrollment_code(db: Session, share: m.CollectShare,
     return code, row
 
 
+def same_slot_devices(db: Session, share_id: str, slot_id: str,
+                      serial: str = "") -> list[m.FarmDevice]:
+    """分享内与目标槽位相同的活动设备（兼容旧数据：空槽位按串号匹配）。"""
+    slot = normalize_slot_id(slot_id)
+    serial = str(serial or "").strip()
+    devices = (
+        db.query(m.FarmDevice)
+        .filter(m.FarmDevice.share_id == share_id,
+                m.FarmDevice.status == "active")
+        .order_by(m.FarmDevice.last_seen.desc())
+        .all()
+    )
+    if not slot:
+        return devices
+    return [
+        d for d in devices
+        if d.slot_id == slot
+        or (not (d.slot_id or "").strip() and serial and d.adb_serial == serial)
+    ]
+
+
 def retire_replaced_devices(db: Session, share_id: str,
-                            new_device_id: str) -> tuple[int, int]:
+                            new_device_id: str,
+                            slot_id: str = "",
+                            serial: str = "") -> tuple[int, int]:
     """新设备扫码绑定后，旧设备立即失效并释放未完成任务。
 
-    一个分享默认只服务一台采集手机；重新扫码说明换机/重绑，
-    不能等旧设备 15 分钟租约自然过期，否则新设备领不到任务。
+    - slot_id 为空：保留旧版单设备语义，替换该分享下所有活动设备；
+    - slot_id 非空：只替换同一槽位的旧设备，其他手机不受影响。
     已完成（有 answer_id）的任务保留，未完成任务回到待领取。
     """
-    olds = (
+    q = (
         db.query(m.FarmDevice)
         .filter(m.FarmDevice.share_id == share_id,
                 m.FarmDevice.id != new_device_id,
                 m.FarmDevice.status == "active")
-        .all()
     )
+    slot = normalize_slot_id(slot_id)
+    if slot:
+        cond = [m.FarmDevice.slot_id == slot]
+        serial = str(serial or "").strip()
+        if serial:
+            # 升级兼容：旧版设备没有 slot_id，按串号认定是同一台手机。
+            cond.append(m.FarmDevice.adb_serial == serial)
+        q = q.filter(or_(*cond))
+    olds = q.all()
     if not olds:
         return 0, 0
     old_ids = [d.id for d in olds]
@@ -282,9 +401,28 @@ def retire_replaced_devices(db: Session, share_id: str,
     return len(olds), len(jobs)
 
 
+# 同进程串行化兑换：SQLite 测试没有行锁；MySQL 下 with_for_update 兜底多进程。
+_ENROLL_LOCK = threading.Lock()
+
+
 def redeem_enrollment_code(db: Session, code: str, device_info: dict,
                            helper_version: str = "") -> tuple[dict | None, str]:
-    """兑换绑定码：创建设备、返回一次性 device_token、自动生成 FarmJob。"""
+    """兑换绑定码（同进程串行，保证设备上限/同槽位复用判断不被并发穿透）。"""
+    with _ENROLL_LOCK:
+        return _redeem_enrollment_code_impl(
+            db, code, device_info, helper_version=helper_version)
+
+
+def _redeem_enrollment_code_impl(db: Session, code: str, device_info: dict,
+                                 helper_version: str = "") -> tuple[dict | None, str]:
+    """兑换绑定码：创建设备、返回一次性 device_token、自动生成 FarmJob。
+
+    多手机规则：
+    - 绑定码可携带 slot_id，只允许该槽位兑换；Helper 上报的串号不一致时拒绝；
+    - 同一槽位重绑复用原 FarmDevice（device_id 不变），只替换该槽位；
+    - 不同槽位互不替换，分享有并发设备上限；
+    - 同一槽位旧绑定码、旧设备不会被误认成另一台手机。
+    """
     raw = (code or "").strip()
     if not raw:
         return None, "missing_enrollment_code"
@@ -301,7 +439,13 @@ def redeem_enrollment_code(db: Session, code: str, device_info: dict,
         row.status = "expired"
         db.commit()
         return None, "enrollment_code_expired"
-    share = db.get(m.CollectShare, row.share_id)
+    # 锁分享行：两台手机同时兑换/领设备上限时串行化，避免超限或互相替换。
+    share = (
+        db.query(m.CollectShare)
+        .filter(m.CollectShare.id == row.share_id)
+        .with_for_update()
+        .first()
+    )
     batch = db.get(m.CollectShareBatch, row.batch_id) if row.batch_id else None
     if not share or not batch:
         return None, "share_or_batch_missing"
@@ -309,32 +453,87 @@ def redeem_enrollment_code(db: Session, code: str, device_info: dict,
     if not brand or brand.deleted_at is not None:
         return None, "brand_unavailable"
     info = dict(device_info or {})
+    serial = str(info.get("adb_serial") or "").strip()[:200]
+    code_slot = normalize_slot_id(row.slot_id)
+    # 绑定码指定槽位且 Helper 能上报串号时，必须一致；不一致不消耗码。
+    if code_slot and serial and slot_id_from_serial(serial) != code_slot:
+        return None, "slot_mismatch"
+    slot_id = code_slot or slot_id_from_serial(serial)
+
+    existing = same_slot_devices(db, share.id, slot_id, serial=serial) if slot_id else []
+    reuse = existing[0] if existing else None
+    # 绑定码指向的批次如果已被另一台活动手机占用，拒绝绑定，避免两台手机
+    # 共享同一批 15 个 job（历史上出现过第一台一直空转）。
+    if batch and (batch.fingerprint or "").startswith("abdev:"):
+        owner_id = (batch.fingerprint or "").split(":", 1)[1]
+        owner = db.get(m.FarmDevice, owner_id)
+        if owner and owner.status == "active" and owner.slot_id != slot_id:
+            return None, "batch_owned_by_other_device"
+    # 设备上限：只对「新增槽位」计数；同槽位重绑不算新增。
+    if slot_id and not reuse:
+        active_count = (
+            db.query(func.count(m.FarmDevice.id))
+            .filter(m.FarmDevice.share_id == share.id,
+                    m.FarmDevice.status == "active")
+            .scalar()
+        ) or 0
+        if int(active_count) >= max_devices_per_share():
+            return None, "device_limit_reached"
+
     token = generate_device_token()
-    device_id = "abdev_" + secrets.token_hex(6)
-    device = m.FarmDevice(
-        id=device_id,
-        name=str(info.get("device_name") or "Android Helper")[:200],
-        adb_serial=str(info.get("adb_serial") or "")[:200],
-        token_sha256=hash_device_token(token),
-        helper_version=(helper_version or str(info.get("helper_version") or ""))[:32],
-        status="active", last_seen=now_cn(),
-        share_id=share.id, batch_id=batch.id,
-        model=str(info.get("model") or info.get("device_model") or "")[:120],
-        android_version=str(info.get("android_version") or "")[:32],
-        network_group=str(info.get("network_group") or "")[:64],
-        environment={},
-    )
-    db.add(device)
-    # 安卓批次在扫码前是 android:pool / __unbound__；兑换后归这台设备，
-    # 避免桌面/网页指纹把同一批 3 条再领走。
+    if reuse is not None:
+        device = reuse
+        device.name = str(info.get("device_name") or device.name or "Android Helper")[:200]
+        device.adb_serial = serial or device.adb_serial or ""
+        device.slot_id = slot_id or device.slot_id or ""
+        device.token_sha256 = hash_device_token(token)
+        device.helper_version = (
+            helper_version or str(info.get("helper_version") or "")
+            or device.helper_version or "")[:32]
+        device.last_seen = now_cn()
+        device.status = "active"
+        device.share_id = share.id
+        device.batch_id = batch.id
+        device.model = str(info.get("model") or info.get("device_model")
+                           or device.model or "")[:120]
+        device.android_version = str(info.get("android_version")
+                                      or device.android_version or "")[:32]
+        device.network_group = str(info.get("network_group")
+                                   or device.network_group or "")[:64]
+        device_id = device.id
+    else:
+        device_id = "abdev_" + secrets.token_hex(6)
+        device = m.FarmDevice(
+            id=device_id,
+            name=str(info.get("device_name") or "Android Helper")[:200],
+            adb_serial=serial,
+            slot_id=slot_id,
+            token_sha256=hash_device_token(token),
+            helper_version=(helper_version or str(info.get("helper_version") or ""))[:32],
+            status="active", last_seen=now_cn(),
+            share_id=share.id, batch_id=batch.id,
+            model=str(info.get("model") or info.get("device_model") or "")[:120],
+            android_version=str(info.get("android_version") or "")[:32],
+            network_group=str(info.get("network_group") or "")[:64],
+            environment={},
+        )
+        db.add(device)
+    # 先落库 farm_devices，再更新 farm_jobs.device_id；MySQL 外键要求父行已存在，
+    # 不能依赖 Query.update 的 autoflush 顺序（SQLite 测试默认不校验外键）。
+    db.flush()
+    # 安卓批次在扫码前是 android:pool / __unbound__ / android-slot:*；
+    # 兑换后统一归这台设备，避免桌面/网页指纹把同一批 3 条再领走。
     if (batch.fingerprint in ("__unbound__", ANDROID_BATCH_FP)
-            or (batch.fingerprint or "").startswith("abdev:")):
+            or (batch.fingerprint or "").startswith(("abdev:", ANDROID_SLOT_FP_PREFIX))):
         batch.fingerprint = f"abdev:{device_id}"
         batch.log = (batch.log or [])[-200:] + [
             f"[{now_cn().strftime('%H:%M:%S')}] 批次绑定到安卓设备 {device_id[-8:]}…"
         ]
-    # 重新扫码 = 换机/重绑：旧设备立即失效，释放它占用的未完成任务。
-    retire_replaced_devices(db, share.id, device_id)
+    # 重新扫码 = 换机/重绑：
+    # - 新版按槽位生成的码：只让同槽位旧设备失效，其他手机保持运行；
+    # - 旧版无槽位码：保留「一个分享一台手机」的老语义，替换全部旧设备。
+    retire_replaced_devices(db, share.id, device_id, slot_id=code_slot,
+                            serial=serial if code_slot else "")
     updated = db.execute(
         update(m.FarmEnrollmentCode)
         .where(m.FarmEnrollmentCode.id == row.id,
@@ -346,6 +545,12 @@ def redeem_enrollment_code(db: Session, code: str, device_info: dict,
         db.rollback()
         return None, "code_already_used"
     ensure_farm_jobs_for_batch(db, batch, share)
+    # 未绑定的任务归属本设备，Host 才能轮询到启动指令；已有归属保持不变。
+    db.query(m.FarmJob).filter(
+        m.FarmJob.batch_id == batch.id,
+        m.FarmJob.device_id.is_(None),
+    ).update({"device_id": device_id}, synchronize_session=False)
+    device.batch_id = batch.id
     db.commit()
     return {
         "device": device, "device_token": token, "share": share,
@@ -1304,7 +1509,15 @@ def persist_direct_result(
     if job.state not in ACTIVE_JOB_STATES:
         return None, "job_not_active"
 
+    prompt = db.get(m.Prompt, job.prompt_id)
+    if not prompt:
+        return None, "prompt_not_found"
     text = (answer_text or "").strip()[:MAX_CAPTURE_TEXT]
+    if text and (direct_answer_invalid(text)
+                 or not direct_answer_relevant(text, prompt.query_str)):
+        # 旧版 Host 可能把额度页/登录页/桌面/生图模板当正文回传；
+        # 服务端拒绝，让任务标记失败而不是写入假回答。
+        return None, "invalid_answer_text"
     citation_items = list(citations or [])
     png = b""
     raw_b64 = (screenshot_b64 or "").strip()
@@ -1326,9 +1539,6 @@ def persist_direct_result(
     if not text and not cites and not png:
         return None, "no_content"
 
-    prompt = db.get(m.Prompt, job.prompt_id)
-    if not prompt:
-        return None, "prompt_not_found"
     brand = db.get(m.Brand, prompt.brand_id)
     if not brand or brand.deleted_at is not None:
         return None, "brand_not_found"

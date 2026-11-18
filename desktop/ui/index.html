@@ -24,41 +24,28 @@
 
   <main>
     <section class="card hidden" id="cardAndroid">
-      <h2><span class="step">A</span>电脑 / 手机环境检测</h2>
+      <h2><span class="step">A</span>手机设备列表（多设备独立监控）</h2>
       <div class="row space" style="margin-top:0">
         <span id="androidEnvStatus" class="tag gray">未检测</span>
-        <div style="display:flex;gap:8px">
-          <button class="btn sm" id="androidCheckBtn">开始检测</button>
-          <button class="btn primary sm hidden" id="androidInstallBtn">一键安装缺失环境</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn sm" id="androidScanBtn">重新扫描设备</button>
+          <button class="btn sm" id="androidCheckAllBtn">检测全部</button>
+          <button class="btn primary sm hidden" id="androidInstallAllBtn">一键安装缺失环境</button>
         </div>
       </div>
-      <details class="checks-box" id="androidChecksBox">
-        <summary id="androidChecksSummary">环境检测详情</summary>
-        <div class="checks" id="androidChecks"></div>
-      </details>
-      <p class="hint" id="androidEnvHint">检测电脑和手机环境，全部就绪后才显示采集链接输入框。</p>
-      <div class="log" id="androidEnvLog">等待环境检测…</div>
+      <p class="hint" id="androidEnvHint">每台手机独立检测、独立领取 3 条 query、独立启动/停止；一台异常不影响其他手机。</p>
+      <div id="androidDeviceList" class="devices"></div>
+      <div class="empty hidden" id="androidEmptyHint">未检测到手机：请连接 USB 并开启调试授权，然后点「重新扫描设备」。</div>
 
-      <div id="androidStartArea" class="hidden" style="margin-top:18px">
+      <div style="margin-top:18px">
         <h2><span class="step">B</span>连接安卓采集任务</h2>
         <input id="androidLinkInput" type="text" placeholder="粘贴分配采集链接（含 token）" autocomplete="off" spellcheck="false">
-        <button class="btn primary block" id="androidStartBtn">一键启动安卓采集</button>
-        <p class="hint" id="androidHint">粘贴分享链接后点一次；手机扫码即可，剩下的自动完成。</p>
-
-        <div class="qrbox hidden" id="androidQrBox">
-          <img id="androidQr" alt="手机扫码绑定">
-          <p class="hint">用手机 AnswerBit Helper 扫描二维码</p>
+        <div class="row">
+          <button class="btn primary" id="androidStartAllBtn">全部开始</button>
+          <button class="btn danger" id="androidStopAllBtn">全部停止</button>
         </div>
-        <div class="hint hidden" id="androidUrl"></div>
-
-        <div class="android-status">
-          <div><span>状态</span><b id="androidPhase">未启动</b></div>
-          <div><span>设备</span><b id="androidDevice">-</b></div>
-          <div><span>串号</span><b id="androidSerial">-</b></div>
-        </div>
-        <p class="hint" id="androidSummary"></p>
-        <p class="hint error hidden" id="androidError"></p>
-        <button class="btn danger block hidden" id="androidStopBtn" style="margin-top:10px">停止安卓采集</button>
+        <p class="hint">每台手机生成各自的一次性二维码；扫各自的码即可，其他手机的码不会失效。</p>
+        <p class="hint error hidden" id="androidGlobalError"></p>
       </div>
     </section>
 
@@ -121,6 +108,16 @@
     <span id="deviceText" class="hint"></span>
     <button class="linkbtn" id="quitBtn">退出小组件</button>
   </footer>
+  <div class="modal-mask hidden" id="confirmMask">
+    <div class="modal-card">
+      <h3 id="confirmTitle">确认操作</h3>
+      <p id="confirmMsg"></p>
+      <div class="modal-actions">
+        <button class="btn" id="confirmCancel">取消</button>
+        <button class="btn danger" id="confirmOk">确定</button>
+      </div>
+    </div>
+  </div>
   <div class="toast" id="toast"></div>
 </div>
 <script src="app.js"></script>

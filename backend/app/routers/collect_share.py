@@ -47,6 +47,7 @@ from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..database import get_db, SessionLocal
 from ..farm_service import (
     ANDROID_BATCH_FP,
+    ANDROID_SLOT_FP_PREFIX,
     FARM_PLATFORM_RULES,
     batch_farm_progress as _farm_batch_progress,
     batch_job_summary as _batch_job_summary,
@@ -54,6 +55,9 @@ from ..farm_service import (
     ensure_farm_jobs_for_batch as _farm_ensure_jobs,
     environment_payload as _farm_environment_payload,
     get_active_job as _farm_get_active_job,
+    max_devices_per_share as _farm_max_devices,
+    normalize_slot_id as _slot_norm,
+    slot_id_from_serial as _slot_from_serial,
 )
 from .auth_admin import guard, get_current_admin
 
@@ -71,6 +75,16 @@ VERIFICATION_SHOT_RETENTION_SECS = 7 * 24 * 60 * 60
 
 # 进行中的采集线程：batch_id -> None（仅用于防止同批重复启动）
 _RUNNING: set[str] = set()
+
+# 同一进程内串行化批次领取：SQLite 测试/单机部署没有 SELECT ... FOR UPDATE，
+# MySQL 下仍有行锁兜底；两层一起保证并发扫码不会领到同一批。
+_CLAIM_LOCKS: dict[str, threading.Lock] = {}
+_CLAIM_LOCKS_GUARD = threading.Lock()
+
+
+def _claim_lock(token: str) -> threading.Lock:
+    with _CLAIM_LOCKS_GUARD:
+        return _CLAIM_LOCKS.setdefault(token, threading.Lock())
 
 # 停止采集事件：batch_id -> Event（协作式中止，间隔等待期间也能立即响应）
 _STOP_EVENTS: dict[str, threading.Event] = {}
@@ -304,8 +318,16 @@ def list_shares(brand_id: str | None = None, db: Session = Depends(get_db)):
             if b.status in ACTIVE_BATCH_STATUSES:
                 active_pids.update(pid for pid in (b.prompt_ids or []) if pid not in succeeded)
         total = s.prompt_ids or []
+        active_devices = (
+            db.query(func.count(m.FarmDevice.id))
+            .filter(m.FarmDevice.share_id == s.id,
+                    m.FarmDevice.status == "active")
+            .scalar()
+        ) or 0
         out.append({
             **_row(s),
+            "device_count": int(active_devices),
+            "device_limit": _farm_max_devices(),
             "total": len(total),
             "done": len(done_pids & set(total)),
             "active": len(active_pids & set(total)),
@@ -467,11 +489,16 @@ def _load_prompt_texts(db: Session, ids: list[str]) -> dict[str, str]:
 
 
 def _claim_batch(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Optional[m.CollectShareBatch], bool]:
-    """按指纹领取/续用批次，返回 (分享, 批次, 是否已分配完)。
+    """按指纹领取/续用批次（同进程内按 token 串行）。
 
-    网页版与桌面小组件共用同一套领取规则：同一指纹续用自己的未完成批次，
-    不同指纹只能领尚未被占用且未完成的提问，绝不重复分配已交付的提问。
+    网页版、桌面小组件、多台安卓手机共用同一套领取规则：同一指纹续用自己的
+    未完成批次，不同指纹只能领尚未被占用且未完成的提问，绝不重复分配。
     """
+    with _claim_lock(token):
+        return _claim_batch_impl(db, token, fp)
+
+
+def _claim_batch_impl(db: Session, token: str, fp: str) -> tuple[m.CollectShare, Optional[m.CollectShareBatch], bool]:
     # 锁分享主记录，确保两个不同指纹同时打开时也只有一个能创建下一批。
     # MySQL 下 with_for_update 会在整个批次创建/提交期间串行化领取。
     s = (
@@ -605,25 +632,69 @@ def _farm_summary(db: Session, batch_ids: list[str],
             "finished": bool(total_n) and pending == 0}
 
 
-def _android_active_device(db: Session, share_id: str) -> Optional[m.FarmDevice]:
-    return (
-        db.query(m.FarmDevice)
-        .filter(m.FarmDevice.share_id == share_id,
-                m.FarmDevice.status == "active")
-        .order_by(m.FarmDevice.last_seen.desc())
-        .first()
-    )
+def _slot_fp(slot_id: str) -> str:
+    return f"{ANDROID_SLOT_FP_PREFIX}{_slot_norm(slot_id)}"
 
 
-def _android_status_batch(db: Session, s: m.CollectShare) -> Optional[m.CollectShareBatch]:
-    """状态页展示的批次：设备自己的批次优先，否则展示当天未绑定的安卓批次。"""
-    device = _android_active_device(db, s.id)
+def _batch_belongs_to(device: m.FarmDevice | None,
+                      batch: m.CollectShareBatch | None,
+                      slot_id: str = "") -> bool:
+    """批次是否属于当前设备/槽位。
+
+    多手机场景下 FarmDevice.batch_id 可能因为历史 bug 指向另一台手机的批次；
+    复用前必须校验 fingerprint，否则第二台会一直抢第一台的 job。
+    """
+    if not batch:
+        return False
+    fp = (batch.fingerprint or "").strip()
+    if not fp or fp in ("__unbound__", ANDROID_BATCH_FP):
+        return True
+    if device is not None and fp == f"abdev:{device.id}":
+        return True
+    slot = _slot_norm(slot_id) or (
+        _slot_norm(device.slot_id or "") if device is not None else "")
+    return bool(slot) and fp == _slot_fp(slot)
+
+
+def _android_active_device(db: Session, share_id: str, slot_id: str = "",
+                           serial: str = "") -> Optional[m.FarmDevice]:
+    """按槽位取活动设备；不传槽位时保留旧版“最新一台”语义。"""
+    slot = _slot_norm(slot_id)
+    q = (db.query(m.FarmDevice)
+         .filter(m.FarmDevice.share_id == share_id,
+                 m.FarmDevice.status == "active"))
+    if slot:
+        device = (q.filter(m.FarmDevice.slot_id == slot)
+                  .order_by(m.FarmDevice.last_seen.desc()).first())
+        if device:
+            return device
+        serial = str(serial or "").strip()
+        if serial:
+            # 升级兼容：旧版设备没有 slot_id，按串号认领同一槽位。
+            return (q.filter(m.FarmDevice.adb_serial == serial,
+                             or_(m.FarmDevice.slot_id == "",
+                                 m.FarmDevice.slot_id.is_(None)))
+                    .order_by(m.FarmDevice.last_seen.desc()).first())
+        return None
+    return q.order_by(m.FarmDevice.last_seen.desc()).first()
+
+
+def _android_status_batch(db: Session, s: m.CollectShare, slot_id: str = "",
+                          serial: str = "") -> Optional[m.CollectShareBatch]:
+    """状态页展示的批次：设备自己的批次优先，否则展示该槽位/当天未绑定批次。"""
+    slot = _slot_norm(slot_id) or _slot_from_serial(serial)
+    device = _android_active_device(db, s.id, slot, serial=serial)
     if device and device.batch_id:
         b = db.get(m.CollectShareBatch, device.batch_id)
-        if b:
+        if b and _batch_belongs_to(device, b, slot):
             return b
     today = start_of_today()
-    for fp in (ANDROID_BATCH_FP, "__unbound__"):
+    fps = [_slot_fp(slot)] if slot else [ANDROID_BATCH_FP, "__unbound__"]
+    if device:
+        own_fp = f"abdev:{device.id}"
+        if own_fp not in fps:
+            fps.insert(0, own_fp)
+    for fp in fps:
         b = (
             db.query(m.CollectShareBatch)
             .filter(m.CollectShareBatch.share_id == s.id,
@@ -638,20 +709,84 @@ def _android_status_batch(db: Session, s: m.CollectShare) -> Optional[m.CollectS
     return None
 
 
-def _android_claim_batch(db: Session, token: str):
-    """安卓生成绑定码时领取批次：当天已领过就复用，跨天才再领 3 条。"""
+def _android_claim_batch(db: Session, token: str, slot_id: str = ""):
+    """安卓生成绑定码时领取批次：当天已领过就复用，跨天才再领 3 条。
+
+    多手机模式下每个槽位独立指纹（android-slot:<slot>），先按槽位占住 3 条，
+    再扫码兑换；其他手机不会拿到同一批提问。
+    """
     s = _get_share(db, token)
     release_previous_day_assignment_batches(
         db, brand_id=s.brand_id, active_ids=set(_RUNNING),
     )
-    device = _android_active_device(db, s.id)
+    slot = _slot_norm(slot_id)
+    device = _android_active_device(db, s.id, slot)
     today = start_of_today()
     if device and device.batch_id:
         b = db.get(m.CollectShareBatch, device.batch_id)
-        if (b and b.created_at and b.created_at >= today
-                and b.status in ACTIVE_BATCH_STATUSES + ("done",)):
-            return s, b, False
-    if not device:
+        if _batch_belongs_to(device, b, slot):
+            if (b and b.created_at and b.created_at >= today
+                    and b.status in ACTIVE_BATCH_STATUSES + ("done",)):
+                return s, b, False
+        else:
+            # 历史 bug 可能把设备指向另一台手机的批次；先找这台设备自己的
+            # 批次（兑换后 fingerprint=abdev:<device>），找不到再摘掉错误绑定。
+            own = (
+                db.query(m.CollectShareBatch)
+                .filter(m.CollectShareBatch.share_id == s.id,
+                        m.CollectShareBatch.fingerprint == f"abdev:{device.id}",
+                        m.CollectShareBatch.status.in_(
+                            ACTIVE_BATCH_STATUSES + ("done",)),
+                        m.CollectShareBatch.created_at >= today)
+                .order_by(m.CollectShareBatch.created_at.asc())
+                .first()
+            )
+            if own:
+                device.batch_id = own.id
+                db.commit()
+                return s, own, False
+            device.batch_id = None
+            db.flush()
+    if slot:
+        # 同一槽位当天已经生成过绑定码/批次：复用，不重复领 3 条。
+        fps = [_slot_fp(slot)]
+        if device:
+            fps.append(f"abdev:{device.id}")
+        existing = (
+            db.query(m.CollectShareBatch)
+            .filter(m.CollectShareBatch.share_id == s.id,
+                    m.CollectShareBatch.fingerprint.in_(fps),
+                    m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES + ("done",)),
+                    m.CollectShareBatch.created_at >= today)
+            .order_by(m.CollectShareBatch.created_at.asc())
+            .first()
+        )
+        if existing:
+            if device and not device.batch_id:
+                device.batch_id = existing.id
+                db.commit()
+            return s, existing, False
+        # 槽位旧设备被停用/替换（例如旧版全局替换）但当天批次仍活动：
+        # 复用旧设备的批次，避免同一槽位重复领 3 条、把整池越锁越少。
+        prior = (
+            db.query(m.FarmDevice)
+            .filter(m.FarmDevice.share_id == s.id,
+                    m.FarmDevice.slot_id == slot,
+                    m.FarmDevice.batch_id.isnot(None))
+            .order_by(m.FarmDevice.updated_at.desc())
+            .first()
+        )
+        if prior and prior.batch_id:
+            b = db.get(m.CollectShareBatch, prior.batch_id)
+            if (_batch_belongs_to(prior, b, slot)
+                    and b and b.created_at and b.created_at >= today
+                    and b.status in ACTIVE_BATCH_STATUSES + ("done",)):
+                b.fingerprint = _slot_fp(slot)
+                if device:
+                    device.batch_id = b.id
+                db.commit()
+                return s, b, False
+    elif not device:
         # 设备被停用/替换但批次还在活动：优先复用这个当天安卓批次，
         # 避免整池被一个孤儿批次锁住，重新扫码却提示“没有可分配的提问”。
         orphan = (
@@ -664,9 +799,25 @@ def _android_claim_batch(db: Session, token: str):
             .first()
         )
         if orphan:
-            return s, orphan, False
-    s2, b, exhausted = _claim_batch(db, token, ANDROID_BATCH_FP)
-    if b and device:
+            # 已被某台活动设备占用的批次不能当孤儿复用，否则会把别人的
+            # 15 个 job 再次分给新设备。
+            owner_id = (orphan.fingerprint or "").split(":", 1)[-1]
+            owner = db.get(m.FarmDevice, owner_id) if owner_id else None
+            if not (owner and owner.status == "active"
+                    and owner.batch_id == orphan.id):
+                return s, orphan, False
+    fp = _slot_fp(slot) if slot else ANDROID_BATCH_FP
+    s2, b, exhausted = _claim_batch(db, token, fp)
+    if b and slot:
+        # 码生成后、扫码前也要先占住该槽位，否则第二台手机会领到同一批。
+        b.fingerprint = fp
+        b.log = (b.log or [])[-200:] + [
+            f"[{now_cn().strftime('%H:%M:%S')}] 批次预留给设备槽位 {slot}"
+        ]
+        if device:
+            device.batch_id = b.id
+        db.commit()
+    elif b and device:
         b.fingerprint = f"abdev:{device.id}"
         b.log = (b.log or [])[-200:] + [
             f"[{now_cn().strftime('%H:%M:%S')}] 批次绑定到安卓设备 {device.id[-8:]}…"
@@ -676,11 +827,141 @@ def _android_claim_batch(db: Session, token: str):
     return s2, b, exhausted
 
 
+def _android_current_job(db: Session, device: m.FarmDevice,
+                         batch: Optional[m.CollectShareBatch]) -> Optional[dict]:
+    job = _farm_get_active_job(db, device.id)
+    if not job:
+        return None
+    prompt = db.get(m.Prompt, job.prompt_id)
+    return {
+        "job_id": job.id, "prompt_id": job.prompt_id,
+        "query_str": prompt.query_str if prompt else "",
+        "platform_code": job.platform_code,
+        "platform_name": (FARM_PLATFORM_RULES.get(job.platform_code) or {})
+        .get("platform_name") or job.platform_code,
+        "state": job.state, "started_at": (
+            job.started_at.isoformat() if job.started_at else None),
+        "error_code": job.error_code or "",
+        "error_message": job.error_message or "",
+    }
+
+
+def _android_device_entry(db: Session, s: m.CollectShare,
+                          device: m.FarmDevice) -> dict:
+    """多设备列表的一项：设备 + 自己的批次/进度/当前任务/绑定码状态。"""
+    batch = db.get(m.CollectShareBatch, device.batch_id) if device.batch_id else None
+    progress = ({"completed": 0, "total": 0} if not batch
+                else _farm_batch_progress(db, batch.id))
+    batch_info = None
+    if batch:
+        batch_info = {
+            "id": batch.id, "status": batch.status,
+            "progress": progress,
+            "job_states": _farm_job_states(db, batch.id),
+            "summary": _farm_summary(db, [batch.id], progress["total"]),
+        }
+    online = bool(device.last_seen and
+                  (now_cn() - device.last_seen).total_seconds() < 90)
+    code = (
+        db.query(m.FarmEnrollmentCode)
+        .filter(m.FarmEnrollmentCode.share_id == s.id,
+                m.FarmEnrollmentCode.status == "active",
+                m.FarmEnrollmentCode.slot_id == (device.slot_id or ""))
+        .order_by(m.FarmEnrollmentCode.created_at.desc())
+        .first()
+    )
+    return {
+        "device_id": device.id,
+        "slot_id": device.slot_id or "",
+        "device_name": device.name or "",
+        "model": device.model or "",
+        "android_version": device.android_version or "",
+        "helper_version": device.helper_version or "",
+        "adb_serial": device.adb_serial or "",
+        "battery": device.battery,
+        "screen_on": (bool(device.screen_on)
+                      if device.screen_on is not None else None),
+        "last_seen": (device.last_seen.isoformat()
+                      if device.last_seen else None),
+        "online": online,
+        "device_batch_id": device.batch_id or "",
+        "batch": batch_info,
+        "current_job": _android_current_job(db, device, batch),
+        "enrollment": {
+            "slot_id": device.slot_id or "",
+            "active": bool(code),
+            "expires_at": (code.expires_at.isoformat()
+                           if code and code.expires_at else None),
+        },
+    }
+
+
+def _android_slots_payload(db: Session, s: m.CollectShare,
+                           devices: list[m.FarmDevice],
+                           today: datetime) -> list[dict]:
+    """二维码槽位与绑定状态（不返回绑定码明文）。"""
+    slots: dict[str, dict] = {}
+
+    def entry(slot_id: str) -> dict:
+        slot = slot_id or ""
+        return slots.setdefault(slot, {
+            "slot_id": slot, "device_id": "", "bound": False, "online": False,
+            "batch_id": "", "qr_active": False, "qr_expires_at": None,
+            "last_seen": None,
+        })
+
+    for device in devices:
+        item = entry(device.slot_id or "")
+        item.update({
+            "device_id": device.id, "bound": True,
+            "online": bool(device.last_seen and
+                           (now_cn() - device.last_seen).total_seconds() < 90),
+            "batch_id": device.batch_id or "",
+            "last_seen": (device.last_seen.isoformat()
+                          if device.last_seen else None),
+        })
+    codes = (
+        db.query(m.FarmEnrollmentCode)
+        .filter(m.FarmEnrollmentCode.share_id == s.id,
+                m.FarmEnrollmentCode.status == "active")
+        .all()
+    )
+    for code in codes:
+        item = entry(code.slot_id or "")
+        item["qr_active"] = True
+        item["qr_expires_at"] = (code.expires_at.isoformat()
+                                 if code.expires_at else None)
+        if code.batch_id and not item["batch_id"]:
+            item["batch_id"] = code.batch_id
+    slot_batches = (
+        db.query(m.CollectShareBatch)
+        .filter(m.CollectShareBatch.share_id == s.id,
+                m.CollectShareBatch.fingerprint.like(
+                    f"{ANDROID_SLOT_FP_PREFIX}%"),
+                m.CollectShareBatch.status.in_(ACTIVE_BATCH_STATUSES),
+                m.CollectShareBatch.created_at >= today)
+        .all()
+    )
+    for batch in slot_batches:
+        slot = (batch.fingerprint or "")[len(ANDROID_SLOT_FP_PREFIX):]
+        item = entry(slot)
+        if not item["batch_id"]:
+            item["batch_id"] = batch.id
+    return list(slots.values())
+
+
 @router.get("/{token}/android/status")
-def android_status(token: str, request: Request, db: Session = Depends(get_db)):
-    """collect 页面「安卓 App 采集」Tab：返回本分享的绑定/环境/任务状态。"""
+def android_status(token: str, request: Request, slot_id: str = "",
+                   serial: str = "", db: Session = Depends(get_db)):
+    """collect 页面「安卓 App 采集」Tab：返回本分享的绑定/环境/任务状态。
+
+    - 传 slot_id 或 serial 时只返回该槽位的设备/批次（多手机独立状态）；
+    - 不传时保留旧版“最新一台”顶层字段；
+    - 任何情况下都附带 `devices`（全部设备）与 `slots`（槽位/绑定码状态）。
+    """
     s = _get_share(db, token)
-    batch = _android_status_batch(db, s)
+    slot = _slot_norm(slot_id) or _slot_from_serial(serial)
+    batch = _android_status_batch(db, s, slot, serial=serial)
     # 已完成/已释放批次不要补建 FarmJob：否则被清理过的任务会被重新生成，
     # 汇总从「15 success / finished」退回「15 pending」。
     if batch and batch.status not in ("done", "released"):
@@ -688,9 +969,29 @@ def android_status(token: str, request: Request, db: Session = Depends(get_db)):
             _farm_ensure_jobs(db, batch, s)
         except Exception as exc:  # noqa: BLE001 状态页不阻断
             log.warning("android status 补建 FarmJob 失败: %s", exc)
-    device = _android_active_device(db, s.id)
+    device = _android_active_device(db, s.id, slot, serial=serial)
     base = str(request.base_url).rstrip("/")
     collect_url = f"{base}/app/collect.html?token={token}"
+    today = start_of_today()
+    all_devices = (
+        db.query(m.FarmDevice)
+        .filter(m.FarmDevice.share_id == s.id,
+                m.FarmDevice.status == "active")
+        .order_by(m.FarmDevice.last_seen.desc())
+        .all()
+    )
+    devices = [_android_device_entry(db, s, d) for d in all_devices]
+    slots = _android_slots_payload(db, s, all_devices, today)
+    limit = _farm_max_devices()
+    common = {
+        "share": {"id": s.id, "note": s.note or ""},
+        "devices": devices,
+        "slots": slots,
+        "device_count": len(all_devices),
+        "device_limit": limit,
+        "multi_device": True,
+        "collect_url": collect_url,
+    }
     progress = ({"completed": 0, "total": 0} if not batch
                 else _farm_batch_progress(db, batch.id))
     batch_info = None
@@ -703,15 +1004,13 @@ def android_status(token: str, request: Request, db: Session = Depends(get_db)):
     if not device:
         return {
             "status": "WAITING_ENROLLMENT", "online": False,
-            "share": {"id": s.id, "note": s.note or ""},
             "batch": batch_info,
             "device": None, "environment": None, "current_job": None,
-            "device_batch_id": "",
-            "logs": [], "collect_url": collect_url,
+            "device_batch_id": "", "logs": [],
+            **common,
         }
     online = bool(device.last_seen and
                   (now_cn() - device.last_seen).total_seconds() < 90)
-    current = None
     job = _farm_get_active_job(db, device.id)
     platform_code = job.platform_code if job else ""
     if not platform_code and batch:
@@ -720,19 +1019,7 @@ def android_status(token: str, request: Request, db: Session = Depends(get_db)):
                      .order_by(m.FarmJob.created_at.asc()).first())
         platform_code = first_job.platform_code if first_job else ""
     env = _farm_environment_payload(device, platform_code=platform_code)
-    if job:
-        prompt = db.get(m.Prompt, job.prompt_id)
-        current = {
-            "job_id": job.id, "prompt_id": job.prompt_id,
-            "query_str": prompt.query_str if prompt else "",
-            "platform_code": job.platform_code,
-            "platform_name": (FARM_PLATFORM_RULES.get(job.platform_code) or {})
-            .get("platform_name") or job.platform_code,
-            "state": job.state, "started_at": (
-                job.started_at.isoformat() if job.started_at else None),
-            "error_code": job.error_code or "",
-            "error_message": job.error_message or "",
-        }
+    current = _android_current_job(db, device, batch)
     env_status = env.get("status") or ("ENROLLED" if online else "HOST_OFFLINE")
     if not online:
         env_status = "HOST_OFFLINE"
@@ -741,27 +1028,50 @@ def android_status(token: str, request: Request, db: Session = Depends(get_db)):
     return {
         "status": env_status,
         "online": online,
-        "share": {"id": s.id, "note": s.note or ""},
         "batch": batch_info,
         "device": env,
         "environment": env,
         "current_job": current,
         "device_batch_id": device.batch_id or "",
         "logs": env.get("logs") or [],
-        "collect_url": collect_url,
+        **common,
     }
+
+
+class AndroidEnrollmentBody(BaseModel):
+    serial: str = ""
+    slot_id: str = ""
 
 
 @router.post("/{token}/android/enrollment-code")
 def android_enrollment_code(token: str, request: Request,
+                            payload: AndroidEnrollmentBody | None = None,
                             db: Session = Depends(get_db)):
     """生成 5 分钟一次性绑定码和二维码（绑定当前 share/batch）。
 
-    安卓也按业务规则「每台设备每天 3 条」：当天已领过就复用同一批，
-    跨天才领新的一批；分享池里没有剩余提问时给出明确提示。
+    多手机模式按请求体里的 `serial`（或 `slot_id`）绑定目标槽位：
+    每台手机一个一次性码，刷新某槽位的码不会让其他槽位失效。
     """
     s = _get_share(db, token)
-    s, batch, exhausted = _android_claim_batch(db, token)
+    serial = str((payload.serial if payload else "") or "").strip()
+    slot = _slot_from_serial(serial) or _slot_norm(
+        payload.slot_id if payload else "")
+    if slot:
+        # 设备上限：同槽位重绑不占新名额。
+        device = _android_active_device(db, s.id, slot, serial=serial)
+        if not device:
+            active_count = (
+                db.query(func.count(m.FarmDevice.id))
+                .filter(m.FarmDevice.share_id == s.id,
+                        m.FarmDevice.status == "active")
+                .scalar()
+            ) or 0
+            if int(active_count) >= _farm_max_devices():
+                raise HTTPException(
+                    400,
+                    f"本分享已绑定 {active_count} 台手机（上限 "
+                    f"{_farm_max_devices()} 台），请先解绑或换分享")
+    s, batch, exhausted = _android_claim_batch(db, token, slot)
     if exhausted or not batch:
         raise HTTPException(400, "本分享今天没有可分配的提问了")
     if batch.status == "done":
@@ -770,14 +1080,20 @@ def android_enrollment_code(token: str, request: Request,
         _farm_ensure_jobs(db, batch, s)
     except Exception as exc:  # noqa: BLE001
         log.warning("生成绑定码前补建 FarmJob 失败: %s", exc)
-    # 同一分享只保留最新一个活动绑定码，避免旧码长期可用。
-    db.query(m.FarmEnrollmentCode).filter(
+    # 只撤销同一槽位（及旧版无槽位码）的活动绑定码，其他手机不受影响。
+    revoke = db.query(m.FarmEnrollmentCode).filter(
         m.FarmEnrollmentCode.share_id == s.id,
         m.FarmEnrollmentCode.status == "active",
-    ).update({"status": "revoked"}, synchronize_session=False)
+    )
+    legacy_cond = or_(m.FarmEnrollmentCode.slot_id == "",
+                      m.FarmEnrollmentCode.slot_id.is_(None))
+    revoke = revoke.filter(
+        or_(m.FarmEnrollmentCode.slot_id == slot, legacy_cond)
+        if slot else legacy_cond)
+    revoke.update({"status": "revoked"}, synchronize_session=False)
     db.commit()
     code, row = _farm_create_enrollment_code(
-        db, s, batch, created_by="collect-page")
+        db, s, batch, created_by="collect-page", slot_id=slot)
     from urllib.parse import quote
     enroll_url = (
         f"{str(request.base_url).rstrip('/')}/app/helper-enroll"
@@ -802,6 +1118,7 @@ def android_enrollment_code(token: str, request: Request,
         "qr_png": qr_png,
         "expires_at": row.expires_at.isoformat() if row.expires_at else None,
         "batch_id": batch.id,
+        "slot_id": row.slot_id or "",
         "job_total": _farm_batch_progress(db, batch.id)["total"],
     }
 
@@ -1518,7 +1835,8 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        "version": "0.1.46",
+        # 下载页版本跟着已发布的安装包走；0.1.57 已打包到 data/downloads。
+        "version": "0.1.57",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

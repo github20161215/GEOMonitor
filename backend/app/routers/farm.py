@@ -113,7 +113,17 @@ def enroll(payload: EnrollBody, request: Request, db: Session = Depends(get_db))
     if not result:
         status = 410 if reason in ("enrollment_code_expired",
                                    "code_already_used") else 400
-        return JSONResponse(status_code=status, content={"detail": reason})
+        messages = {
+            "slot_mismatch": "绑定码不属于这台手机，请在目标手机上重新扫码",
+            "device_limit_reached": "本分享绑定的手机数已达上限，请联系管理员",
+            "code_already_used": "绑定码已被使用，请重新生成二维码",
+            "enrollment_code_expired": "绑定码已过期，请重新生成二维码",
+            "share_or_batch_missing": "分享或批次不存在，请重新生成二维码",
+            "batch_owned_by_other_device": "该批次已被另一台手机占用，请重新生成二维码",
+        }
+        return JSONResponse(status_code=status, content={
+            "detail": reason, "message": messages.get(reason, reason),
+        })
     device = result["device"]
     return {
         "ok": True,

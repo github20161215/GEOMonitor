@@ -263,6 +263,26 @@ PLATFORM_SELECTORS = {
         "stream_parser": "yuanbao",
         "stream_settle_secs": 1.0,
     },
+    # 百度AI+：百度搜索结果页顶部的 AI 总结（不是文心聊天页）。
+    # 不登录、无输入框对话流程；每条 query 直接打开搜索 URL，提取 DOM。
+    "baidu_ai": {
+        "search_mode": True,
+        "search_url": "https://www.baidu.com/s?ie=utf-8&wd={query}",
+        "new_chat": "",
+        "input": "textarea",
+        "send": "",
+        "login_indicator": "",
+        "answer": "div.result-op.c-container.new-pmd",
+        "answer_candidates": ["div.cosc-card"],
+        "cite": "",
+        "min_wait_secs": 0,
+        "stable_secs": 0,
+        "min_answer_chars": 20,
+        "answer_start_timeout": 30,
+        "ready_timeout": 15,
+        "ready_timeout_cold": 20,
+        "share_deadline_secs": 10,
+    },
 }
 
 # 千问统一入口：避免经过 tongyi.com/qianwen 或 /qianwen/ 中间重定向后卡骨架屏
@@ -280,6 +300,7 @@ DOMESTIC_DIRECT_BYPASS = ";".join((
     "aliyun.com", "*.aliyun.com", "aliyuncs.com", "*.aliyuncs.com",
     "alicdn.com", "*.alicdn.com", "*.tbcdn.cn",
     "tencent.com", "*.tencent.com", "qq.com", "*.qq.com",
+    "baidu.com", "*.baidu.com", "*.bdstatic.com", "*.baidustatic.com",
 ))
 
 # 风控冷却阶梯：第 1 次 10 分钟、第 2 次 2 小时、连续第 3 次当天停止该平台。
@@ -781,6 +802,19 @@ class LocalCollector:
         if code == "kimi" or "kimi.moonshot.cn" in low:
             return KIMI_CHAT_URL
         return url
+
+    @staticmethod
+    def _search_mode(sel: dict) -> bool:
+        """搜索引擎结果页模式（百度AI+）：不需要聊天输入框/发送流程。"""
+        return bool((sel or {}).get("search_mode"))
+
+    @staticmethod
+    def _baidu_ai():
+        try:
+            from . import baidu_ai  # noqa: PLC0415
+        except ImportError:
+            import baidu_ai  # noqa: PLC0415
+        return baidu_ai
 
     @staticmethod
     def answer_selectors(sel: dict) -> list[str]:
@@ -1310,6 +1344,43 @@ class LocalCollector:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _ask_search(self, page, cfg: dict, query: str, set_phase) -> tuple[str, list[str]]:
+        """百度AI+：每条 query 直接打开搜索结果页并提取 AI 总结。"""
+        code = (cfg.get("code") or "").strip()
+        sel = self.selectors_for(cfg)
+        module = self._baidu_ai()
+        url = module.search_url(query, sel.get("search_url") or "")
+        self.last_share_url = url
+        self.last_completion_source = "dom"
+        self.last_complete = False
+        self.log(f"[{code}] 打开百度搜索页：{query[:30]}…")
+        set_phase("waiting_answer")
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        except Exception as exc:  # noqa: BLE001
+            raise PageReadyTimeout(
+                f"[{code}] 打开百度搜索页失败：{type(exc).__name__}: {exc}"
+            ) from exc
+        result = module.extract(
+            page, query,
+            timeout=int(sel.get("answer_start_timeout") or 30),
+        )
+        if result.get("verification"):
+            raise CaptchaError(
+                f"[{code}] 百度安全验证：请在打开的浏览器完成验证后重试"
+            )
+        if not result.get("ok"):
+            raise PageReadyTimeout(
+                f"[{code}] 未取得百度AI+总结（{result.get('reason') or '无 AI 总结'}）；"
+                "该 query 可能没有 AI+ 卡片或页面未加载"
+            )
+        text = str(result.get("text") or "")
+        links = [x for x in (result.get("links") or []) if isinstance(x, str)]
+        self.last_complete = True
+        self.last_completion_source = "dom"
+        self.log(f"[{code}] AI+ 总结 {len(text)} 字 · 来源 {len(links)} 条")
+        return text, links
+
     # ---- 单条提问 ----
     def ask(self, page, cfg: dict, text: str, first: bool = False, phase_cb=None,
             prompt_id: str = "") -> tuple[str, list[str]]:
@@ -1363,6 +1434,9 @@ class LocalCollector:
                     phase_cb(name)
                 except Exception:  # noqa: BLE001
                     pass
+
+        if self._search_mode(sel):
+            return self._ask_search(page, cfg, text, set_phase)
 
         capture = None
         try:
@@ -1939,23 +2013,52 @@ class LocalCollector:
         except Exception:  # noqa: BLE001
             return
 
-    def _input_available(self, page, sel: dict) -> bool:
-        for target in dict.fromkeys([sel.get("input") or "", "textarea", '[contenteditable="true"]']):
-            if not target:
-                continue
-            if self._visible_input_locator(page, target) is not None:
-                return True
-        return False
+    def _input_available(self, page, sel: dict, wait_ms: int = 1000) -> bool:
+        """输入框可见且可用。
 
-    def verify_login(self, page, cfg: dict, where: str = "采集前") -> dict:
+        wait_ms 是整体预算而不是每个选择器各等一次：豆包等 SPA 首屏会先渲染
+        一个临时输入框，随后重渲染把它摘掉再放回来；登录校验要能跨过这段空缺，
+        否则会把“正在重渲染”误判成“登录失效”。
+        """
+        targets = [
+            t for t in dict.fromkeys(
+                [sel.get("input") or "", "textarea", '[contenteditable="true"]']
+            ) if t
+        ]
+        deadline = time.time() + max(0, int(wait_ms)) / 1000
+        while True:
+            for target in targets:
+                if self._visible_input_locator(page, target, wait_ms=0) is not None:
+                    return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.2)
+
+    def verify_login(self, page, cfg: dict, where: str = "采集前",
+                     input_wait_ms: int = 6000) -> dict:
         """真实登录态校验：未登录标记 + 输入框可用性，flag 文件不作为证明。"""
         sel = self.selectors_for(cfg)
+        if self._search_mode(sel):
+            # 百度AI+ 不登录：搜索页有搜索框即可用；不要扫描整页验证码文案
+            # （搜索结果正文里出现“验证码”会误报风控）。
+            if not self._input_available(page, sel, wait_ms=3000):
+                raise LoginExpiredError(f"{where}：百度搜索页未加载（未找到搜索框）")
+            self.log(f"  ✓ 百度AI+ 页面可用（无需登录）")
+            self.mark_login_verified((cfg.get("code") or "").strip())
+            return sel
         self._dismiss_transient_overlays(page, sel)
         self._check_login(page, sel)
         self._check_captcha(page, where, sel)
-        if not self._input_available(page, sel):
+        started = time.time()
+        if not self._input_available(page, sel, wait_ms=input_wait_ms):
             raise LoginExpiredError(
                 f"{where}未检测到可用输入框，登录态可能已失效，请在小组件里重新登录"
+            )
+        waited = time.time() - started
+        if waited >= 1.0:
+            code = (cfg.get("code") or "").strip()
+            self.log(
+                f"[{code}] 页面重渲染期间输入框暂时消失，已恢复（等待 {waited:.1f}s）"
             )
         self.mark_login_verified((cfg.get("code") or "").strip())
         return sel

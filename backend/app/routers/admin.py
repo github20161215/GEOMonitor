@@ -1151,6 +1151,7 @@ class ArticleImportPublished(BaseModel):
 
 
 class ArticleStateUpdate(BaseModel):
+    title: Optional[str] = None  # 文章标题（内容管理详情页可改；空串拒绝）
     article_state: Optional[str] = None
     article_type: Optional[str] = None
     origin: Optional[str] = None  # 来源：ai=AI 生成 / local=本地导入 / published=外部发布
@@ -1382,6 +1383,14 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
         raise HTTPException(404, "article not found")
     _assert_owner_or_public(a)
     changed = {}
+    old_title = a.title
+    if payload.title is not None:
+        # 与新建文章同口径截断 300 字，避免超过 title 列长度写库报错
+        t = payload.title.strip()
+        if not t:
+            raise HTTPException(400, "标题不能为空")
+        a.title = t[:300]
+        changed["title"] = a.title
     if payload.article_state is not None:
         if payload.article_state not in ARTICLE_STATES:
             raise HTTPException(400, f"article_state 取值不合法：{payload.article_state}")
@@ -1428,7 +1437,10 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
         a.query_id = _validate_query_id(db, a.brand_id, payload.query_id)
         changed["query_id"] = a.query_id or "（已取消关联）"
     a.updated_at = now_cn()
-    _audit(db, "更新文章状态/信息", "article", a.id, {"title": a.title, "changed": list(changed.keys())})
+    detail = {"title": a.title, "changed": list(changed.keys())}
+    if "title" in changed:
+        detail["old_title"] = old_title
+    _audit(db, "更新文章状态/信息", "article", a.id, detail)
     db.commit()
     return row(a)
 
@@ -3348,7 +3360,7 @@ def _decode_bytes(data: bytes) -> str:
 
 
 def _extract_doc_text(filename: str, data: bytes) -> str:
-    """从上传文件中提取正文；不支持或解析失败返回空串（保留"仅文件"状态）。"""
+    """从上传文件中提取正文；调用方负责格式和空正文校验。"""
     name = (filename or "").lower()
     try:
         if name.endswith((".txt", ".md", ".markdown", ".csv")):
@@ -3383,6 +3395,32 @@ def _extract_doc_text(filename: str, data: bytes) -> str:
     return ""
 
 
+SUPPORTED_MATERIAL_SUFFIXES = (
+    ".txt", ".md", ".markdown", ".csv", ".pdf", ".docx", ".xlsx",
+)
+SUPPORTED_MATERIAL_LABEL = "TXT / Markdown / CSV / PDF / Word(docx) / Excel(xlsx)"
+
+
+def _required_material_text(filename: str, data: bytes) -> str:
+    """知识库文件必须属于支持格式，并且能够提取出非空正文。"""
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in SUPPORTED_MATERIAL_SUFFIXES:
+        shown = suffix or "无扩展名"
+        raise HTTPException(
+            415,
+            f"不支持 {shown} 格式。知识库仅允许：{SUPPORTED_MATERIAL_LABEL}。"
+            "请将文件另存为 docx、文字版 PDF、xlsx、txt 或 Markdown 后重新上传。",
+        )
+    text = _extract_doc_text(filename, data).strip()[:_MAX_CONTENT_CHARS]
+    if not text:
+        raise HTTPException(
+            422,
+            "文件属于支持格式，但未能提取到正文。请检查文件是否为空、加密或为扫描图片版；"
+            "扫描 PDF 请先做文字识别，或另存为 docx/txt 后重新上传。",
+        )
+    return text
+
+
 # 兜底：正文上限 4M 字符（MEDIUMTEXT 16MB 字节，中文按 utf8mb4 最多 3 字节/字，留足余量）
 _MAX_CONTENT_CHARS = 4_000_000
 
@@ -3394,14 +3432,14 @@ async def upload_material(
     folder: str = Form("0"),
     db: Session = Depends(get_db),
 ):
-    """上传文档素材：txt/md/csv/pdf/docx/xlsx 自动提取正文，其余类型仅保存原件标记。"""
+    """上传知识库文档：仅接受可提取正文的受支持格式。"""
     _brand_or_404(db, brand_id)
     data = await file.read()
     if len(data) > 20 * 1024 * 1024:
         raise HTTPException(400, "文件超过 20MB 上限")
     if not data:
         raise HTTPException(400, "文件为空")
-    text = _extract_doc_text(file.filename or "", data)[:_MAX_CONTENT_CHARS]
+    text = _required_material_text(file.filename or "", data)
     stem = (file.filename or "未命名").rsplit(".", 1)[0].strip() or "未命名"
     x = m.Material(
         id=_new_id(),
@@ -3409,7 +3447,7 @@ async def upload_material(
         parent_id=_validate_folder(db, brand_id, folder),
         title=stem[:300],
         material_type=3,
-        parse_status=2 if text else 0,
+        parse_status=2,
         content=text,
         created_at=now_cn(),
         updated_at=now_cn(),

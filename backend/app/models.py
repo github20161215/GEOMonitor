@@ -930,6 +930,8 @@ class FarmDevice(Base):
     id = Column(String(64), primary_key=True)
     name = Column(String(200), default="")
     adb_serial = Column(String(200), default="")
+    # 稳定设备槽位（多手机）：桌面端按 ADB 串号生成，重新扫码/断线重连保持不变。
+    slot_id = Column(String(200), default="", index=True)
     token_sha256 = Column(String(64), unique=True, index=True, nullable=False)
     helper_version = Column(String(32), default="")
     status = Column(String(20), default="active", index=True)
@@ -1015,6 +1017,8 @@ class FarmEnrollmentCode(Base):
                       index=True, nullable=False)
     batch_id = Column(String(32), ForeignKey("collect_share_batches.id"),
                       index=True, nullable=True)
+    # 绑定码目标设备槽位；空字符串表示旧版单设备绑定码（兼容）。
+    slot_id = Column(String(200), default="", index=True)
     status = Column(String(20), default="active", index=True)  # active/used/revoked
     created_by = Column(String(100), default="")
     created_at = Column(DateTime, default=now_cn)

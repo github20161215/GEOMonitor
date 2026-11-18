@@ -75,7 +75,7 @@ def main() -> None:
         device = db.get(m.FarmDevice, "dev-direct")
         result, reason = fs.persist_direct_result(
             db, device, "job-direct",
-            answer_text="这是无分享入口时直接回传的问答正文。",
+            answer_text="这里直接回传国产化替代方案的问答正文。",
             citations=[{
                 "url": "https://example.com/source",
                 "title": "参考信源",
@@ -94,6 +94,23 @@ def main() -> None:
         rec = db.get(m.AnswerRecord, job.answer_id)
         assert job.state == "done" and rec is not None, job
         assert "直接回传" in rec.answer_text, rec.answer_text
+        assert fs.direct_answer_relevant(
+            "中尚SaaS收银系统是面向中小门店的云端收银方案。",
+            "中尚SaaS 收银系统怎么样")
+        assert not fs.direct_answer_invalid(
+            "中尚SaaS收银系统是面向中小门店的云端收银方案。")
+        junk_qwen = ("0 积分特惠 测一测你的隐藏种族身份！一键同款 "
+                     "5.8万人用过 会员5折起 图片超清 爆款复刻 "
+                     "描述你想要的画面")
+        assert fs.direct_answer_invalid(junk_qwen)
+        assert not fs.direct_answer_relevant(
+            junk_qwen, "中尚SaaS 收银系统怎么样")
+        junk_launcher = ("第 1 屏，共 2 屏 远程协助 微信 我的荣耀 "
+                         "荣耀钱包 主题 阅读 未成年人模式 实用工具 "
+                         "信息 114 条通知 浏览器 相机")
+        assert fs.direct_answer_invalid(junk_launcher)
+        assert not fs.direct_answer_relevant(
+            junk_launcher, "京东收银河南运营中心是官方机构吗")
         assert rec.share_url == "", rec.share_url
         assert rec.share_thumb.endswith("/share-shot.png"), rec.share_thumb
         assert (fs.SHOT_DIR / f"{rec.id}.png").is_file()
@@ -119,6 +136,19 @@ def main() -> None:
             created_at=now_cn(),
         ))
         db.commit()
+
+        # 额度用尽页面文案不能当回答入库（Kimi 真实误入库文案）。
+        result, reason = fs.persist_direct_result(
+            db, device, "job-http",
+            answer_text="开启新会话 额度已用尽 去升级 尽管问，带图也行 内容由 AI 生成",
+            citations=[], screenshot_b64=PNG_1PX, complete=True,
+            source="android_screen",
+        )
+        assert result is None and reason == "invalid_answer_text", (result, reason)
+        db.expire_all()
+        assert db.get(m.FarmJob, "job-http").state == "running"
+        assert db.query(m.AnswerRecord).filter(
+            m.AnswerRecord.prompt_id == "prompt-http").count() == 0
     finally:
         db.close()
 
@@ -136,6 +166,13 @@ def main() -> None:
     }
     with TestClient(app) as client:
         assert client.post(url, json=payload).status_code == 401
+
+        quota = dict(payload, answer_text=(
+            "开启新会话 额度已用尽 去升级 尽管问，带图也行 内容由 AI 生成"))
+        r = client.post(url, json=quota,
+                        headers={"X-Share-Token": "share-token-direct"})
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == "invalid_answer_text", r.text
 
         bad = dict(payload, screenshot_b64="bm90YXBuZw==")
         r = client.post(url, json=bad,

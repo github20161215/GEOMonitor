@@ -1,0 +1,49 @@
+=== multi-device regression @ 2026-11-17 15:25:05 ===
+PASS test_collect_share_batch_size
+OK: 大池首指纹 3 条、续用同一批、不同指纹不重叠；小池直接绑定预留批次
+PASS test_android_daily_batch
+OK: 安卓每天 3 条、同日复用、跨天换批、桌面不重复
+PASS test_batch_summary_fallback
+2026-11-17 15:25:16,700 INFO HTTP Request: GET http://testserver/api/collect-share/<token>/android/status "HTTP/1.1 200 OK"
+batch summary fallback: OK
+PASS test_farm_oneclick
+2026-11-17 15:25:21,505 INFO HTTP Request: GET http://testserver/api/collect-share/<token>/android/status "HTTP/1.1 200 OK"
+farm oneclick: OK
+PASS test_farm_api
+2026-11-17 15:25:25,772 INFO HTTP Request: POST http://testserver/api/farm/devices/device-farm/helper-heartbeat "HTTP/1.1 200 OK"
+farm api: OK
+PASS test_farm_state_machine
+farm state machine: OK
+PASS test_farm_job_lock
+farm job lock: OK
+PASS test_desktop_android_host
+desktop android host: OK
+PASS test_desktop_preflight
+desktop preflight: OK
+PASS test_farm_share_host_auth
+2026-11-17 15:25:40,365 INFO HTTP Request: GET http://testserver/api/farm/devices/dev-share-host/host-commands "HTTP/1.1 200 OK"
+farm share host auth: OK
+PASS test_multi_device_assignment
+2026-11-17 15:25:45,980 INFO HTTP Request: POST http://testserver/api/collect-share/<token>/android/enrollment-code "HTTP/1.1 200 OK"
+multi device assignment: OK · evidence=D:\htdocs\Agent-Ai\Ai-answerbit\docs\multi_device_evidence.json
+PASS test_multi_device_migration
+multi device migration: OK
+PASS test_farm_enroll_foreign_keys
+farm enroll foreign keys: OK
+PASS test_desktop_multi_device_discovery
+desktop multi device discovery: OK
+PASS test_desktop_multi_device_environment_isolation
+desktop multi device environment isolation: OK
+PASS test_desktop_android_ui
+desktop android ui (single device): OK
+PASS test_desktop_multi_device_ui
+desktop multi device ui: OK · screenshot=D:\htdocs\Agent-Ai\Ai-answerbit\docs\multi_device_ui.png
+PASS test_desktop_auto_enroll
+auto enroll (helper installed): OK
+auto enroll (helper missing): OK
+PASS test_host_agent_direct_adb
+host agent direct adb: OK
+PASS test_host_agent_ime_and_direct
+host agent direct validation: OK
+host agent type/send: OK
+=== RESULT: ALL_PASS ===

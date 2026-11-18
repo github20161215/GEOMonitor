@@ -25,7 +25,7 @@ PLATFORM_LABEL["guanwang"] = "官网"
 # 与 seed.py 的 seed_catalog 以及前端「分配采集设置」的来源判断保持一致。
 BUILTIN_AI_PLATFORM_CODES = (
     "chatgpt", "claude", "deepseek", "doubao", "gemini",
-    "kimi", "perplexity", "qwen", "wenxin", "yuanbao",
+    "kimi", "perplexity", "qwen", "wenxin", "yuanbao", "baidu_ai",
 )
 BUILTIN_AI_PLATFORM_SET = set(BUILTIN_AI_PLATFORM_CODES)
 
@@ -33,7 +33,7 @@ BUILTIN_AI_PLATFORM_SET = set(BUILTIN_AI_PLATFORM_CODES)
 # 未列出的平台（含自定义）排在已列出平台之后，按 code 字母序。
 PLATFORM_DISPLAY_ORDER = (
     # 国内
-    "deepseek", "doubao", "yuanbao", "kimi", "qwen", "wenxin",
+    "deepseek", "doubao", "yuanbao", "kimi", "qwen", "wenxin", "baidu_ai",
     # 海外
     "chatgpt", "gemini", "claude", "perplexity",
 )

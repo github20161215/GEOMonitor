@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -28,7 +29,13 @@ AI_APPS = {
 APPIUM_SETTINGS = "io.appium.settings"
 UI2_SERVER = "io.appium.uiautomator2.server"
 UI2_TEST = "io.appium.uiautomator2.server.test"
+AUTOMATION_IMES = (
+    "io.appium.settings/.UnicodeIME",
+    "com.android.adbkeyboard/.AdbIME",
+)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# 多台手机并行检测时只能拉起一个 Appium Server。
+_APPIUM_START_LOCK = threading.Lock()
 
 
 def run(cmd: list[str], timeout: int = 20) -> tuple[int, str]:
@@ -183,7 +190,7 @@ class Preflight:
         self._appium_proc: subprocess.Popen | None = None
 
     # ---- 检测 ----
-    def check_all(self, log) -> list[dict]:
+    def check_all(self, log, serial: str = "") -> list[dict]:
         log("开始检测电脑环境…")
         items: list[dict] = []
         node = find_node()
@@ -256,32 +263,54 @@ class Preflight:
         log(f"Appium Python 客户端：{py_detail}")
 
         serials: list[str] = []
+        requested = (serial or "").strip()
         if adb:
             log("检测手机 ADB 连接…")
             serials = adb_serials(adb)
-            if not serials:
+            if not serials and not requested:
                 # adb daemon 偶发卡死：设备管理器能看到手机，但 adb 不认识。
-                # 自动重启一次服务，避免用户以为手机没连上。
+                # 自动重启一次服务，避免用户以为手机没连上。指定串号时不动
+                # 全局 adb server，避免影响其他正在采集的手机。
                 log("未检测到手机，尝试重启 ADB 服务…")
                 run([adb, "kill-server"], timeout=10)
                 run([adb, "start-server"], timeout=10)
                 time.sleep(1)
                 serials = adb_serials(adb)
-        device_ok = len(serials) == 1
-        detail = (f"已连接 {serials[0]}" if device_ok else
-                  ("未检测到手机：请连接 USB 并开启调试授权" if not serials else
-                   "检测到多台手机，请只保留一台在线：" + ", ".join(serials)))
+        if requested:
+            device_ok = requested in serials
+            detail = (f"已连接 {requested}" if device_ok else
+                      f"目标手机未连接：{requested}"
+                      + (f"（当前在线：{', '.join(serials)}）" if serials else
+                         "（当前没有手机在线）"))
+        else:
+            device_ok = bool(serials)
+            detail = (f"已连接 {len(serials)} 台：{', '.join(serials)}"
+                      if serials else
+                      "未检测到手机：请连接 USB 并开启调试授权")
         items.append(item("device", "手机 ADB 连接", device_ok, detail, fixable=False))
         log(f"手机：{detail}")
 
-        if serials:
-            serial = serials[0]
+        target_serial = requested if requested in serials else (
+            serials[0] if serials and not requested else "")
+        if target_serial:
+            serial = target_serial
             model = phone_prop(adb, serial, "ro.product.model")
             android = phone_prop(adb, serial, "ro.build.version.release")
             if model:
                 log(f"手机型号：{model} / Android {android}")
 
             packages = phone_packages(adb, serial)
+            code, ime_out = run(
+                [adb, "-s", serial, "shell", "ime", "list", "-s"], timeout=10)
+            imes = [x.strip() for x in (ime_out or "").splitlines() if x.strip()]
+            automation_ime = next(
+                (x for x in AUTOMATION_IMES if x in imes), "")
+            items.append(item(
+                "phone_ime", "手机自动化输入法（Appium UnicodeIME）",
+                bool(automation_ime),
+                automation_ime or "缺失，需随 Appium Settings 安装",
+                fixable=False))
+            log(f"自动化输入法：{automation_ime or '缺失'}")
             settings_ok = APPIUM_SETTINGS in packages
             items.append(item("phone_settings", "手机 Appium Settings", settings_ok,
                               "已安装" if settings_ok else "缺失，可一键安装",
@@ -301,6 +330,18 @@ class Preflight:
                               fixable=True))
             log(f"手机亮屏：{'是' if awake else '否'}")
 
+            # 电量只做提示，不阻塞启动；读不到时按通过处理。
+            code, out = run([adb, "-s", serial, "shell", "dumpsys", "battery"],
+                            timeout=10)
+            level_match = re.search(r"level:\s*(\d+)", out or "")
+            level = int(level_match.group(1)) if level_match else None
+            battery_ok = level is None or level >= 15
+            items.append(item(
+                "phone_battery", "手机电量（建议 ≥15%）", battery_ok,
+                f"{level}%" if level is not None else "未读取",
+                fixable=False, required=False))
+            log(f"手机电量：{level if level is not None else '未读取'}")
+
             for code_name, (label, pkg) in AI_APPS.items():
                 installed = pkg in packages
                 items.append(item(
@@ -318,7 +359,7 @@ class Preflight:
         return items
 
     # ---- 一键安装 ----
-    def install_missing(self, items: list[dict], log) -> None:
+    def install_missing(self, items: list[dict], log, serial: str = "") -> None:
         missing = {i["key"] for i in items if not i["ok"] and i["fixable"]}
         if not missing:
             log("没有可一键安装的缺失项。")
@@ -345,7 +386,13 @@ class Preflight:
 
         adb = find_adb()
         serials = adb_serials(adb) if adb else []
-        serial = serials[0] if len(serials) == 1 else ""
+        requested = (serial or "").strip()
+        if requested:
+            serial = requested if requested in serials else ""
+            if not serial:
+                log(f"目标手机未连接：{requested}，跳过手机端安装。")
+        else:
+            serial = serials[0] if len(serials) == 1 else ""
         if serial and ("phone_settings" in missing or "phone_uia2" in missing):
             apks = apk_paths()
             if "phone_settings" in missing and apks.get("settings"):
@@ -388,6 +435,10 @@ class Preflight:
             log(tail)
 
     def start_appium(self, log) -> None:
+        with _APPIUM_START_LOCK:
+            self._start_appium_locked(log)
+
+    def _start_appium_locked(self, log) -> None:
         if appium_ready():
             log("Appium Server 已在运行。")
             return

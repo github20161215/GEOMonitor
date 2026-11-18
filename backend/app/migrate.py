@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 
 from sqlalchemy import inspect, text
@@ -148,6 +149,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("farm_devices", "remark", "VARCHAR(300) DEFAULT ''"),
     ("farm_devices", "environment", "JSON NULL"),
     ("farm_devices", "environment_at", "DATETIME NULL"),
+    # 多手机：稳定设备槽位（按 ADB 串号派生，重绑不变）
+    ("farm_devices", "slot_id", "VARCHAR(200) DEFAULT ''"),
+    ("farm_enrollment_codes", "slot_id", "VARCHAR(200) DEFAULT ''"),
     ("farm_jobs", "start_requested_at", "DATETIME NULL"),
     ("farm_jobs", "started_at", "DATETIME NULL"),
     ("farm_jobs", "attempt_count", "INT DEFAULT 0"),
@@ -158,6 +162,8 @@ COLUMNS: list[tuple[str, str, str]] = [
 INDEXES: list[tuple[str, str, str]] = [
     ("farm_devices", "ix_farm_devices_share_id", "share_id"),
     ("farm_devices", "ix_farm_devices_batch_id", "batch_id"),
+    ("farm_devices", "ix_farm_devices_slot_id", "slot_id"),
+    ("farm_enrollment_codes", "ix_farm_enrollment_codes_slot_id", "slot_id"),
     ("product_cards", "ix_product_cards_prompt_id", "prompt_id"),
     # 归属过滤常用：按管理员查自己名下的风格画像/素材/文章/回答
     ("style_profiles", "ix_style_profiles_owner", "owner_admin_id"),
@@ -353,6 +359,40 @@ def _migrate_product_card_tables(conn) -> list[str]:
     return done
 
 
+def _ensure_baidu_ai_platform(conn) -> list[str]:
+    """内置平台目录补「百度AI+」（幂等；只加平台行，不自动启用任何品牌）。
+
+    生产库的平台目录不是每次启动都重新 seed，新增内置平台必须在迁移里补行，
+    否则后台 AI 采集设置里看不到它。
+    """
+    tables = inspect(conn).get_table_names()
+    if "platforms" not in tables:
+        return []
+    hit = conn.execute(
+        text("SELECT 1 FROM platforms WHERE code = :code"),
+        {"code": "baidu_ai"},
+    ).first()
+    if hit:
+        return []
+    conn.execute(
+        text(
+            "INSERT INTO platforms "
+            "(code, name, market_group, enabled, capabilities) "
+            "VALUES (:code, :name, :group, 1, :caps)"
+        ),
+        {
+            "code": "baidu_ai",
+            "name": "百度AI+",
+            "group": "domestic",
+            "caps": json.dumps(
+                {"web_search": True, "citation": True, "product_card": False},
+                ensure_ascii=False,
+            ),
+        },
+    )
+    return ["INSERT platforms baidu_ai"]
+
+
 def upgrade() -> list[str]:
     """执行迁移，返回实际执行的语句列表（用于日志/幂等验证）。"""
     done: list[str] = []
@@ -360,6 +400,7 @@ def upgrade() -> list[str]:
     with engine.begin() as conn:
         done.extend(_migrate_farm_tables(conn))
         done.extend(_migrate_product_card_tables(conn))
+        done.extend(_ensure_baidu_ai_platform(conn))
         for table, column, ddl in COLUMNS:
             cols = _existing_columns(conn, table)
             if not cols:  # 表不存在，交给 create_all

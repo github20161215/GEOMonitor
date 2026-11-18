@@ -153,6 +153,7 @@ def seed_catalog(db):
         ("kimi", "Kimi", "domestic", {"web_search": True, "citation": True, "product_card": False}),
         ("qwen", "千问", "domestic", {"web_search": True, "citation": True, "product_card": True}),
         ("wenxin", "文心一言", "domestic", {"web_search": True, "citation": True, "product_card": False}),
+        ("baidu_ai", "百度AI+", "domestic", {"web_search": True, "citation": True, "product_card": False}),
         ("chatgpt", "ChatGPT", "overseas", {"web_search": True, "citation": True, "product_card": False}),
         ("gemini", "Gemini", "overseas", {"web_search": True, "citation": True, "product_card": False}),
         ("perplexity", "Perplexity", "overseas", {"web_search": True, "citation": True, "product_card": False}),
