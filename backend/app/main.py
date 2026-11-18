@@ -101,6 +101,14 @@ def on_startup():
         ensure_super_admin(db)
     finally:
         db.close()
+    # 表结构就绪后再启动分享页本地复刻线程（采集到分享链接后自动存档）。
+    try:
+        from .share_snapshot import start_worker
+        start_worker()
+    except Exception:  # noqa: BLE001 快照线程失败不影响服务启动
+        pass
+
+
 @app.get("/")
 def root(request: Request):
     prefix = request.scope.get("root_path", "").rstrip("/")

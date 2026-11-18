@@ -43,6 +43,7 @@ _PUBLIC_EXACT = {
     "/api/portal/auth/login",
     "/api/portal/auth/logout",
     "/api/portal/auth/me",
+    "/api/records/export",  # 问答 JSON 导出，按需公开
 }
 _PUBLIC_PREFIXES = (
     "/api/admin",         # 后台接口，自带 guard 鉴权
@@ -50,6 +51,7 @@ _PUBLIC_PREFIXES = (
     "/api/mcp",           # MCP 令牌鉴权
     "/api/collect-share",  # 分配采集公开分享链接
     "/api/farm",          # Android Helper 设备令牌鉴权
+    "/api/share-snapshots",  # 本地分享页快照（公开）
 )
 
 # 不强制携带 brand_id 的接口（内部自行按 portal_brand_ids() 过滤）

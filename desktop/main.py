@@ -57,6 +57,39 @@ def console(msg: str) -> None:
 UI_DIR = os.path.join(resource_dir(), "ui")
 
 
+class CollectorHTTPServer(ThreadingHTTPServer):
+    """带页面活跃时间戳的本地服务。
+
+    Chrome/Edge 用 --app + 独立 --user-data-dir 启动时，启动进程可能只负责
+    把窗口转交给真正的浏览器进程后立刻退出（Chrome 常见）。不能再用启动
+    进程是否存活判断窗口是否关闭，否则会误关本地服务、让页面上的 fetch
+    全部变成 "Failed to fetch"。改由页面轮询 /api/state 作为心跳。
+    """
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.last_activity = time.time()
+        self.closing_since = None
+
+    def touch(self) -> None:
+        self.last_activity = time.time()
+
+    def mark_closing(self) -> None:
+        """pagehide 信标：窗口可能正在关闭，给 5 秒宽限期再退出。"""
+        if self.closing_since is None:
+            self.closing_since = time.time()
+
+    def resume(self) -> None:
+        """页面刷新/bfcache 恢复：取消待退出状态。
+
+        不能在普通请求里自动取消：关闭瞬间可能还有一个在途的 /api/state，
+        会把 pagehide 的退出信号冲掉。
+        """
+        self.closing_since = None
+
+
 class AppHandler(BaseHTTPRequestHandler):
     server_version = f"AnswerBitCollector/{VERSION}"
 
@@ -112,6 +145,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
     # ---- 路由 ----
     def do_GET(self):  # noqa: N802
+        self.server.touch()
         path = urlparse(self.path).path
         if path == "/api/state":
             data = self.engine.state()
@@ -139,6 +173,7 @@ class AppHandler(BaseHTTPRequestHandler):
         self._send_json({"detail": "not found"}, 404)
 
     def do_POST(self):  # noqa: N802
+        self.server.touch()
         path = urlparse(self.path).path
         body = self._read_json()
         result = {"ok": True}
@@ -186,6 +221,12 @@ class AppHandler(BaseHTTPRequestHandler):
                 result = self.engine.verification_pause()
             elif path == "/api/notification/repeat":
                 result = self.engine.notification_repeat()
+            elif path == "/api/window_closed":
+                # 浏览器 pagehide 信标：窗口关闭时及时退出；刷新页面会发
+                # /api/resume 取消。
+                self.server.mark_closing()
+            elif path == "/api/resume":
+                self.server.resume()
             elif path == "/api/quit":
                 self.quit_event.set()
             else:
@@ -230,6 +271,11 @@ def launch_window(url: str, app_dir: str) -> subprocess.Popen | None:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-features=Translate,MediaRouter",
+        # 窗口最小化/被遮挡时浏览器会节流定时器，页面心跳会断；
+        # 关掉节流，保证 /api/state 轮询持续，助手能判断页面还在。
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
         "--window-size=420,780",
     ]
     try:
@@ -281,11 +327,15 @@ def main() -> int:
 
     handler = partial(AppHandler, engine=engine, android=android,
                       ui_dir=UI_DIR, quit_event=quit_event)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    server = CollectorHTTPServer(("127.0.0.1", args.port), handler)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{port}/"
     console(f"采集小组件已启动：{url}")
+
+    # 页面每 1 秒轮询 /api/state；超过这个时间没有任何请求，认为窗口已关闭。
+    # 窗口最小化时浏览器默认会节流定时器，launch_window 已关闭节流参数。
+    IDLE_EXIT_SECS = 180
 
     try:
         if args.no_window:
@@ -296,16 +346,26 @@ def main() -> int:
             if proc is None:
                 console("未找到 Chrome/Edge，改用默认浏览器打开")
                 webbrowser.open(url)
-                while not quit_event.is_set():
-                    time.sleep(0.4)
-            else:
-                while proc.poll() is None and not quit_event.is_set():
-                    time.sleep(0.4)
-                if quit_event.is_set() and proc.poll() is None:
-                    try:
-                        proc.terminate()
-                    except Exception:  # noqa: BLE001
-                        pass
+            last_tick = time.time()
+            while not quit_event.is_set():
+                time.sleep(0.4)
+                now = time.time()
+                if now - last_tick > 30:
+                    # 系统休眠/时钟跳变：重置心跳，避免唤醒后误判窗口已关闭。
+                    server.last_activity = now
+                last_tick = now
+                # 注意：Chrome 用独立 --user-data-dir 启动时，启动进程经常在把
+                # 窗口转交给真正的浏览器进程后立即退出，所以 proc.poll() 不能
+                # 作为“窗口已关闭”的依据；只以页面心跳为准。
+                if server.closing_since is not None and now - server.closing_since > 5:
+                    break
+                if now - server.last_activity > IDLE_EXIT_SECS:
+                    break
+            if quit_event.is_set() and proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
     except KeyboardInterrupt:
         pass
     finally:

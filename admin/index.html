@@ -2345,6 +2345,7 @@ async function renderRecords() {
         <input type="date" title="结束日期（含当天）" value="${f.end || ""}" onchange="onRecFilter('end', this.value)"
           style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
         ${(f.prompt_id || f.platform || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
+        <button class="btn" onclick="openRecordsApi()" title="按当前筛选条件输出 JSON：问题名称 / AI 原生分享链接 / 本地分享链接 / 截图 / 问答内容 / 信源列表">API 接口</button>
       </div>
       ${table([
         "ID", "提问", "平台",
@@ -2396,6 +2397,20 @@ function onRecFilter(kind, val) {
   }
   state.recPage = 1;
   renderRecords().then(() => window.scrollTo(0, 0));
+}
+
+/* 按当前筛选条件打开问答 JSON 接口（问题名称 / 原生分享链接 / 本地快照 / 截图 / 正文 / 信源） */
+function openRecordsApi() {
+  const f = state.recFilters || {};
+  const qs = new URLSearchParams({ brand_id: BRAND_ID });
+  if (f.prompt_id) qs.set("prompt_id", f.prompt_id);
+  if (f.platform) qs.set("platform", f.platform);
+  if (f.start) qs.set("start", f.start);
+  if (f.end) qs.set("end", f.end);
+  if (f.range === "") qs.set("range", "all");  // 「全部时间」不按默认今天截断
+  qs.set("page", "1");
+  qs.set("size", "20");
+  window.open(`/api/records/export?${qs.toString()}`, "_blank", "noopener");
 }
 
 /* 平台标签：按平台着色（与 AI 详情弹窗徽章同色系），一眼区分渠道 */
@@ -2801,6 +2816,9 @@ function previewRecord(id) {
       </div>
       <div style="font-size:11px;color:#94a3b8;margin-top:7px;line-height:1.6">链接只写在这条记录上，不会新增记录；保存后可抓缩略图、抓正文。</div>
     </div>`;
+  /* 采集成功后服务端会复刻本地分享页；有快照就显示本地链接，没有则回退原链接 */
+  const shareRaw = (r.raw && typeof r.raw === "object") ? r.raw : {};
+  const snapRel = String(shareRaw.share_snapshot_url || "");
   const shareSec = !isShare ? "" : `
     <div style="border:1px solid #ede9fe;background:#faf8ff;border-radius:10px;padding:12px 14px;margin-bottom:12px">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
@@ -2815,7 +2833,9 @@ function previewRecord(id) {
             : '<span style="font-size:11px;color:#a78bfa;text-align:center;line-height:1.5">缩略图占位<br>待采集</span>'}
         </div>
         <div style="flex:1;min-width:0">
-          <div style="word-break:break-all;font-size:12px;color:#475569;margin-bottom:8px">${safeCitationLink(r.share_url, { style: "color:#7c3aed" })}</div>
+          <div style="word-break:break-all;font-size:12px;color:#475569;margin-bottom:8px">${snapRel
+            ? `<a href="${esc(shotSrc(snapRel))}" target="_blank" rel="noopener" title="原始分享链接：${esc(r.share_url)}" style="color:#7c3aed;text-decoration:underline;text-underline-offset:2px">本地快照（点击打开）</a>`
+            : safeCitationLink(r.share_url, { style: "color:#7c3aed" })}</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             <button class="btn" style="padding:3px 10px;font-size:12px" onclick="copyShareThumb('${esc(thumb).replace(/'/g, "&#39;")}')">复制缩略图</button>
             <button class="btn" style="padding:3px 10px;font-size:12px" onclick="toggleThumbInput('${r.id}')">手动填图</button>
@@ -3326,6 +3346,21 @@ function openAnswerDetail(id) {
     }
   };
   document.body.appendChild(mask);
+}
+
+/* 信源关联弹窗：点击「问答内容」跳到回答记录并直接打开该条详情 */
+async function goAnswerRecord(answerId) {
+  if (!answerId) return;
+  document.querySelectorAll("#alCitMask").forEach(m => m.remove());
+  try {
+    await switchView("records");
+    const rec = await api(`/api/records/${answerId}`);
+    if (!rec || !rec.id) throw new Error("记录不存在");
+    state.records = [rec, ...(state.records || []).filter(x => x.id !== answerId)];
+    openAnswerDetail(answerId);
+  } catch (e) {
+    toast("打开回答失败：" + (e.message || e), false);
+  }
 }
 
 /* 引用数点击：弹窗分页展示该回答的引用信源列表（含采集日期） */
@@ -4088,7 +4123,10 @@ async function openArticleLinksModal(articleId) {
             <div style="font-size:13px;font-weight:600;color:#0f172a;margin-bottom:2px">${esc(r.title || r.domain || "信源")}</div>
             ${r.url ? `<div style="margin:2px 0 4px">${safeCitationLink(r.url, { className: "code", title: "点击打开信源", style: "display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#2563eb;text-decoration:none" })}</div>` : ""}
             <div style="font-size:12px;color:#334155;margin-top:4px"><b>提问：</b>${esc(r.query_str || "-")}</div>
-            <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6"><b>对话摘要：</b>${esc(r.answer_excerpt || "-")}</div>
+            ${r.answer_id ? `<div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6;cursor:pointer" title="点击查看这条回答记录"
+              onclick="goAnswerRecord('${esc(r.answer_id)}')"><b>问答内容：</b>${esc(r.answer_excerpt || "-")}
+              <span style="color:#2563eb;white-space:nowrap">查看回答 →</span></div>`
+            : `<div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.6"><b>问答内容：</b>${esc(r.answer_excerpt || "-")}</div>`}
           </div>`).join("") || `<div style="color:#94a3b8;font-size:13px;padding:12px 0">没有找到引用这个链接的信源。</div>`}
       `;
     } catch (e) {
@@ -5904,6 +5942,11 @@ async function renderProducts() {
     `<div>${fmtSeen(p.last_seen_at)}</div>
      <div style="color:#98a2b3;font-size:11.5px">首次 ${fmtSeen(p.first_seen_at)}</div>`,
     p.card_type === "own" ? '<span class="tag green">本品牌</span>' : '<span class="tag amber">竞品</span>',
+    (p.screenshot_url
+      ? `<a href="${esc(p.screenshot_url)}" target="_blank" rel="noopener" title="查看该商品最近一次出现时的本地分享页截图" style="color:#2563eb;text-decoration:none;white-space:nowrap">查看截图</a>`
+      : (p.image_url
+          ? `<a href="javascript:void(0)" onclick="openImgLightbox('${esc(p.image_url).replace(/'/g, "&#39;")}')" title="该商品没有本地分享页截图，查看商品主图" style="color:#64748b;text-decoration:none;white-space:nowrap">查看主图</a>`
+          : "—")),
   ]);
   document.getElementById("app").innerHTML = `
     ${viewHead("商品 GEO", "提问 → 商品卡 → 商品 → 店铺的曝光链路", rowBtn("＋ 新增商品卡", "addCard()", "primary"))}
@@ -5949,7 +5992,7 @@ async function renderProducts() {
     </div>
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>商品</h3><span>按商品ID聚合去重 · 共 ${ents.length} 个商品 · ${esc(rangeLabel)}</span></div>
-      ${table(["商品", "AI平台", "品牌", "价格", "在售店铺", "销量", "曝光", "最近采集", "归属"], entRows)}
+      ${table(["商品", "AI平台", "品牌", "价格", "在售店铺", "销量", "曝光", "最近采集", "归属", "商品卡截图"], entRows)}
     </div>
     <div class="card" style="margin-top:16px">
       <div class="card-title"><h3>商品卡明细</h3><span>回答 ${s.runs_total || 0} 次 · 出卡 ${s.runs_with_card || 0} 次 · 带券 ${s.coupon_count || 0} 张 · 有主图 ${s.image_count || 0} 张 · 共 ${d.list.length} 条 · 最近采集 ${fmtSeen(latestSeen)} · ${esc(rangeLabel)}</span></div>

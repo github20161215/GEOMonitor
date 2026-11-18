@@ -17,6 +17,7 @@ import http.client
 import io
 import json
 import re
+import shutil
 import struct
 import threading
 import urllib.error
@@ -45,7 +46,7 @@ from ..platforms import BUILTIN_AI_PLATFORM_CODES, BUILTIN_AI_PLATFORM_SET
 from ..database import get_db, SessionLocal
 from ..recompute import run as recompute_run
 from .auth_admin import TOKENS, guard, get_current_admin, super_guard
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pathlib import Path
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(guard)])
@@ -2358,9 +2359,11 @@ def delete_answer_record(answer_id: str, db: Session = Depends(get_db)):
     db.flush()
     for _bid in card_stats["brand_ids"]:
         product_card_service.sync_stores(db, _bid)
-    try:  # 级联删本地截图文件，失败不影响记录删除
+    try:  # 级联删本地截图/分享页快照，失败不影响记录删除
         for _img in (_SHOT_DIR / f"{answer_id}.png", _SHOT_DIR / f"answer_{answer_id}.png"):
             _img.unlink(missing_ok=True)
+        from ..share_snapshot import snapshot_dir
+        shutil.rmtree(snapshot_dir(answer_id), ignore_errors=True)
     except Exception:  # noqa: BLE001
         pass
     _audit(db, "删除回答记录", "record", answer_id,
@@ -2413,6 +2416,20 @@ def capture_share_shot(answer_id: str, db: Session = Depends(get_db)):
             "thumb_status": "screenshot"}
 
 
+@router.get("/records/{answer_id}/share-page.png")
+def share_snapshot_image(answer_id: str, db: Session = Depends(get_db)):
+    """本地复刻分享页的完整截图（?t= 鉴权同 share-page）。"""
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    from ..share_snapshot import snapshot_dir
+    png = snapshot_dir(answer_id) / "page.png"
+    if not png.is_file():
+        raise HTTPException(404, "本地快照尚未生成")
+    return FileResponse(png, media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+
+
 @router.get("/records/{answer_id}/share-shot.png")
 def share_shot_image(answer_id: str, request: Request, t: str = "", db: Session = Depends(get_db)):
     """下发分享页截图。<img> 标签带不了 Authorization 头，允许 ?t=<后台登录token>；fetch 复制场景接受 Bearer 头。"""
@@ -2428,6 +2445,23 @@ def share_shot_image(answer_id: str, request: Request, t: str = "", db: Session 
     if f.parent != _SHOT_DIR.resolve() or not f.is_file():
         raise HTTPException(404, "screenshot file missing")
     return FileResponse(f, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/records/{answer_id}/share-page")
+def share_snapshot_page(answer_id: str, db: Session = Depends(get_db)):
+    """本地复刻的分享页：完整页面截图 + 原始链接。
+
+    分享链接可能过期或被平台限流，这里始终展示采集时存下的本地快照。
+    ?t=<后台登录token> 鉴权已在 auth_admin._resolve_token 放行。
+    """
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    from ..share_snapshot import page_html
+    page = page_html(answer_id, rec.query_str or "分享页")
+    if page is None:
+        raise HTTPException(404, "本地快照尚未生成")
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
 
 class AnswerShotBody(BaseModel):

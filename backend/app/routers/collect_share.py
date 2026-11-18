@@ -1835,8 +1835,8 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        # 下载页版本跟着已发布的安装包走；0.1.57 已打包到 data/downloads。
-        "version": "0.1.57",
+        # 下载页版本跟着已发布的安装包走；0.1.58 已打包到 data/downloads。
+        "version": "0.1.58",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import secrets
+import shutil
 import time
 import uuid
 from contextlib import contextmanager
@@ -2103,10 +2104,12 @@ def delete_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
         ctx.db.flush()
         for _bid in card_stats["brand_ids"]:
             product_card_service.sync_stores(ctx.db, _bid)
-        # 级联删除本地截图文件（分享页截图 / 对话长图），失败不影响记录删除
+        # 级联删除本地截图/分享页快照（分享页截图 / 对话长图 / 本地复刻），失败不影响记录删除
         try:
             for _img in (SHOT_DIR / f"{answer_id}.png", SHOT_DIR / f"answer_{answer_id}.png"):
                 _img.unlink(missing_ok=True)
+            from ..share_snapshot import snapshot_dir
+            shutil.rmtree(snapshot_dir(answer_id), ignore_errors=True)
         except Exception as exc:  # noqa: BLE001
             log.warning("级联删除记录截图失败 id=%s: %s", answer_id, exc)
         box["count"] = 1

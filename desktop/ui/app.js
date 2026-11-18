@@ -137,13 +137,27 @@ async function api(path, body) {
   return d;
 }
 
+let REFRESH_FAILS = 0;
 async function refresh() {
   try {
     STATE = await api("/api/state");
+    REFRESH_FAILS = 0;
     render();
   } catch (e) {
-    /* 本地服务正在退出时忽略 */
+    REFRESH_FAILS += 1;
+    if (REFRESH_FAILS === 5) {
+      toast("本地服务已断开，请关闭窗口后重新打开桌面助手");
+    }
   }
+}
+
+/* 把 fetch 网络层错误翻译成人话，避免只显示英文 Failed to fetch */
+function friendlyErr(e) {
+  const msg = (e && e.message) || String(e);
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return "本地服务已断开，请关闭窗口后重新打开桌面助手";
+  }
+  return msg;
 }
 
 function render() {
@@ -578,6 +592,10 @@ function renderButtons(s) {
 async function doConnect() {
   const link = $("linkInput").value.trim();
   if (!link) { toast("请先粘贴分配采集链接"); return; }
+  if (!/[?&]token=/i.test(link) && !/\/collect-share\/[A-Za-z0-9_-]{8,}/.test(link)) {
+    toast("链接缺少 token，请从网页工作台点「复制本页链接」后粘贴完整链接");
+    return;
+  }
   CONNECTING = true;
   renderButtons(STATE || {});
   try {
@@ -585,7 +603,7 @@ async function doConnect() {
     await refresh();
     toast("任务已连接");
   } catch (e) {
-    toast(e.message);
+    toast(friendlyErr(e));
   } finally {
     CONNECTING = false;
     if (STATE) renderButtons(STATE);
@@ -815,3 +833,13 @@ $("log").addEventListener("scroll", () => {
 
 refresh();
 setInterval(refresh, 1000);
+
+/* 窗口关闭时通知本地服务及时退出；刷新页面会发 resume 取消 */
+function notifyResume() {
+  try { navigator.sendBeacon("/api/resume"); } catch (e) { /* 忽略 */ }
+}
+window.addEventListener("pagehide", () => {
+  try { navigator.sendBeacon("/api/window_closed"); } catch (e) { /* 忽略 */ }
+});
+window.addEventListener("pageshow", notifyResume);
+notifyResume();

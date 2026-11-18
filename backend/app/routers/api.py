@@ -26,7 +26,7 @@ import requests
 import urllib3
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy import and_, case, desc, func, or_
 from sqlalchemy.orm import Session
@@ -1680,6 +1680,128 @@ def records(
     }
 
 
+@router.get("/records/export")
+def export_records_json(request: Request, brand_id: str, prompt_id: str = "",
+                        platform: str = "", start: str = "", end: str = "",
+                        range_key: str = Query("", alias="range"),
+                        page: int = 1, size: int = 20,
+                        db: Session = Depends(get_db)):
+    """公开接口：按回答记录页的筛选条件分页导出问答 JSON。
+
+    不带日期条件时沿用页面默认值「今天」；range=all 表示「全部时间」；
+    page 页码从 1 开始，size 每页条数（默认 20，最多 20）。
+    字段：问题名称 / AI 原生分享链接 / 本地分享链接 / 截图 / 问答内容 / 信源列表。
+    """
+    _brand_or_404(db, brand_id)
+    page = max(1, int(page or 1))
+    size = max(1, min(int(size or 20), 20))
+    rk = range_key.strip().lower() if isinstance(range_key, str) else ""
+    if rk == "all":
+        start = end = ""
+    elif not start and not end:
+        today = now_cn().strftime("%Y-%m-%d")
+        start = end = today
+    q = db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == brand_id)
+    if prompt_id:
+        q = q.filter(m.AnswerRecord.prompt_id == prompt_id)
+    if platform:
+        q = q.filter(m.AnswerRecord.platform_code == platform)
+    if start:
+        try:
+            d0 = datetime.strptime(start, "%Y-%m-%d").date()
+            q = q.filter(m.AnswerRecord.collected_at >= datetime(
+                d0.year, d0.month, d0.day))
+        except ValueError:
+            pass
+    if end:
+        try:
+            d1 = datetime.strptime(end, "%Y-%m-%d").date()
+            q = q.filter(m.AnswerRecord.collected_at < datetime(
+                d1.year, d1.month, d1.day) + timedelta(days=1))
+        except ValueError:
+            pass
+    total = q.count()
+    rows = (q.order_by(m.AnswerRecord.collected_at.desc())
+            .offset((page - 1) * size).limit(size).all())
+
+    # 线上由 nginx 对外暴露 /api/*，容器内 app 的 root_path=/geomonitor；
+    # 这里按 Host + scheme 拼公开地址，避免带上 root_path 导致链接 404。
+    host = request.headers.get("host") or request.url.netloc
+    base = f"{request.url.scheme}://{host}".rstrip("/")
+
+    def _abs(u: str) -> str:
+        raw = (u or "").strip()
+        if not raw:
+            return ""
+        return base + raw if raw.startswith("/") else raw
+
+    cite_map: dict[str, list[dict]] = {}
+    ids = [r.id for r in rows]
+    if ids:
+        for c in (db.query(m.Citation)
+                  .filter(m.Citation.answer_id.in_(ids)).all()):
+            cite_map.setdefault(c.answer_id, []).append({
+                "title": c.title or "",
+                "url": c.url or "",
+                "domain": c.domain or "",
+                "is_own": bool(c.is_own),
+            })
+
+    from ..share_snapshot import page_png
+    items = []
+    for r in rows:
+        has_snap = page_png(r.id) is not None
+        items.append({
+            "id": r.id,
+            "query": r.query_str or "",
+            "ai_share_url": r.share_url or "",
+            "local_share_url": (f"{base}/api/share-snapshots/{r.id}"
+                                if has_snap else ""),
+            "screenshot": (f"{base}/api/share-snapshots/{r.id}/page.png"
+                           if has_snap else _abs(r.share_thumb or "")),
+            "answer": r.answer_text or "",
+            "citations": cite_map.get(r.id, []),
+        })
+    return {
+        "brand_id": brand_id,
+        "filters": {"prompt_id": prompt_id, "platform": platform,
+                    "start": start, "end": end},
+        "page": page,
+        "size": size,
+        "pages": (total + size - 1) // size,
+        "total": total,
+        "returned": len(items),
+        "list": items,
+    }
+
+
+@router.get("/share-snapshots/{record_id}")
+def public_share_snapshot(record_id: str, db: Session = Depends(get_db)):
+    """公开访问的本地分享页快照（按原始像素显示整页截图）。"""
+    rec = db.get(m.AnswerRecord, record_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    from ..share_snapshot import page_html
+    page = page_html(record_id, rec.query_str or "分享页")
+    if page is None:
+        raise HTTPException(404, "本地快照尚未生成")
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/share-snapshots/{record_id}/page.png")
+def public_share_snapshot_png(record_id: str, db: Session = Depends(get_db)):
+    """公开访问的本地分享页完整截图。"""
+    rec = db.get(m.AnswerRecord, record_id)
+    if not rec:
+        raise HTTPException(404, "record not found")
+    from ..share_snapshot import page_png
+    png = page_png(record_id)
+    if png is None:
+        raise HTTPException(404, "本地快照尚未生成")
+    return FileResponse(png, media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+
+
 @router.get("/records/{answer_id}")
 def record_detail(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
@@ -1943,6 +2065,7 @@ def _product_entities(cards, exposure_override=None, first_seen_override=None,
                 "card_type": "competitor",
                 "first_seen_at": None,
                 "last_seen_at": None,
+                "answer_id": "",
             }
         e["exposure"] += exposure_override.get(
             x.id, x.exposure_count or 0)
@@ -1960,6 +2083,10 @@ def _product_entities(cards, exposure_override=None, first_seen_override=None,
         if seen_last and (e["last_seen_at"] is None
                           or seen_last > e["last_seen_at"]):
             e["last_seen_at"] = seen_last
+            # 商品列表「商品卡截图」用最近一次出现的回答快照
+            e["answer_id"] = x.answer_id or ""
+        if not e["answer_id"] and x.answer_id:
+            e["answer_id"] = x.answer_id
         price = _snap_value(snap, "price", x.price) or 0
         if price > 0 and (not e["price"] or price < e["price"]):
             e["price"] = price
@@ -1977,6 +2104,14 @@ def _product_entities(cards, exposure_override=None, first_seen_override=None,
             })
     out = list(ent.values())
     out.sort(key=lambda e: e["exposure"], reverse=True)
+    # 商品卡截图：优先用该商品最近一次出现回答的本地分享页截图
+    from ..share_snapshot import page_png
+    for e in out:
+        aid = e.get("answer_id") or ""
+        e["screenshot_url"] = (
+            f"/api/share-snapshots/{aid}/page.png"
+            if aid and page_png(aid) else ""
+        )
     return out
 
 
@@ -2124,6 +2259,14 @@ def product_cards(brand_id: str, start: str = "", end: str = "",
         linked_ids = product_card_service.linked_answer_ids(db, brand_id)
     runs_with_card = runs_q.filter(m.AnswerRecord.id.in_(linked_ids)).count() if linked_ids else 0
     runs_without_card = max(0, runs_total - runs_with_card)
+
+    # 商品卡截图：为当前列表里还没有本地快照的回答排入后台队列，
+    # 历史商品卡也会逐步补上（不阻塞本接口）。
+    from ..share_snapshot import enqueue as enqueue_snapshot, page_png
+    for x in cards[:60]:
+        aid = x.answer_id or ""
+        if aid and page_png(aid) is None:
+            enqueue_snapshot(aid)
 
     def card_row(x) -> dict:
         data = row(x)

@@ -647,7 +647,8 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
             max_wait_ms: int = 18000, full_page: bool = True,
             min_text_len: int = 200, platform_code: str = "",
             diagnostics_tag: str = "",
-            diagnostics_root: Path | None = None) -> dict:
+            diagnostics_root: Path | None = None,
+            html_path: Path | None = None) -> dict:
     """无头 Chromium 打开分享页截全页图并提取信源。返回 {ok, bytes, text_len, reason, ...}。
 
     - 先写 <out>.tmp.png，成功且正文有效后 os.replace 原子替换；失败不动目标文件（保留旧好图）；
@@ -863,6 +864,14 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
             finally:
                 browser.close()
         size = tmp_path.stat().st_size if tmp_path.exists() else 0
+        # 本地复刻：把渲染后的完整 DOM 一并落盘（配合截图做离线快照）。
+        if html_path and page_html:
+            try:
+                hp = Path(html_path)
+                hp.parent.mkdir(parents=True, exist_ok=True)
+                hp.write_text(page_html, encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001 快照失败不影响截图
+                log.warning("share html snapshot failed %s: %s", url, exc)
         ok = size > 2000 and text_len > min_text_len
         if not ok:
             if diagnostics_tag and needs_diagnostics:
