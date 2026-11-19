@@ -456,6 +456,8 @@ class Article(Base):
     title = Column(String(500), nullable=False)
     content = Column(MEDIUMTEXT().with_variant(Text, "sqlite"), default="")
     tags = Column(JSON, default=list)
+    keywords = Column(JSON, default=list)
+    keyword_tags = Column(JSON, default=list)
     status = Column(Integer, default=1)
     # 新状态体系（对齐内容管理页 Tab；与旧 status 互不影响）
     article_state = Column(String(32), default="draft")  # draft 待发布/generating 生成中/publishing 发布中/adjusted 已调整/failed 生成失败/published 已发布

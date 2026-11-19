@@ -10,6 +10,7 @@
 """
 
 from datetime import date, datetime, timedelta
+import hashlib
 from app.timeutil import now_cn
 from app.platforms import platform_sort_key
 from urllib.parse import parse_qs, unquote, urlparse
@@ -1671,6 +1672,34 @@ def records(
             row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == rec.id).all()
         ]
         result.append(data)
+    # 「关联文章链接」匹配：拿每条信源 URL 去比对内容管理里登记的发布链接。
+    # 只按 URL（标题会变，不适合做口径），规则与 article_link_citations 一致：
+    # 相等（忽略尾斜杠）、或以登记 URL 开头接 ? / #。
+    if result:
+        link_rows = (
+            db.query(m.ArticleLink.id, m.ArticleLink.url)
+            .filter(m.ArticleLink.brand_id == brand_id)
+            .all()
+        )
+        bases = []
+        for link_id, link_url in link_rows:
+            base = (link_url or "").strip().rstrip("/").lower()
+            if base:
+                bases.append((link_id, base))
+        for data in result:
+            matched: set[str] = set()
+            for cite in data.get("citations") or []:
+                cu = (cite.get("url") or "").strip().lower()
+                hit = False
+                if cu:
+                    for link_id, base in bases:
+                        if (cu == base or cu == base + "/" or cu.startswith(base + "?")
+                                or cu.startswith(base + "/?")
+                                or cu.startswith(base + "#")):
+                            matched.add(link_id)
+                            hit = True
+                cite["article_link_match"] = hit
+            data["article_link_count"] = len(matched)
     return {
         "list": result,
         "total": total,
@@ -1678,6 +1707,203 @@ def records(
         "page_size": page_size,
         "averages": averages,
     }
+
+
+# --------------------------------------------------------------------------
+# 预览弹窗：品牌排名与提及次数（从回答正文解析）
+# --------------------------------------------------------------------------
+_MENTION_ALIAS_SPLIT = re.compile(r"[,，;；、]")
+
+
+def _mention_aliases(name: str, alias: str) -> list[str]:
+    """品牌名 + 别名（逗号/分号/顿号分隔），去重并按长度倒序，长名优先。"""
+    raw = ",".join([name or "", alias or ""])
+    return sorted({x.strip() for x in _MENTION_ALIAS_SPLIT.split(raw)
+                   if x.strip() and len(x.strip()) >= 2},
+                  key=len, reverse=True)
+
+
+def _mention_regex_piece(alias: str) -> str:
+    """英文/数字品牌加词边界，避免 Cisco 命中 Ciscolive 这类词内子串。"""
+    piece = re.escape(alias)
+    head, tail = alias[:1], alias[-1:]
+    if head.isascii() and head.isalnum():
+        piece = r"(?<![A-Za-z0-9])" + piece
+    if tail.isascii() and tail.isalnum():
+        piece = piece + r"(?![A-Za-z0-9])"
+    return piece
+
+
+def _brand_mention_dictionary(db: Session, target_brand_id: str):
+    """识别词典：当前品牌 + 该品牌配置的竞品（含名称/别名）。
+
+    只覆盖这条回答所属品牌的竞品范围，不把系统里其他品牌的名称算进来；
+    竞品名单里没有的陌生品牌无法识别。目标品牌先占位，避免别名被竞品抢走。
+    """
+    entries: dict[str, tuple[str, bool]] = {}
+    target_name = ""
+
+    def add(name: str, alias: str, display: str, is_target: bool) -> None:
+        for item in _mention_aliases(name, alias):
+            entries.setdefault(item.lower(), (display, is_target))
+
+    target = db.get(m.Brand, target_brand_id) if target_brand_id else None
+    if target and target.deleted_at is None:
+        target_name = (target.brand_name or "").strip()
+        add(target.brand_name or "", target.alias or "", target_name, True)
+        competitors = (
+            db.query(m.Competitor)
+            .filter(m.Competitor.brand_id == target.id)
+            .all()
+        )
+        for c in competitors:
+            display = (c.name or "").strip()
+            if display:
+                add(c.name or "", c.alias or "", display, False)
+    return entries, target_name
+
+
+_BRAND_EXTRACT_CACHE: dict[tuple[str, str], list[str]] = {}
+_BRAND_EXTRACT_LOCK = threading.Lock()
+_BRAND_EXTRACT_SYSTEM = (
+    "你是信息抽取助手。只从用户给出的 AI 回答正文中抽取被提到的品牌/厂商/公司名称，"
+    "按首次出现顺序返回 JSON 数组。规则：\n"
+    "1) 只输出正文里真实出现的名称，不要补充或编造；\n"
+    "2) 每条只写品牌名本身，不要写描述；\n"
+    "3) 同一品牌只出现一次；\n"
+    "4) 只输出 JSON 数组，例如 [\"华为\", \"新华三\"]，不要输出解释或 Markdown。"
+)
+
+
+def _clean_brand_name(name: str) -> str:
+    name = re.sub(r"[（(].*?[）)]", "", str(name or ""))
+    name = re.sub(r"^\s*\d+[.、)]\s*", "", name)
+    return name.strip(" \t\r\n:：,，.。;；、-—*#")
+
+
+def _parse_brand_names(reply: str) -> list[str]:
+    """解析 AI 返回的 JSON 数组；模型偶尔带代码块/解释，尽量容错。"""
+    raw = (reply or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S).strip()
+    data = None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        match = re.search(r"\[[\s\S]*\]", raw)
+        if match:
+            try:
+                data = json.loads(match.group(0))
+            except ValueError:
+                data = None
+    if isinstance(data, dict):
+        data = data.get("brands") or data.get("names") or []
+    if not isinstance(data, list):
+        return []
+    out: list[str] = []
+    for item in data:
+        if isinstance(item, str):
+            name = _clean_brand_name(item)
+        elif isinstance(item, dict):
+            name = _clean_brand_name(
+                str(item.get("name") or item.get("brand") or ""))
+        else:
+            name = ""
+        if name and name not in out:
+            out.append(name)
+    return out[:50]
+
+
+def _ai_extract_brands(db: Session, rec: m.AnswerRecord, text: str) -> list[str]:
+    """用品牌已配置的 AI 接口从正文抽品牌名；失败或未配置时返回空列表。
+
+    结果按（回答 id + 正文哈希）缓存在内存里，同一回答再次预览不再调用。
+    """
+    if not text.strip():
+        return []
+    key = (rec.id, hashlib.sha1(text.encode("utf-8")).hexdigest())
+    with _BRAND_EXTRACT_LOCK:
+        if key in _BRAND_EXTRACT_CACHE:
+            return list(_BRAND_EXTRACT_CACHE[key])
+    try:
+        from .admin import _call_llm, _pick_gen_platform
+        provider = _pick_gen_platform(db, rec.brand_id or "")
+        if not provider:
+            return []
+        reply = _call_llm(db, rec.brand_id or "", provider,
+                          _BRAND_EXTRACT_SYSTEM, text[:8000], timeout=25)
+        names = _parse_brand_names(reply)
+    except Exception:  # noqa: BLE001 抽取失败退回主品牌+竞品匹配
+        return []
+    with _BRAND_EXTRACT_LOCK:
+        if len(_BRAND_EXTRACT_CACHE) >= 1000:
+            _BRAND_EXTRACT_CACHE.clear()
+        _BRAND_EXTRACT_CACHE[key] = names
+    return list(names)
+
+
+@router.get("/records/{answer_id}/brand-mentions")
+def record_brand_mentions(answer_id: str, db: Session = Depends(get_db)):
+    """预览弹窗「品牌排名与提及」卡片。
+
+    - 品牌：AI 从正文抽取的品牌 + 当前品牌（含别名）+ 该品牌的竞品（含别名）；
+    - 排名：按正文首次出现位置，1 开始；本品牌未出现时 rank=0 排最后；
+    - 提及次数：名称/别名在正文中的出现次数（长别名优先、不重叠）。
+    """
+    rec = db.get(m.AnswerRecord, answer_id)
+    if not rec:
+        raise HTTPException(404, "回答记录不存在")
+    text = rec.answer_text or ""
+    entries, target_name = _brand_mention_dictionary(db, rec.brand_id or "")
+    ai_names = _ai_extract_brands(db, rec, text)
+    for name in ai_names:
+        clean = (name or "").strip()
+        if len(clean) >= 2:
+            entries.setdefault(clean.lower(),
+                               (clean, bool(target_name) and clean == target_name))
+    if not text.strip():
+        rows = ([{"name": target_name, "rank": 0, "count": 0,
+                  "is_target": True, "first_pos": -1}] if target_name else [])
+        return {"answer_id": answer_id, "target_brand": target_name,
+                "source": "empty", "brands": rows}
+    found: dict[str, dict] = {}
+    if entries:
+        aliases = sorted(entries, key=len, reverse=True)
+        pattern = re.compile(
+            "|".join(_mention_regex_piece(a) for a in aliases), re.IGNORECASE)
+        last_name = ""
+        last_end = -1
+        for match in pattern.finditer(text):
+            key = (match.group(0) or "").strip().lower()
+            display, is_target = entries.get(key, ("", False))
+            if not display:
+                continue
+            row = found.get(display)
+            if row is None:
+                found[display] = {"name": display, "rank": 0, "count": 1,
+                                  "is_target": is_target,
+                                  "first_pos": match.start()}
+                last_name, last_end = display, match.end()
+                continue
+            # 「中文名（英文名）」这类紧邻重复只算一次提及。
+            gap = text[last_end:match.start()] if last_name == display and last_end >= 0 else None
+            if (gap is not None and len(gap) <= 12
+                    and re.fullmatch(r"[\s（）()\[\]【】/／:：]*", gap)):
+                last_end = max(last_end, match.end())
+                continue
+            row["count"] += 1
+            last_name, last_end = display, match.end()
+    rows = sorted(found.values(), key=lambda x: (x["first_pos"], x["name"]))
+    for i, row in enumerate(rows, start=1):
+        row["rank"] = i
+    if target_name:
+        target_row = next((x for x in rows if x["name"] == target_name), None)
+        if target_row is None:
+            rows.append({"name": target_name, "rank": 0, "count": 0,
+                         "is_target": True, "first_pos": -1})
+        else:
+            target_row["is_target"] = True
+    return {"answer_id": answer_id, "target_brand": target_name,
+            "source": "ai" if ai_names else "rules", "brands": rows}
 
 
 @router.get("/records/export")
@@ -2474,7 +2700,30 @@ class ArticleCreate(BaseModel):
     title: str
     content: str = ""
     tags: list = []
+    keywords: list = []
+    keyword_tags: list = []
     status: int = 2
+
+
+def _normalize_article_text_list(value, max_items: int = 100,
+                                  max_len: int = 200) -> list[str]:
+    """文章关键词字段统一为去空、去重、限长的字符串数组。"""
+    if value is None:
+        return []
+    items = re.split(r"[,，;；\n]+", value) if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple, set)):
+        items = [items]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item or "").strip()[:max_len]
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= max_items:
+            break
+    return out
 
 
 @router.post("/articles")
@@ -2485,6 +2734,8 @@ def create_article(payload: ArticleCreate, db: Session = Depends(get_db)):
         title=payload.title,
         content=payload.content,
         tags=payload.tags,
+        keywords=_normalize_article_text_list(payload.keywords),
+        keyword_tags=_normalize_article_text_list(payload.keyword_tags),
         status=payload.status,
         source=2,
         ref_count=0,
@@ -2503,6 +2754,8 @@ class ArticleUpdate(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     tags: Optional[list] = None
+    keywords: Optional[list] = None
+    keyword_tags: Optional[list] = None
     status: Optional[int] = None
 
 
@@ -2515,6 +2768,10 @@ def update_article(article_id: str, payload: ArticleUpdate, db: Session = Depend
         v = getattr(payload, field)
         if v is not None:
             setattr(article, field, v)
+    if payload.keywords is not None:
+        article.keywords = _normalize_article_text_list(payload.keywords)
+    if payload.keyword_tags is not None:
+        article.keyword_tags = _normalize_article_text_list(payload.keyword_tags)
     article.updated_at = now_cn()
     db.commit()
     return row(article)

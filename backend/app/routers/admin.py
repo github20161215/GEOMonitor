@@ -1134,6 +1134,8 @@ class ArticleImportLocal(BaseModel):
     content: str = ""
     summary: str = ""
     tags: list = []
+    keywords: list = []
+    keyword_tags: list = []
     article_type: str = "normal"   # normal / promo 宣传文章
     query_id: str = ""             # 关联提问（可选）
 
@@ -1147,8 +1149,31 @@ class ArticleImportPublished(BaseModel):
     content: str = ""
     summary: str = ""
     tags: list = []
+    keywords: list = []
+    keyword_tags: list = []
     article_type: str = "normal"
     query_id: str = ""             # 关联提问（可选）
+
+
+def _normalize_article_text_list(value, max_items: int = 100,
+                                  max_len: int = 200) -> list[str]:
+    """关键词类字段统一为去空、去重、限长的字符串数组。"""
+    if value is None:
+        return []
+    items = re.split(r"[,，;；\n]+", value) if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple, set)):
+        items = [items]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item or "").strip()[:max_len]
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= max_items:
+            break
+    return out
 
 
 class ArticleStateUpdate(BaseModel):
@@ -1159,6 +1184,8 @@ class ArticleStateUpdate(BaseModel):
     publish_url: Optional[str] = None
     publish_platform: Optional[str] = None  # 发布平台：code（weixin/toutiao/...）或自定义平台名；"" = 清空
     summary: Optional[str] = None
+    keywords: Optional[list] = None
+    keyword_tags: Optional[list] = None
     query_id: Optional[str] = None  # "" = 取消关联
 
 
@@ -1265,7 +1292,9 @@ def import_article_local(payload: ArticleImportLocal, db: Session = Depends(get_
     a = _new_article(
         db, payload.brand_id, payload.title,
         content=payload.content, summary=payload.summary[:500],
-        tags=payload.tags or [], article_type=payload.article_type if payload.article_type in ("normal", "promo") else "normal",
+        tags=payload.tags or [], keywords=_normalize_article_text_list(payload.keywords),
+        keyword_tags=_normalize_article_text_list(payload.keyword_tags),
+        article_type=payload.article_type if payload.article_type in ("normal", "promo") else "normal",
         article_state="draft", origin="local",
         query_id=_validate_query_id(db, payload.brand_id, payload.query_id, required=True),
     )
@@ -1363,7 +1392,9 @@ def import_article_published(payload: ArticleImportPublished, db: Session = Depe
     a = _new_article(
         db, payload.brand_id, payload.title,
         content=payload.content, summary=payload.summary[:500],
-        tags=payload.tags or [], article_type=payload.article_type if payload.article_type in ("normal", "promo") else "normal",
+        tags=payload.tags or [], keywords=_normalize_article_text_list(payload.keywords),
+        keyword_tags=_normalize_article_text_list(payload.keyword_tags),
+        article_type=payload.article_type if payload.article_type in ("normal", "promo") else "normal",
         article_state="published", origin="published",
         publish_url=payload.publish_url.strip(),
         # 存中文名（code 翻译 / 自定义平台名原样），卡片平台标签直接可用
@@ -1434,6 +1465,12 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
     if payload.summary is not None:
         a.summary = payload.summary[:500]
         changed["summary"] = a.summary
+    if payload.keywords is not None:
+        a.keywords = _normalize_article_text_list(payload.keywords)
+        changed["keywords"] = a.keywords
+    if payload.keyword_tags is not None:
+        a.keyword_tags = _normalize_article_text_list(payload.keyword_tags)
+        changed["keyword_tags"] = a.keyword_tags
     if payload.query_id is not None:
         a.query_id = _validate_query_id(db, a.brand_id, payload.query_id)
         changed["query_id"] = a.query_id or "（已取消关联）"
@@ -2889,8 +2926,12 @@ def _resolve_llm_config(db: Session, brand_id: str, provider_code: str) -> dict:
     }
 
 
-def _call_llm(db: Session, brand_id: str, platform_code: str, system: str, user: str) -> str:
-    """OpenAI 兼容对话调用；凭据优先取 ai_gen_configs，回退 brand_platform_configs。"""
+def _call_llm(db: Session, brand_id: str, platform_code: str, system: str, user: str,
+              timeout: int | None = None) -> str:
+    """OpenAI 兼容对话调用；凭据优先取 ai_gen_configs，回退 brand_platform_configs。
+
+    timeout 显式传入时优先，否则用平台配置里的 timeout（默认 180 秒）。
+    """
     import json as _json
 
     import urllib.error
@@ -2910,7 +2951,8 @@ def _call_llm(db: Session, brand_id: str, platform_code: str, system: str, user:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=int((cfg["params"] or {}).get("timeout") or 180)) as resp:
+        wait = int(timeout or (cfg["params"] or {}).get("timeout") or 180)
+        with urllib.request.urlopen(req, timeout=wait) as resp:
             data = _json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode('utf-8', 'ignore')[:300]}") from exc

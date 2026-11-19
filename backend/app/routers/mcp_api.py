@@ -1232,6 +1232,8 @@ class ArticleIn(BaseModel):
     title: str
     content: str = ""
     tags: list = []
+    keywords: list = []
+    keyword_tags: list = []
     article_state: str = "draft"
     summary: str = ""
     publish_url: str = ""
@@ -1245,6 +1247,8 @@ class ArticlePatch(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     tags: Optional[list] = None
+    keywords: Optional[list] = None
+    keyword_tags: Optional[list] = None
     article_state: Optional[str] = None
     summary: Optional[str] = None
     publish_url: Optional[str] = None
@@ -1253,6 +1257,27 @@ class ArticlePatch(BaseModel):
     article_type: Optional[str] = None
     quality_score: Optional[int] = None
     quality_reason: Optional[str] = None
+
+
+def _normalize_article_text_list(value, max_items: int = 100,
+                                  max_len: int = 200) -> list[str]:
+    """文章关键词字段统一为去空、去重、限长的字符串数组。"""
+    if value is None:
+        return []
+    items = re.split(r"[,，;；\n]+", value) if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple, set)):
+        items = [items]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item or "").strip()[:max_len]
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= max_items:
+            break
+    return out
 
 
 @mcp_router.get("/articles")
@@ -1325,6 +1350,8 @@ def create_article(payload: ArticleIn, ctx: McpContext = Depends(mcp_auth)):
             title=title[:500],
             content=payload.content or "",
             tags=payload.tags or [],
+            keywords=_normalize_article_text_list(payload.keywords),
+            keyword_tags=_normalize_article_text_list(payload.keyword_tags),
             status=1 if state == "draft" else 2,
             article_state=state,
             origin="local",
@@ -1368,6 +1395,10 @@ def update_article(article_id: str, payload: ArticlePatch,
             if data["article_state"] not in _ARTICLE_STATES:
                 data["article_state"] = "draft"
             a.status = 1 if data["article_state"] == "draft" else 2
+        if "keywords" in data:
+            data["keywords"] = _normalize_article_text_list(data["keywords"])
+        if "keyword_tags" in data:
+            data["keyword_tags"] = _normalize_article_text_list(data["keyword_tags"])
         for key, val in data.items():
             setattr(a, key, val)
         a.updated_at = now_cn()

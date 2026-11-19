@@ -58,6 +58,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("articles", "query_id", "VARCHAR(32) DEFAULT ''"),
     ("articles", "quality_score", "INT NULL"),
     ("articles", "quality_reason", "VARCHAR(500) DEFAULT ''"),
+    ("articles", "keywords", "JSON NULL"),
+    ("articles", "keyword_tags", "JSON NULL"),
     # brands：品牌级核验标准（生文注入）
     ("brands", "verification_standard", "TEXT NULL"),
     ("brands", "collect_platforms", "JSON NULL"),
