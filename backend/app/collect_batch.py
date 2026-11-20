@@ -170,6 +170,7 @@ def sync_prompt_platform_results(
     allowed: set[str],
     successes: set[str],
     failures: list[tuple[str, str, str]],
+    not_applicable: set[str] | None = None,
     log_line: str = "",
 ) -> str:
     """把一次回传的平台结果写入批次，并返回该提问的汇总状态。
@@ -177,14 +178,20 @@ def sync_prompt_platform_results(
     与桌面端 desktop_result 共用同一套判定：
     - 任一平台 failed → 提问 failed；
     - 只有 skipped → skipped；
-    - allowed 全部 success → success；
+    - 扣除 not_applicable（如百度AI+ 该 query 无 AI 总结）后，
+      allowed 全部 success → success；
+    - 所有目标平台都 not_applicable（没有可采内容）→ success，避免批次永远卡住；
     - 其余 → failed（保证未回传的平台不会误判完成）。
     """
+    na = set(not_applicable or ())
+    effective = set(allowed) - na
     if any(kind == "failed" for _, kind, _ in failures):
         prompt_status = "failed"
     elif failures:
         prompt_status = "skipped"
-    elif allowed and allowed <= successes:
+    elif effective and effective <= successes:
+        prompt_status = "success"
+    elif not effective and na:
         prompt_status = "success"
     else:
         prompt_status = "failed"

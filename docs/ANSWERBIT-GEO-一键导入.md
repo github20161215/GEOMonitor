@@ -258,10 +258,12 @@ MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风�
 - 列表：`answerbit_article_list(brand_id, state="", origin="", q="")`
 - 详情：`answerbit_article_get(article_id)`
 - 新建：`answerbit_article_create(brand_id, title, content, article_state="draft",
-  query_id="", profile_id="", tags=[], summary="")`
+  query_id="", profile_id="", tags=[], summary="", video_script="", image_urls=[])`
   - `article_state`：`draft/generating/publishing/adjusted/failed/published`
   - `query_id` 关联提问（来自 `answerbit_meta` 的 prompts），`profile_id` 关联风格画像。
-- 更新：`answerbit_article_update(article_id, ...)`，可改正文、标记发布、登记 `publish_url`、
+  - `video_script` 视频脚本（长文本，后台「查看」里也可编辑）。
+  - `image_urls` 缩略图/封面 URL 数组（可多张，第一张为封面）。
+- 更新：`answerbit_article_update(article_id, ...)`，可改正文、视频脚本、缩略图、标记发布、登记 `publish_url`、
   写 `quality_score/quality_reason`。
 - 删除前必须确认。
 

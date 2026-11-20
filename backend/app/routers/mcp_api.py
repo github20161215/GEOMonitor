@@ -43,6 +43,7 @@ from ..collect_batch import should_replace_citations
 from ..database import get_db
 from .. import vs_standard as vs
 from ..timeutil import now_cn
+from ..article_utils import normalize_image_urls
 from .auth_admin import get_current_admin, guard
 from ..share_shot import capture as share_shot_capture, SHOT_DIR, SHOT_URL_PREFIX, lock_for
 from fastapi.responses import FileResponse
@@ -64,7 +65,7 @@ MODULE_LABELS = {
     "meta": "身份/元数据",
 }
 
-_ARTICLE_STATES = {"draft", "generating", "publishing", "adjusted", "failed", "published"}
+_ARTICLE_STATES = {"draft", "pending_review", "generating", "publishing", "reviewing", "adjusted", "failed", "published"}
 _ARTICLE_STATUS = {1: "草稿", 2: "发布中", 3: "已发布", 4: "已下线"}
 _PARSE_STATUS = {0: "未解析", 1: "解析中", 2: "已解析", 3: "解析失败"}
 
@@ -1231,6 +1232,8 @@ class ArticleIn(BaseModel):
     brand_id: str
     title: str
     content: str = ""
+    video_script: str = ""   # 视频脚本（拍摄/剪辑参考）
+    image_urls: list = []    # 缩略图/封面 URL 列表
     tags: list = []
     keywords: list = []
     keyword_tags: list = []
@@ -1246,6 +1249,8 @@ class ArticleIn(BaseModel):
 class ArticlePatch(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
+    video_script: Optional[str] = None
+    image_urls: Optional[list] = None
     tags: Optional[list] = None
     keywords: Optional[list] = None
     keyword_tags: Optional[list] = None
@@ -1349,6 +1354,8 @@ def create_article(payload: ArticleIn, ctx: McpContext = Depends(mcp_auth)):
             brand_id=payload.brand_id,
             title=title[:500],
             content=payload.content or "",
+            video_script=payload.video_script or "",
+            image_urls=normalize_image_urls(payload.image_urls),
             tags=payload.tags or [],
             keywords=_normalize_article_text_list(payload.keywords),
             keyword_tags=_normalize_article_text_list(payload.keyword_tags),
@@ -1363,7 +1370,6 @@ def create_article(payload: ArticleIn, ctx: McpContext = Depends(mcp_auth)):
             language=payload.language or "zh-CN",
             published_platforms=[],
             ref_trends=[],
-            image_urls=[],
             owner_admin_id=ctx.admin.id,
             owner_admin_name=ctx.admin.username,
             created_at=now_cn(),
@@ -1399,6 +1405,8 @@ def update_article(article_id: str, payload: ArticlePatch,
             data["keywords"] = _normalize_article_text_list(data["keywords"])
         if "keyword_tags" in data:
             data["keyword_tags"] = _normalize_article_text_list(data["keyword_tags"])
+        if "image_urls" in data:
+            data["image_urls"] = normalize_image_urls(data["image_urls"])
         for key, val in data.items():
             setattr(a, key, val)
         a.updated_at = now_cn()
@@ -2169,7 +2177,8 @@ def mcp_capture_share_shot(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
             raise HTTPException(429, "该记录已有截图任务在执行，请稍后再试")
         t0 = time.time()
         try:
-            r = share_shot_capture(rec.share_url.strip(), SHOT_DIR / f"{answer_id}.png")
+            r = share_shot_capture(rec.share_url.strip(), SHOT_DIR / f"{answer_id}.png",
+                                  platform_code=rec.platform_code or "")
         finally:
             lock.release()
         params["bytes"] = r["bytes"]

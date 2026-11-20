@@ -144,6 +144,49 @@ _EXPAND_SOURCES_JS = """
 }
 """
 
+# 百度AI+：搜索结果页顶部的 AI 总结卡（div.cosc-card）。截图只截卡片，
+# 不再保存整页搜索结果。
+_BAIDU_AI_CARD_INDEX_JS = """
+() => {
+  const cards = [...document.querySelectorAll('div.cosc-card')];
+  const hints = ['AI总结', '百度AI+'];
+  const isAd = (el) => {
+    if (el.closest('[data-tuiguang], .ec_ad, .ad-result, [class*="ec_ad"]')) return true;
+    const head = (el.innerText || '').trim().slice(0, 120);
+    return /^(广告|推广|赞助|品牌广告)/.test(head);
+  };
+  const scored = [];
+  cards.forEach((c, i) => {
+    if (isAd(c)) return;
+    const t = c.innerText || '';
+    const md = c.querySelector('.cosd-markdown-content');
+    const mdLen = md ? (md.innerText || '').length : 0;
+    if (!c.querySelector('[data-show="summary"]')
+        && !hints.some(h => t.includes(h)) && mdLen < 40) return;
+    let s = 0;
+    if (c.querySelector('[data-show="summary"]')) s += 100;
+    if (md) s += 50 + Math.min(30, mdLen / 20);
+    if (hints.some(h => t.includes(h))) s += 30;
+    scored.push([s, i]);
+  });
+  scored.sort((a, b) => b[0] - a[0]);
+  return scored.length ? scored[0][1] : -1;
+}
+"""
+
+_BAIDU_AI_EXPAND_FOLD_JS = """
+() => {
+  let clicked = 0;
+  for (const c of document.querySelectorAll('div.cosc-card')) {
+    const f = c.querySelector('.cos-fold-switch-text');
+    if (f && (f.innerText || '').includes('展开剩余')) {
+      try { f.click(); clicked += 1; } catch (e) {}
+    }
+  }
+  return clicked;
+}
+"""
+
 _DOM_LINK_COUNT_JS = """
 () => document.querySelectorAll('a[href], [data-url], [data-href]').length
 """
@@ -860,7 +903,33 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                                 break
                         except Exception:  # noqa: BLE001
                             break
-                page.screenshot(path=str(tmp_path), full_page=full_page)
+                # 百度AI+：只截搜索结果页顶部的 AI 总结卡，避免整页搜索结果。
+                # 找不到卡片时不退回整页（保留旧图/留空），避免再次出现全屏截图。
+                shot_done = False
+                shot_blocked = False
+                if (platform_code or "").lower() == "baidu_ai":
+                    try:
+                        page.evaluate(_BAIDU_AI_EXPAND_FOLD_JS)
+                        page.wait_for_timeout(600)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        card_idx = page.evaluate(_BAIDU_AI_CARD_INDEX_JS)
+                    except Exception:  # noqa: BLE001
+                        card_idx = -1
+                    if isinstance(card_idx, int) and card_idx >= 0:
+                        try:
+                            card = page.locator("div.cosc-card").nth(card_idx)
+                            card.scroll_into_view_if_needed(timeout=3000)
+                            card.screenshot(path=str(tmp_path))
+                            shot_done = True
+                        except Exception:  # noqa: BLE001
+                            shot_done = False
+                    if not shot_done:
+                        shot_blocked = True
+                        tmp_path.unlink(missing_ok=True)
+                if not shot_done and not shot_blocked:
+                    page.screenshot(path=str(tmp_path), full_page=full_page)
             finally:
                 browser.close()
         size = tmp_path.stat().st_size if tmp_path.exists() else 0
@@ -895,8 +964,11 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                     },
                 )
             tmp_path.unlink(missing_ok=True)
+            reason = f"截图无效（{size}B / 正文采样 {text_len} 字，疑似拦截页或空白页）"
+            if shot_blocked:
+                reason = "未找到百度AI+总结卡片（按规则不截整页，保留旧图/留空）"
             return {"ok": False, "bytes": 0, "text_len": text_len,
-                    "reason": f"截图无效（{size}B / 正文采样 {text_len} 字，疑似拦截页或空白页）",
+                    "reason": reason,
                     "text": page_text, "links": page_links, "citations": citation_items,
                     "citation_expected_count": expected,
                     "citation_extracted_count": len(citation_items),

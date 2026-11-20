@@ -124,6 +124,14 @@
     .tag.green { background: #e9f9ef; color: var(--green); }
     .tag.red { background: #fdecec; color: var(--red); }
     .tag.amber { background: #fff7e6; color: var(--amber); }
+    /* 文章状态专用色：每个状态一种颜色，便于一眼区分 */
+    .tag.orange { background: #fff1e6; color: #c2410c; }
+    .tag.cyan { background: #e6f9fb; color: #0e7490; }
+    .tag.purple { background: #f3e8ff; color: #7e22ce; }
+    .tag.teal { background: #e6f7f2; color: #0f766e; }
+    .tag.indigo { background: #e8eaf6; color: #4338ca; }
+    .tag.slate { background: #f1f5f9; color: #475569; }
+    .tag.muted { background: #f8fafc; color: #94a3b8; }
     .btn {
       border: 1px solid var(--line); background: #fff; color: var(--ink);
       padding: 8px 12px; border-radius: 9px; cursor: pointer; font-size: 13px;
@@ -1766,7 +1774,7 @@ function uiForm(fields, opts) {
     const mask = document.createElement("div");
     Object.assign(mask.style, {
       position: "fixed", inset: "0", background: "rgba(15,23,42,.45)",
-      zIndex: "90", display: "flex", alignItems: "center", justifyContent: "center",
+      zIndex: String(o.zIndex || 90), display: "flex", alignItems: "center", justifyContent: "center",
     });
     const close = v => { mask.remove(); resolve(v); };
     const inSt = "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;outline:none";
@@ -3756,15 +3764,35 @@ function openCitationsModal(id) {
 
 /* ---------------- 内容管理：三入口 + 状态 Tab + 卡片流 + 右侧栏 ---------------- */
 const ART_STATE_MAP = {
-  draft: ["待发布", "amber"], generating: ["生成中", "blue"], publishing: ["发布中", "blue"],
-  tracked: ["已追踪", "green"], adjusted: ["已调整", "gray"], failed: ["生成失败", "red"], published: ["已发布", "green"],
-  deprecated: ["已弃用", "gray"],
+  draft: ["待发布", "slate"], pending_review: ["待审核", "orange"],
+  generating: ["生成中", "blue"], publishing: ["发布中", "cyan"],
+  reviewing: ["审核中", "purple"],
+  tracked: ["已追踪", "teal"], adjusted: ["已调整", "indigo"], failed: ["生成失败", "red"], published: ["已发布", "green"],
+  deprecated: ["已弃用", "muted"],
+};
+/* 状态圆点色（Tab 上用），与上面的标签颜色对应 */
+const ART_STATE_DOT = {
+  draft: "#64748b", pending_review: "#ea580c", generating: "#4f6ef7", publishing: "#0891b2",
+  reviewing: "#9333ea", tracked: "#0f766e", adjusted: "#4338ca", failed: "#dc2626",
+  published: "#16a34a", deprecated: "#94a3b8",
 };
 const LINK_STATUS_MAP = {
   pending: ["未检测", "gray"], ok: ["可达", "green"],
   unreachable: ["无法访问", "red"], blocked: ["反爬拦截", "amber"],
 };
 const ART_ORIGIN_MAP = { ai: "AI 生成", local: "本地导入", published: "外部发布" };
+/* 发布平台下拉选项（详情、新建、关联链接共用）；空值选项文案由调用方传入 */
+const ARTICLE_PLATFORM_OPTIONS = [
+  ["weixin", "微信公众号"], ["toutiao", "今日头条"], ["baijiahao", "百家号"],
+  ["zhihu", "知乎"], ["sohu", "搜狐号"], ["wangyi", "网易号"],
+  ["sina", "新浪看点"], ["tencent", "腾讯新闻"], ["csdn", "CSDN"],
+  ["juejin", "掘金"], ["jianshu", "简书"], ["51cto", "51CTO"],
+  ["eefocus", "电子发烧友"], ["guanwang", "官网"], ["other", "其他平台（手动填写）"],
+];
+function articlePlatformOptionsHtml(emptyLabel) {
+  return `<option value="">${esc(emptyLabel)}</option>` +
+    ARTICLE_PLATFORM_OPTIONS.map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+}
 const artState = { tab: "all", q: "", queryId: null, queryStr: "" };
 
 function artStateTag(s) {
@@ -3912,11 +3940,14 @@ async function renderArticles() {
     .map(x => `<span class="tag blue" style="cursor:default">${esc(x)} ${tagStat[x]}</span>`).join(" ");
 
   const tabs = [
-    ["all", "全部"], ["draft", "待发布"], ["tracked", "已追踪"], ["publishing", "发布中"], ["adjusted", "已调整"],
+    ["all", "全部"], ["draft", "待发布"], ["pending_review", "待审核"], ["tracked", "已追踪"], ["publishing", "发布中"], ["reviewing", "审核中"], ["adjusted", "已调整"],
     ["failed", "生成失败"], ["generating", "生成中"], ["user", "用户创建"], ["promo", "宣传文章"], ["deprecated", "已弃用"],
   ].map(([k, label]) => {
     const active = artState.tab === k;
-    return `<span data-arttab="${k}" style="padding:6px 14px;border-radius:8px;font-size:13px;cursor:pointer;white-space:nowrap;${active ? "background:#2563eb;color:#fff;font-weight:600" : "color:#475569"}">${label}</span>`;
+    const dot = ART_STATE_DOT[k]
+      ? `<i style="display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;vertical-align:1px;background:${active ? "#fff" : ART_STATE_DOT[k]}"></i>`
+      : "";
+    return `<span data-arttab="${k}" style="padding:6px 14px;border-radius:8px;font-size:13px;cursor:pointer;white-space:nowrap;${active ? "background:#2563eb;color:#fff;font-weight:600" : "color:#475569"}">${dot}${label}</span>`;
   }).join("");
 
   const cards = list.map(a => {
@@ -4045,16 +4076,20 @@ async function openArticleLinksModal(articleId) {
   document.body.appendChild(mask);
   mask.querySelector("#alClose").onclick = () => mask.remove();
   const body = mask.querySelector("#alBody");
+  let linksById = {};
 
   const refresh = async () => {
     const d = await adminApi(`/articles/${articleId}/links`);
     const links = d.list || [];
+    linksById = Object.fromEntries(links.map(l => [l.id, l]));
     body.innerHTML = `
       <div style="font-size:12px;color:#64748b;margin-bottom:10px;line-height:1.7;background:#f8fafc;border-radius:8px;padding:8px 12px">
         <b>为什么发布后还要监控？</b>文章离开本系统后就归平台管了：第三方平台可能拒审、折叠、限流、设为仅自己可见甚至删除。
         「可达性」检查链接是否还公开能打开；「品牌命中」不是怕品牌消失，而是<b>验证页面真实公开可见的探针</b>——
         如果文章被折叠成仅自己可见或正文没渲染出来，抓取时就检测不到品牌，等于这篇文章对 AI 引擎不存在（GEO 的核心前提）。
-        <b>点击平台标签可手写平台名</b>（填什么显示什么，留空 = 其他平台）。登记第一条链接后，文章状态自动变为「已追踪」。
+        <b>添加时可选择平台</b>；选「其他平台（手动填写）」可手写平台名（如：雪球 / 36氪）。登记后也可点击平台标签改名，
+        平台会同步到内容管理列表的「发布平台」。每条链接可点「改链接」修正 URL，修改后旧检测结果会清空，需重新检测。
+        登记第一条链接后，文章状态自动变为「已追踪」。
       </div>
       ${links.map(l => {
         const sm = LINK_STATUS_MAP[l.status] || ["未知", "gray"];
@@ -4065,29 +4100,49 @@ async function openArticleLinksModal(articleId) {
             <span class="tag ${sm[1]}">${sm[0]}</span>
             ${l.brand_mention ? '<span class="tag green" style="cursor:default">命中品牌名</span>' : ""}
           </div>
-          <div style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:11px;color:#94a3b8">
-            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.last_message || "")}">${esc(l.last_message || "尚未检测")}${l.last_checked_at ? " · " + esc(l.last_checked_at) : ""} · 已检测 ${l.check_count || 0} 次</span>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11px;color:#94a3b8">
+            <span style="flex:1;min-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.last_message || "")}">${esc(l.last_message || "尚未检测")}${l.last_checked_at ? " · " + esc(l.last_checked_at) : ""} · 已检测 ${l.check_count || 0} 次</span>
+            ${rowBtn("改链接", `alEditUrl('${l.id}')`)}
             ${rowBtn("检测", `alCheck('${l.id}')`)}
             ${rowBtn("信源关联", `alCitations('${l.id}')`)}
             ${rowBtn("删除", `alDelete('${l.id}')`)}
           </div>
         </div>`;
       }).join("") || '<div style="font-size:12px;color:#94a3b8;padding:6px 0 12px">暂无追踪链接，把发布后的文章 URL 粘贴到下方开始追踪。</div>'}
-      <div style="display:flex;gap:8px;margin-top:12px">
+      <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center">
         <input type="text" id="alUrl" placeholder="粘贴发布链接，如 https://zhuanlan.zhihu.com/p/…"
-          style="flex:1;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">
+          style="flex:1;min-width:260px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">
+        <select id="alPlatform" style="width:180px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">
+          ${articlePlatformOptionsHtml("自动识别平台")}
+        </select>
+        <input type="text" id="alPlatformName" placeholder="平台名称，如：雪球 / 36氪"
+          style="display:none;width:190px;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">
         <button class="btn primary" id="alAdd">添加并追踪</button>
         ${links.length ? rowBtn("全部检测", "alCheckAll()") : ""}
       </div>
       <div id="alMsg" style="font-size:12px;margin-top:8px;color:#64748b;min-height:16px"></div>`;
 
+    const alPlat = body.querySelector("#alPlatform");
+    const alPlatName = body.querySelector("#alPlatformName");
+    alPlat.onchange = () => {
+      const isOther = alPlat.value === "other";
+      alPlatName.style.display = isOther ? "block" : "none";
+      if (!isOther) alPlatName.value = "";
+    };
+
     body.querySelector("#alAdd").onclick = async () => {
       const url = body.querySelector("#alUrl").value.trim();
       if (!url) { toast("请先粘贴发布链接", false); return; }
+      const platCode = alPlat.value;
+      const platName = alPlatName.value.trim();
+      if (platCode === "other" && !platName) { toast("请填写平台名称", false); return; }
+      const payload = { url };
+      if (platCode === "other") { payload.platform = "other"; payload.platform_name = platName; }
+      else if (platCode) payload.platform = platCode;
       const msg = body.querySelector("#alMsg");
       msg.style.color = ""; msg.textContent = "登记中…";
       try {
-        const r = await adminApi(`/articles/${articleId}/links`, { method: "POST", body: JSON.stringify({ url }) });
+        const r = await adminApi(`/articles/${articleId}/links`, { method: "POST", body: JSON.stringify(payload) });
         msg.textContent = `已登记（${r.link.platform_name}），文章状态：已追踪。正在首次检测…`;
         await adminApi(`/articles/links/${r.link.id}/check`, { method: "POST" });
         msg.textContent = "";
@@ -4108,6 +4163,29 @@ async function openArticleLinksModal(articleId) {
     const ok = await uiConfirm("确定删除该追踪链接？删除后此平台不再纳入监控。", { okText: "确认删除" });
     if (!ok) return;
     await adminApi(`/articles/links/${linkId}`, { method: "DELETE" });
+    await refresh(); renderArticles();
+  };
+  /* 修改追踪链接 URL：改完旧检测结果作废，需要重新点「检测」 */
+  window.alEditUrl = async (linkId) => {
+    const link = linksById[linkId];
+    if (!link) return;
+    const out = await uiForm([{
+      key: "url",
+      label: "发布链接",
+      value: link.url || "",
+      placeholder: "https://…",
+      required: true,
+    }], { title: "修改发布链接", okText: "保存", zIndex: 260 });
+    if (!out) return;
+    try {
+      await adminApi(`/articles/links/${linkId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ url: out.url }),
+      });
+      toast("链接已修改，请点「检测」重新检测");
+    } catch (e) {
+      toast("修改失败：" + e.message, false);
+    }
     await refresh(); renderArticles();
   };
   window.alCheckAll = async () => {
@@ -4182,13 +4260,17 @@ async function openArticleLinksModal(articleId) {
   window.alRename = async (el) => {
     const linkId = el.dataset.lid;
     const current = el.dataset.pname || "";
-    const input = prompt("平台名称（填什么显示什么；留空 = 其他平台）",
-      current === "其他平台" ? "" : current);
-    if (input === null) return;
+    const out = await uiForm([{
+      key: "platform_name",
+      label: "平台名称",
+      value: current === "其他平台" ? "" : current,
+      placeholder: "填什么显示什么；留空 = 其他平台",
+    }], { title: "修改发布平台", okText: "保存", zIndex: 260 });
+    if (!out) return;
     try {
       await adminApi(`/articles/links/${linkId}`, {
         method: "PATCH",
-        body: JSON.stringify({ platform_name: input.trim() }),
+        body: JSON.stringify({ platform_name: out.platform_name }),
       });
       toast("平台名已更新");
     } catch (e) {
@@ -4330,6 +4412,38 @@ function mdToHtml(src) {
   return out.join("\n");
 }
 
+/* ---------------- Vditor 富文本编辑器（本地托管，打开详情时懒加载） ---------------- */
+let vditorAssetsPromise = null;
+function loadVditorAssets() {
+  if (window.Vditor) return Promise.resolve();
+  if (vditorAssetsPromise) return vditorAssetsPromise;
+  vditorAssetsPromise = new Promise((resolve, reject) => {
+    const css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = new URL("vendor/vditor/dist/index.css", document.baseURI).href;
+    document.head.appendChild(css);
+    const js = document.createElement("script");
+    js.src = new URL("vendor/vditor/dist/index.min.js", document.baseURI).href;
+    js.onload = () => resolve();
+    js.onerror = () => { vditorAssetsPromise = null; reject(new Error("编辑器脚本加载失败")); };
+    document.head.appendChild(js);
+  });
+  return vditorAssetsPromise;
+}
+
+/* 上传文章正文/缩略图图片：返回 /api/uploads/... 地址 */
+async function uploadArticleImage(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("brand_id", BRAND_ID);
+  const res = await fetch("/api/admin/uploads/image", { method: "POST", body: fd });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `上传失败（${res.status}）`);
+  if (!data.url) throw new Error("上传接口未返回图片地址");
+  /* 存绝对地址：正文复制到外部平台/公众号后图片仍能访问 */
+  return new URL(data.url, location.origin).href;
+}
+
 /* 用户提问页点提问标题 → 内容管理只看该提问关联的文章 */
 function clearArticleQueryFilter() {
   artState.queryId = null;
@@ -4374,6 +4488,7 @@ async function showArticleDetail(id) {
   const d = await api(`/api/articles?brand_id=${BRAND_ID}&page_size=200`);
   const a = (d.list || []).find(x => x.id === id);
   if (!a) { toast("文章不存在", false); return; }
+  try { if (window.__artVditor) { window.__artVditor.destroy(); window.__artVditor = null; } } catch (_) {}
   document.querySelectorAll("#artDetailMask").forEach(m => m.remove());
   const opts = Object.entries(ART_STATE_MAP).map(([k, v]) =>
     `<option value="${k}"${(a.article_state || "draft") === k ? " selected" : ""}>${v[0]}</option>`).join("");
@@ -4390,15 +4505,17 @@ async function showArticleDetail(id) {
     display: "flex", alignItems: "center", justifyContent: "center",
   });
   mask.innerHTML = `
-    <div style="background:#fff;border-radius:14px;width:min(760px,92vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden">
+    <div style="background:#fff;border-radius:14px;width:min(1360px,92vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden">
       <div style="display:flex;align-items:center;gap:8px;padding:16px 20px;border-bottom:1px solid #f1f5f9">
         <b id="artDetailTitle" style="font-size:15px;flex:1;cursor:pointer" title="点击复制标题">${esc(a.title)}</b>
         <span class="code" style="cursor:pointer;flex-shrink:0" title="稿件 ID（MCP / 接口定位用），点击复制" onclick="copyArticleId('${a.id}')">ID：${esc(a.id)}</span>
+        <span id="artDetailMsg" style="font-size:12px;white-space:nowrap;max-width:360px;overflow:hidden;text-overflow:ellipsis"></span>
+        <button class="btn primary" id="artDetailSave">保存修改</button>
         <button class="btn" id="artDetailClose">关闭</button>
       </div>
       <div style="padding:16px 20px;overflow-y:auto">
         <div style="margin-bottom:14px">
-          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">标题</div>
+          <div data-copy="art_title" data-label="标题" style="font-size:11px;color:#94a3b8;margin-bottom:4px">标题</div>
           <input type="text" id="art_title" value="${esc(a.title || "")}" maxlength="300" placeholder="文章标题（不能为空）" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px">
@@ -4412,21 +4529,13 @@ async function showArticleDetail(id) {
             <select id="art_origin" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">${Object.entries(ART_ORIGIN_MAP).map(([k, v]) => `<option value="${k}"${(a.origin || "local") === k ? " selected" : ""}>${v}</option>`).join("")}</select></div>
           <div><div style="font-size:11px;color:#94a3b8">发布平台</div>
             <select id="art_platform" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">
-              <option value="">（未设置）</option>
-              <option value="weixin">微信公众号</option><option value="toutiao">今日头条</option>
-              <option value="baijiahao">百家号</option><option value="zhihu">知乎</option>
-              <option value="sohu">搜狐号</option><option value="wangyi">网易号</option>
-              <option value="sina">新浪看点</option><option value="tencent">腾讯新闻</option>
-              <option value="csdn">CSDN</option><option value="juejin">掘金</option>
-              <option value="jianshu">简书</option><option value="51cto">51CTO</option>
-              <option value="eefocus">电子发烧友</option><option value="guanwang">官网</option>
-              <option value="other">其他平台（手动填写）</option>
+              ${articlePlatformOptionsHtml("（未设置）")}
             </select>
             <input type="text" id="art_platform_other" placeholder="输入平台名称，如：雪球 / 36氪 / 虎嗅…" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px;margin-top:6px;display:none"></div>
         </div>
         <div style="display:flex;flex-direction:column;gap:10px;margin:-4px 0 14px">
-          <div><div style="font-size:11px;color:#94a3b8">发布链接</div>
-            <input type="text" id="art_url" value="${esc(a.publish_url || "")}" placeholder="https://…" style="width:600px;max-width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px"></div>
+          <div><div data-copy="art_url" data-label="发布链接" style="font-size:11px;color:#94a3b8">发布链接</div>
+            <input type="text" id="art_url" value="${esc(a.publish_url || "")}" placeholder="https://…" style="width:1150px;max-width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px"></div>
           <div><div style="font-size:11px;color:#94a3b8">关联 Query</div>
             <input type="hidden" id="art_query" value="${esc(a.query_id || "")}">
             <div id="art_query_dd" style="width:600px;max-width:100%"></div></div>
@@ -4439,13 +4548,27 @@ async function showArticleDetail(id) {
             <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;font-size:12.5px;line-height:1.7;color:#475569;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow-y:auto;background:#fafbfc">${a.quality_score != null ? (esc(a.quality_reason || "") || '<span style="color:#94a3b8">（无评分依据）</span>') : '<span style="color:#94a3b8">—</span>'}</div></div>
         </div>
         <div style="margin-bottom:14px">
-          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">摘要</div>
+          <div data-copy="art_summary" data-label="摘要" style="font-size:11px;color:#94a3b8;margin-bottom:4px">摘要</div>
           <textarea id="art_summary" rows="2" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px">${esc(a.summary || "")}</textarea>
         </div>
+        <div style="margin-bottom:14px">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+            <div style="font-size:11px;color:#94a3b8;flex:1">缩略图 / 封面（可多张，第一张作为封面）</div>
+            <button type="button" class="btn" id="artThumbAdd" style="padding:4px 10px;font-size:12px">＋ 上传图片</button>
+            <button type="button" class="btn" id="artThumbUrl" style="padding:4px 10px;font-size:12px">＋ 图片 URL</button>
+            <input type="file" id="artThumbFile" accept="image/*" multiple style="display:none">
+          </div>
+          <div id="artThumbGrid" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+          <div id="artThumbMsg" style="font-size:12px;color:#64748b;margin-top:4px"></div>
+        </div>
+        <div style="margin-bottom:14px">
+          <div data-copy="art_video_script" data-label="视频脚本" style="font-size:11px;color:#94a3b8;margin-bottom:4px">视频脚本</div>
+          <textarea id="art_video_script" rows="6" placeholder="视频拍摄 / 剪辑脚本；可通过 MCP 读写此字段" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${esc(a.video_script || "")}</textarea>
+        </div>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:14px">
-          <div><div style="font-size:11px;color:#94a3b8;margin-bottom:4px">关键词</div>
+          <div><div data-copy="art_keywords" data-label="关键词" style="font-size:11px;color:#94a3b8;margin-bottom:4px">关键词</div>
             <input type="text" id="art_keywords" value="${esc(articleListText(a.keywords))}" placeholder="多个关键词用逗号分隔" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px"></div>
-          <div><div style="font-size:11px;color:#94a3b8;margin-bottom:4px">关键词标签</div>
+          <div><div data-copy="art_keyword_tags" data-label="关键词标签" style="font-size:11px;color:#94a3b8;margin-bottom:4px">关键词标签</div>
             <input type="text" id="art_keyword_tags" value="${esc(articleListText(a.keyword_tags))}" placeholder="多个标签用逗号分隔" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px"></div>
         </div>
         <style>
@@ -4459,21 +4582,17 @@ async function showArticleDetail(id) {
           .artPrev a { color:#2563eb; } .artPrev hr { border:0; border-top:1px solid #e2e8f0; margin:14px 0; }
         </style>
         <div style="margin-bottom:14px">
-          <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
-            <div style="font-size:11px;color:#94a3b8;flex:1">正文（${(a.content || "").length} 字）</div>
-            <div style="display:flex;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden">
-              <button type="button" id="artMdTabEdit" style="border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:#fff;color:#64748b">编辑</button>
-              <button type="button" id="artMdTabPrev" style="border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:#4f6ef7;color:#fff">HTML 预览</button>
-            </div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+            <div data-copy="art_content_md" data-label="正文" style="font-size:11px;color:#94a3b8;flex:1">正文（<span id="art_content_count">${(a.content || "").length}</span> 字）</div>
+            <span style="font-size:11px;color:#94a3b8">可直接粘贴/拖拽图片，自动上传</span>
           </div>
-          <textarea id="art_content" rows="12" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${esc(a.content || "")}</textarea>
-          <div id="art_content_prev" class="artPrev" style="border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;font-size:13.5px;line-height:1.85;color:#1e293b;max-height:420px;overflow-y:auto;background:#fafbfc"></div>
+          <input type="hidden" id="art_content_md" value="">
+          <div id="art_content_editor" style="border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;background:#fff"></div>
+          <textarea id="art_content_fallback" rows="12" style="display:none;width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit">${esc(a.content || "")}</textarea>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
-          <button class="btn primary" id="artDetailSave">保存修改</button>
           <button class="btn" id="artDetailCopy" title="以富文本（HTML）复制正文，可直接粘贴到公众号等编辑器">复制正文</button>
           <button class="btn" id="artDetailCopyHtml" title="复制渲染后的 HTML 源码全文（纯文本）">复制 HTML</button>
-          <span id="artDetailMsg" style="font-size:12px"></span>
         </div>
       </div>
     </div>`;
@@ -4491,37 +4610,220 @@ async function showArticleDetail(id) {
   const syncArtPlatOther = () => { artPlatOther.style.display = artPlatSel.value === "other" ? "block" : "none"; };
   artPlatSel.onchange = syncArtPlatOther;
   syncArtPlatOther();
+  /* 发布平台只在用户真的改过时才提交：关联链接可能已写入多个平台，
+     详情里保存其他字段时不能把列表覆盖成单个平台。 */
+  const currentPlatPayload = () => artPlatSel.value === "other"
+    ? (artPlatOther.value.trim() || "其他平台")
+    : artPlatSel.value;
+  const initPlatPayload = currentPlatPayload();
   /* 标题点击复制 */
   mask.querySelector("#artDetailTitle").onclick = async () => {
     // 复制输入框里的当前标题（未保存的修改也能复制），空则回退原标题
     const t = (mask.querySelector("#art_title")?.value || "").trim() || a.title;
     (await copyPlain(t)) ? toast("标题已复制") : toast("复制失败，请手动复制", false);
   };
-  /* 正文 编辑 / HTML 预览 切换（默认预览） */
-  const artTa = mask.querySelector("#art_content");
-  const artPrev = mask.querySelector("#art_content_prev");
-  const tabEdit = mask.querySelector("#artMdTabEdit");
-  const tabPrev = mask.querySelector("#artMdTabPrev");
-  const setMdTab = (prev) => {
-    tabEdit.style.cssText = `border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:${prev ? "#fff" : "#4f6ef7"};color:${prev ? "#64748b" : "#fff"}`;
-    tabPrev.style.cssText = `border:0;padding:5px 12px;font-size:12px;cursor:pointer;background:${prev ? "#4f6ef7" : "#fff"};color:${prev ? "#fff" : "#64748b"}`;
-    artTa.style.display = prev ? "none" : "block";
-    artPrev.style.display = prev ? "block" : "none";
-    if (prev) artPrev.innerHTML = mdToHtml(artTa.value);
+  /* 字段标签点击复制：标题 / 发布链接 / 摘要 / 关键词 / 关键词标签 / 正文 */
+  mask.querySelectorAll("[data-copy]").forEach(el => {
+    el.style.cursor = "pointer";
+    el.title = "点击复制";
+    el.onclick = async () => {
+      const target = mask.querySelector("#" + el.dataset.copy);
+      let text = (target?.value ?? "").trim();
+      if (!text && el.dataset.copy === "art_title") text = (a.title || "").trim();
+      if (!text) { toast(`${el.dataset.label || "内容"}为空`, false); return; }
+      (await copyPlain(text))
+        ? toast(`${el.dataset.label || "内容"}已复制`)
+        : toast("复制失败，请手动复制", false);
+    };
+  });
+  /* 正文：Vditor 富文本编辑器（底层仍是 Markdown，图片上传后插入 URL） */
+  const editorHost = mask.querySelector("#art_content_editor");
+  const fallbackTa = mask.querySelector("#art_content_fallback");
+  const mdInput = mask.querySelector("#art_content_md");
+  const countEl = mask.querySelector("#art_content_count");
+  let vditor = null;
+  const getContentMd = () => {
+    try { return vditor ? vditor.getValue() : (fallbackTa ? fallbackTa.value : ""); }
+    catch (_) { return fallbackTa ? fallbackTa.value : ""; }
   };
-  tabEdit.onclick = () => setMdTab(false);
-  tabPrev.onclick = () => setMdTab(true);
-  setMdTab(true);
-  /* 复制正文：以当前编辑框内容渲染成 HTML 后按富文本复制 */
+  const getContentHtml = () => {
+    try { return vditor ? vditor.getHTML() : mdToHtml(getContentMd()); }
+    catch (_) { return mdToHtml(getContentMd()); }
+  };
+  const syncContentMeta = () => {
+    const md = getContentMd();
+    if (mdInput) mdInput.value = md;
+    if (countEl) countEl.textContent = String(md.length);
+  };
+  try {
+    await loadVditorAssets();
+    if (!document.body.contains(mask)) return;
+    vditor = new window.Vditor(editorHost, {
+      cdn: new URL("vendor/vditor", document.baseURI).href.replace(/\/$/, ""),
+      lang: "zh_CN",
+      icon: "ant",
+      mode: "wysiwyg",
+      height: 460,
+      value: a.content || "",
+      placeholder: "正文支持 Markdown；可直接粘贴/拖拽图片，自动上传",
+      cache: { enable: false },
+      preview: {
+        hljs: { style: "github" },
+        markdown: { inlineMath: false },
+      },
+      toolbar: [
+        "headings", "bold", "italic", "strike", "link", "|",
+        "list", "ordered-list", "check", "quote", "line", "code", "inline-code", "|",
+        "upload", "table", "|", "undo", "redo", "|", "edit-mode", "fullscreen",
+      ],
+      upload: {
+        url: "/api/admin/uploads/image",
+        fieldName: "file",
+        max: 10 * 1024 * 1024,
+        accept: "image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp",
+        multiple: false,
+        withCredentials: true,
+        setHeaders: () => ({ Authorization: "Bearer " + TOKEN }),
+        extraData: { brand_id: BRAND_ID },
+        format: (files, responseText) => {
+          /* 工具栏上传传 FileList；拖拽/粘贴传 DataTransferItemList。
+             DataTransferItem 本身没有 name，需要 getAsFile() 取文件名；
+             否则 succMap 的键没有图片扩展名，Vditor 会当成普通链接而不渲染图片。 */
+          const arr = Array.from(files || []);
+          const fileName = f => {
+            if (!f) return "image.png";
+            if (f.name) return f.name;
+            if (typeof f.getAsFile === "function") {
+              const g = f.getAsFile();
+              if (g && g.name) return g.name;
+            }
+            return "image.png";
+          };
+          try {
+            const r = JSON.parse(responseText);
+            if (!r.url) throw new Error(r.detail || "上传失败");
+            const abs = new URL(r.url, location.origin).href;
+            return JSON.stringify({
+              msg: "",
+              code: 0,
+              data: { errFiles: [], succMap: { [fileName(arr[0])]: abs } },
+            });
+          } catch (e) {
+            return JSON.stringify({
+              msg: e.message || "上传失败",
+              code: 1,
+              data: { errFiles: arr.map(fileName), succMap: {} },
+            });
+          }
+        },
+      },
+      input: syncContentMeta,
+      after: syncContentMeta,
+    });
+    window.__artVditor = vditor;
+  } catch (e) {
+    editorHost.style.display = "none";
+    fallbackTa.style.display = "block";
+    fallbackTa.oninput = syncContentMeta;
+    toast("富文本编辑器加载失败，已切换为纯文本编辑", false);
+  }
+  /* Vditor 原生只监听正文 <pre> 的 drop；拖到工具栏/内边距时转发过去，
+     避免用户“拖了图片但没反应”。 */
+  editorHost.addEventListener("dragover", (e) => {
+    if ([...(e.dataTransfer?.types || [])].includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    }
+  });
+  editorHost.addEventListener("drop", (e) => {
+    if (![...(e.dataTransfer?.types || [])].includes("Files")) return;
+    const content = editorHost.querySelector(".vditor-reset");
+    if (!content || content === e.target || content.contains(e.target)) return;
+    e.preventDefault();
+    content.dispatchEvent(new DragEvent("drop", {
+      bubbles: true, cancelable: true, dataTransfer: e.dataTransfer,
+    }));
+  });
+  syncContentMeta();
+
+  /* 缩略图 / 封面：image_urls 数组，可多张，第一张为封面 */
+  let thumbs = Array.isArray(a.image_urls) ? a.image_urls.slice() : [];
+  const thumbGrid = mask.querySelector("#artThumbGrid");
+  const thumbMsg = mask.querySelector("#artThumbMsg");
+  const thumbFile = mask.querySelector("#artThumbFile");
+  const renderThumbs = () => {
+    thumbGrid.innerHTML = thumbs.length ? thumbs.map((u, i) => `
+      <div style="position:relative;width:104px;height:78px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;background:#f8fafc">
+        <img data-thumb-src="${esc(u)}" src="${esc(u)}" alt="缩略图 ${i + 1}" style="width:100%;height:100%;object-fit:cover;cursor:zoom-in" onerror="this.style.opacity=.25">
+        ${i === 0 ? '<span style="position:absolute;left:4px;top:4px;background:#2563eb;color:#fff;font-size:10px;padding:1px 5px;border-radius:6px">封面</span>' : ""}
+        <button type="button" data-thumb-del="${i}" title="删除" style="position:absolute;right:3px;top:3px;width:18px;height:18px;border:0;border-radius:50%;background:rgba(15,23,42,.65);color:#fff;font-size:11px;line-height:18px;cursor:pointer;padding:0">✕</button>
+      </div>`).join("") : '<div style="font-size:12px;color:#94a3b8;padding:4px 0">暂无缩略图</div>';
+  };
+  thumbGrid.onclick = (e) => {
+    const del = e.target.closest("[data-thumb-del]");
+    if (del) {
+      thumbs.splice(Number(del.dataset.thumbDel), 1);
+      renderThumbs();
+      thumbMsg.style.color = "";
+      thumbMsg.textContent = "已修改，点「保存修改」生效";
+      return;
+    }
+    const img = e.target.closest("[data-thumb-src]");
+    if (img) openImgLightbox(img.dataset.thumbSrc);
+  };
+  mask.querySelector("#artThumbAdd").onclick = () => thumbFile.click();
+  thumbFile.onchange = async () => {
+    const files = [...thumbFile.files];
+    if (!files.length) return;
+    thumbMsg.style.color = "";
+    for (let i = 0; i < files.length; i++) {
+      thumbMsg.textContent = `上传中（${i + 1}/${files.length}）…`;
+      try {
+        const url = await uploadArticleImage(files[i]);
+        if (!thumbs.includes(url)) thumbs.push(url);
+      } catch (e) {
+        thumbMsg.style.color = "#dc2626";
+        thumbMsg.textContent = `第 ${i + 1} 张上传失败：${e.message}`;
+      }
+    }
+    thumbFile.value = "";
+    renderThumbs();
+    if (thumbMsg.style.color !== "#dc2626") thumbMsg.textContent = "上传完成，点「保存修改」生效";
+  };
+  mask.querySelector("#artThumbUrl").onclick = async () => {
+    const out = await uiForm([{
+      key: "url", label: "图片 URL", placeholder: "https://… 或 /api/uploads/…", required: true,
+    }], { title: "添加缩略图", okText: "添加", zIndex: 260 });
+    if (!out) return;
+    if (!/^(https?:\/\/|\/api\/uploads\/)/i.test(out.url)) {
+      toast("请填写 http(s):// 或 /api/uploads/ 开头的图片地址", false);
+      return;
+    }
+    if (!thumbs.includes(out.url)) thumbs.push(out.url);
+    renderThumbs();
+    thumbMsg.style.color = "";
+    thumbMsg.textContent = "已添加，点「保存修改」生效";
+  };
+  renderThumbs();
+
+  /* 复制正文：按当前编辑器内容复制富文本；复制 HTML 源码用同一份渲染结果 */
   mask.querySelector("#artDetailCopy").onclick = async () => {
-    const ok = await copyRichHtml(mdToHtml(artTa.value), artTa.value);
+    const md = getContentMd();
+    const ok = await copyRichHtml(getContentHtml(), md);
     ok ? toast("正文已复制（富文本，可直接粘贴到编辑器）") : toast("复制失败，请手动复制", false);
   };
-  /* 复制 HTML 源码全文：把渲染结果当纯文本复制，供需要贴 HTML 代码的场景 */
   mask.querySelector("#artDetailCopyHtml").onclick = async () => {
-    (await copyPlain(mdToHtml(artTa.value)))
+    (await copyPlain(getContentHtml()))
       ? toast("HTML 源码已复制") : toast("复制失败，请手动复制", false);
   };
+  /* 关闭时销毁编辑器，避免多个详情弹窗残留实例 */
+  const closeArtDetail = () => {
+    try { vditor && vditor.destroy(); } catch (_) {}
+    if (window.__artVditor === vditor) window.__artVditor = null;
+    mask.remove();
+  };
+  mask.querySelector("#artDetailClose").onclick = closeArtDetail;
+  mask.onclick = (e) => { if (e.target === mask) closeArtDetail(); };
   mountQueryDropdown(mask.querySelector("#art_query_dd"), queries, {
     hidden: mask.querySelector("#art_query"),
     allowEmpty: true,
@@ -4529,35 +4831,38 @@ async function showArticleDetail(id) {
     placeholder: "（不关联）",
   });
   mask.querySelector("#artDetailSave").onclick = async () => {
+    if (vditor && vditor.isUploading()) { toast("图片还在上传中，请稍后再保存", false); return; }
     const msg = mask.querySelector("#artDetailMsg");
-    msg.textContent = "保存中…"; msg.style.color = "";
+    msg.textContent = "保存中…"; msg.style.color = ""; msg.title = "";
     try {
+      const body = {
+        title: mask.querySelector("#art_title").value,
+        article_state: mask.querySelector("#art_state").value,
+        article_type: mask.querySelector("#art_type").value,
+        origin: mask.querySelector("#art_origin").value,
+        publish_url: mask.querySelector("#art_url").value,
+        summary: mask.querySelector("#art_summary").value,
+        video_script: mask.querySelector("#art_video_script").value,
+        image_urls: thumbs,
+        keywords: parseArticleList(mask.querySelector("#art_keywords").value),
+        keyword_tags: parseArticleList(mask.querySelector("#art_keyword_tags").value),
+        query_id: mask.querySelector("#art_query").value,
+      };
+      const platPayload = currentPlatPayload();
+      if (platPayload !== initPlatPayload) body.publish_platform = platPayload;
       await adminApi(`/articles/${a.id}/meta`, {
         method: "PATCH",
-        body: JSON.stringify({
-          title: mask.querySelector("#art_title").value,
-          article_state: mask.querySelector("#art_state").value,
-          article_type: mask.querySelector("#art_type").value,
-          origin: mask.querySelector("#art_origin").value,
-          publish_url: mask.querySelector("#art_url").value,
-          publish_platform: artPlatSel.value === "other"
-            ? (artPlatOther.value.trim() || "其他平台")
-            : artPlatSel.value,
-          summary: mask.querySelector("#art_summary").value,
-          keywords: parseArticleList(mask.querySelector("#art_keywords").value),
-          keyword_tags: parseArticleList(mask.querySelector("#art_keyword_tags").value),
-          query_id: mask.querySelector("#art_query").value,
-        }),
+        body: JSON.stringify(body),
       });
       await api(`/api/articles/${a.id}`, {
         method: "PATCH",
-        body: JSON.stringify({ content: mask.querySelector("#art_content").value }),
+        body: JSON.stringify({ content: getContentMd() }),
       });
       toast("文章已保存");
-      mask.remove();
+      closeArtDetail();
       renderArticles();
     } catch (e) {
-      msg.style.color = "#b91c1c"; msg.textContent = "保存失败：" + e.message;
+      msg.style.color = "#b91c1c"; msg.textContent = "保存失败：" + e.message; msg.title = msg.textContent;
     }
   };
 }
@@ -8417,7 +8722,7 @@ async function delMcpToken(id) {
 }
 
 /* ---------------- Hash 路由：#/栏目名 或 #/articles/子标签 ---------------- */
-const ART_TAB_KEYS = ["all", "draft", "tracked", "publishing", "adjusted", "failed", "generating", "user", "promo"];
+const ART_TAB_KEYS = ["all", "draft", "pending_review", "tracked", "publishing", "reviewing", "adjusted", "failed", "generating", "user", "promo"];
 
 function parseHash() {
   const raw = decodeURIComponent(String(location.hash || "").replace(/^#\/?/, "")).trim();

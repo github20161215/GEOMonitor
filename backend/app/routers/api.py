@@ -2680,11 +2680,15 @@ def articles(
         data["status_text"] = ARTICLE_STATUS.get(a.status, str(a.status))
         data["query_str"] = qmap.get(a.query_id or "", "") if getattr(a, "query_id", "") else ""
         data["track"] = track_map.get(a.id, {"platforms": [], "link_count": 0, "ok_count": 0, "mention_count": 0, "last_checked_at": ""})
-        # 「导入已发布」的文章自带平台字段，与追踪链接平台合并展示（历史 code 翻译成中文）
+        # 列表展示的「发布平台」统一以文章字段为准：关联链接新增/改名/删除时
+        # 已同步写入 published_platforms；若再从链接表追加，详情里清空发布平台后
+        # 列表仍会残留旧平台（Bug）。历史 code 在这里翻译成中文。
+        plats = []
         for p in (a.published_platforms or []):
             label = _platform_label(p)
-            if label and label not in data["track"]["platforms"]:
-                data["track"]["platforms"].append(label)
+            if label and label not in plats:
+                plats.append(label)
+        data["track"]["platforms"] = plats
         # 引用次数以 citations 实际命中为准，避免 articles.ref_count 与明细不符
         data["ref_count_actual"] = (
             db.query(m.Citation)

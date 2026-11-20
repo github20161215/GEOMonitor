@@ -43,6 +43,7 @@ from .. import vs_standard as vs
 from ..batch_lifecycle import release_previous_day_ai_batches
 from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
 from ..platforms import BUILTIN_AI_PLATFORM_CODES, BUILTIN_AI_PLATFORM_SET
+from ..article_utils import normalize_image_urls
 from ..database import get_db, SessionLocal
 from ..recompute import run as recompute_run
 from .auth_admin import TOKENS, guard, get_current_admin, super_guard
@@ -778,7 +779,7 @@ def delete_style_profile(profile_id: str, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 # 内容管理三入口：导入本地 / 导入已发布 / AI 生成（LLM 走 OpenAI 兼容协议）
 # --------------------------------------------------------------------------
-ARTICLE_STATES = ("draft", "generating", "publishing", "tracked", "adjusted", "failed", "published", "deprecated")
+ARTICLE_STATES = ("draft", "pending_review", "generating", "publishing", "reviewing", "tracked", "adjusted", "failed", "published", "deprecated")
 
 # 发布平台识别：按 URL 域名推断（关联链接时自动落到对应平台）；清单共享于 app/platforms.py
 from app.platforms import LINK_PLATFORMS, platform_label as _platform_label, platform_sort_key
@@ -856,10 +857,13 @@ def _check_link_url(url: str, brand_name: str) -> dict:
 
 class ArticleLinkCreate(BaseModel):
     url: str
+    platform: str = ""       # 平台 code（可选）；"" = 按 URL 自动识别
+    platform_name: str = ""  # 自定义平台名（可选）；填写后优先于自动识别
 
 
-class ArticleLinkRename(BaseModel):
-    platform_name: str
+class ArticleLinkUpdate(BaseModel):
+    platform_name: Optional[str] = None
+    url: Optional[str] = None
 
 
 def _link_rows(db: Session, article_id: str) -> list[dict]:
@@ -896,10 +900,19 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
         raise HTTPException(400, "请填写 http(s):// 开头的发布链接")
     brand = db.get(m.Brand, a.brand_id)
     code, name = _detect_platform(url, brand)
+    # 用户可在「添加并追踪」里手动选平台/填自定义平台名；手动值优先于自动识别。
+    manual_code = (payload.platform or "").strip()
+    manual_name = (payload.platform_name or "").strip()[:64]
+    if manual_name:
+        name = manual_name
+        code = manual_code if manual_code and manual_code != "other" else "other"
+    elif manual_code and manual_code != "other":
+        code = manual_code
+        name = _platform_label(manual_code)
     # 自动识别为“其他平台”时，优先沿用文章已手动填写的发布平台名，
     # 避免同一发布链接同时被算成「凤凰科技网」+「其他平台」两个平台。
     generic_names = ("", "其他平台", "其他")
-    if code == "other":
+    if not manual_name and not manual_code and code == "other":
         labels = [str(x).strip() for x in (a.published_platforms or [])
                   if str(x).strip() and str(x).strip() not in generic_names]
         pub_url = (a.publish_url or "").strip().rstrip("/")
@@ -930,39 +943,65 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
 
 
 @router.patch("/articles/links/{link_id}")
-def article_link_rename(link_id: str, payload: ArticleLinkRename,
+def article_link_update(link_id: str, payload: ArticleLinkUpdate,
                         db: Session = Depends(get_db)):
-    """手写追踪链接的平台名（其他平台可自定义，填什么显示什么）。
+    """修改追踪链接：平台名和/或 URL。
 
-    留空回退为「其他平台」。同步文章 published_platforms：旧名没有其他链接
-    继续使用时替换为新名，避免同一链接被算成两个平台。
+    平台名留空回退为「其他平台」，并同步文章 published_platforms（旧名没有其他
+    链接继续使用时替换为新名）。URL 变更后旧检测结果作废，等待重新检测。
     """
     x = db.get(m.ArticleLink, link_id)
     if not x:
         raise HTTPException(404, "link not found")
-    old = (x.platform_name or "").strip()
-    name = (payload.platform_name or "").strip()[:64] or "其他平台"
-    if name != old:
-        a = db.get(m.Article, x.article_id)
-        if a:
-            _assert_owner_or_public(a)
-        x.platform_name = name
-        if a:
-            platforms = [str(p).strip() for p in (a.published_platforms or [])
-                         if str(p).strip()]
-            still_used = db.query(m.ArticleLink.id).filter(
-                m.ArticleLink.article_id == a.id,
-                m.ArticleLink.id != x.id,
-                m.ArticleLink.platform_name == old,
-            ).first() is not None
-            if old and not still_used:
-                platforms = [name if p == old else p for p in platforms]
-            if name not in platforms:
-                platforms.append(name)
-            a.published_platforms = list(dict.fromkeys(platforms))
-            a.updated_at = now_cn()
-        _audit(db, "修改追踪链接平台名", "article", x.article_id,
-               {"link_id": x.id, "url": x.url, "old": old, "new": name})
+    a = db.get(m.Article, x.article_id)
+    if a:
+        _assert_owner_or_public(a)
+
+    # 1) 修改 URL
+    if payload.url is not None:
+        new_url = payload.url.strip()
+        if not new_url.startswith(("http://", "https://")):
+            raise HTTPException(400, "请填写 http(s):// 开头的发布链接")
+        old_url = (x.url or "").strip()
+        if new_url != old_url:
+            x.url = new_url
+            # URL 变了，旧的检测结果不再可信
+            x.status = "pending"
+            x.brand_mention = 0
+            x.check_count = 0
+            x.last_checked_at = None
+            x.last_message = "链接已修改，待重新检测"
+            # 文章主发布链接如果就是这条旧链接，同步更新
+            if a and (a.publish_url or "").strip().rstrip("/") == old_url.rstrip("/"):
+                a.publish_url = new_url
+                a.updated_at = now_cn()
+            _audit(db, "修改追踪链接 URL", "article", x.article_id,
+                   {"link_id": x.id, "old": old_url, "new": new_url})
+
+    # 2) 修改平台名
+    if payload.platform_name is not None:
+        old = (x.platform_name or "").strip()
+        name = (payload.platform_name or "").strip()[:64] or "其他平台"
+        if name != old:
+            x.platform_name = name
+            if a:
+                platforms = [str(p).strip() for p in (a.published_platforms or [])
+                             if str(p).strip()]
+                still_used = db.query(m.ArticleLink.id).filter(
+                    m.ArticleLink.article_id == a.id,
+                    m.ArticleLink.id != x.id,
+                    m.ArticleLink.platform_name == old,
+                ).first() is not None
+                if old and not still_used:
+                    platforms = [name if p == old else p for p in platforms]
+                if name not in platforms:
+                    platforms.append(name)
+                a.published_platforms = list(dict.fromkeys(platforms))
+                a.updated_at = now_cn()
+            _audit(db, "修改追踪链接平台名", "article", x.article_id,
+                   {"link_id": x.id, "url": x.url, "old": old, "new": name})
+
+    if payload.url is not None or payload.platform_name is not None:
         db.commit()
     d = row(x)
     d["brand_mention"] = bool(x.brand_mention)
@@ -979,10 +1018,17 @@ def article_link_delete(link_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "link not found")
     a = db.get(m.Article, x.article_id)
     _audit(db, "删除追踪链接", "article", x.article_id, {"url": x.url})
+    # 同一平台可能有多条链接：还有别的链接在用这个平台名时，不能从文章平台列表里删掉
+    same_platform_left = db.query(m.ArticleLink.id).filter(
+        m.ArticleLink.article_id == x.article_id,
+        m.ArticleLink.id != x.id,
+        m.ArticleLink.platform_name == x.platform_name,
+    ).first() is not None
     db.delete(x)
     if a:
-        platforms = [p for p in (a.published_platforms or []) if p != x.platform_name]
-        a.published_platforms = platforms
+        if not same_platform_left:
+            platforms = [p for p in (a.published_platforms or []) if p != x.platform_name]
+            a.published_platforms = platforms
         # 删光后回滚：清空主发布链接、状态从「已追踪」退回「发布中」
         rest = db.query(m.ArticleLink).filter(m.ArticleLink.article_id == a.id).count()
         if rest == 0:
@@ -1184,6 +1230,8 @@ class ArticleStateUpdate(BaseModel):
     publish_url: Optional[str] = None
     publish_platform: Optional[str] = None  # 发布平台：code（weixin/toutiao/...）或自定义平台名；"" = 清空
     summary: Optional[str] = None
+    video_script: Optional[str] = None  # 视频脚本（长文本，MCP 也可读写）
+    image_urls: Optional[list] = None   # 缩略图/封面 URL 列表（可多张）
     keywords: Optional[list] = None
     keyword_tags: Optional[list] = None
     query_id: Optional[str] = None  # "" = 取消关联
@@ -1442,7 +1490,13 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
     if payload.publish_platform is not None:
         # 与导入已发布同口径：code 翻译成中文标签存 published_platforms；空串 = 清空
         label = _platform_label(payload.publish_platform.strip())
-        a.published_platforms = [label] if label else []
+        existing = [str(p).strip() for p in (a.published_platforms or []) if str(p).strip()]
+        if label and label in existing:
+            # 该平台已在列表里（多平台通常来自关联链接）：保留其余平台，
+            # 避免在详情里保存其他字段时把「抖音」等平台覆盖掉。"" 仍然表示清空。
+            pass
+        else:
+            a.published_platforms = [label] if label else []
         changed["publish_platform"] = label or "（已清空）"
         # 手动填写的平台名同步到同 URL 的「其他平台」追踪链接，避免列表里
         # 同一发布链接被算成「凤凰科技网」+「其他平台」两个平台。
@@ -1465,6 +1519,12 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
     if payload.summary is not None:
         a.summary = payload.summary[:500]
         changed["summary"] = a.summary
+    if payload.video_script is not None:
+        a.video_script = payload.video_script[:_MAX_CONTENT_CHARS]
+        changed["video_script"] = len(a.video_script or "")
+    if payload.image_urls is not None:
+        a.image_urls = normalize_image_urls(payload.image_urls)
+        changed["image_urls"] = len(a.image_urls)
     if payload.keywords is not None:
         a.keywords = _normalize_article_text_list(payload.keywords)
         changed["keywords"] = a.keywords
@@ -2193,7 +2253,8 @@ def _auto_share_thumb(rec) -> tuple[str, str]:
     if info["status"] == "default_rejected":
         out = _SHOT_DIR / f"{rec.id}.png"
         try:
-            if _capture_share_screenshot(rec.share_url.strip(), out):
+            if _capture_share_screenshot(rec.share_url.strip(), out,
+                                         platform_code=rec.platform_code or ""):
                 return (f"{_SHOT_URL_PREFIX}{rec.id}/share-shot.png", "screenshot")
         except Exception:  # noqa: BLE001 截图失败保持空缩略图
             pass
@@ -2425,11 +2486,13 @@ from ..share_shot import SHOT_DIR as _SHOT_DIR  # /app/backend/data/share_shots�
 from ..share_shot import SHOT_URL_PREFIX as _SHOT_URL_PREFIX
 
 
-def _capture_share_screenshot(url: str, out_path: Path) -> bool:
+def _capture_share_screenshot(url: str, out_path: Path,
+                              platform_code: str = "") -> bool:
     """委托公共截图服务（backend/app/share_shot.py）：tmp + 原子替换 + 正文有效性判定。
-    保持原签名：成功返回 True；失败时目标文件保持原状（不破坏已有好图）。"""
+    成功返回 True；失败时目标文件保持原状（不破坏已有好图）。
+    platform_code 用于百度AI+ 等平台按卡片区域裁剪。"""
     from ..share_shot import capture as _ss_capture
-    return _ss_capture(url, out_path)["ok"]
+    return _ss_capture(url, out_path, platform_code=platform_code)["ok"]
 
 
 @router.post("/records/{answer_id}/share-shot")
@@ -2441,7 +2504,8 @@ def capture_share_shot(answer_id: str, db: Session = Depends(get_db)):
     if not (rec.share_url or "").strip():
         raise HTTPException(400, "该记录没有分享链接")
     out = _SHOT_DIR / f"{answer_id}.png"
-    if not _capture_share_screenshot(rec.share_url.strip(), out):
+    if not _capture_share_screenshot(rec.share_url.strip(), out,
+                                     platform_code=rec.platform_code or ""):
         raise HTTPException(502, "截图失败：分享页打开超时、被拦截或已失效（可改用「手动填图」）")
     _set_share_thumb(
         rec, f"{_SHOT_URL_PREFIX}{answer_id}/share-shot.png", "screenshot",
@@ -5236,6 +5300,50 @@ DATA_DIR = os.getenv("GEO_DATA_DIR") or os.path.abspath(
 STATES_DIR = os.path.join(DATA_DIR, "states")
 PROFILES_DIR = os.path.join(DATA_DIR, "profiles")
 SHOTS_DIR = os.path.join(DATA_DIR, "shots")
+ARTICLE_UPLOADS_DIR = os.path.join(DATA_DIR, "uploads", "articles")
+
+
+@router.post("/uploads/image")
+async def upload_article_image(
+    file: UploadFile = File(...),
+    brand_id: str = Form(""),
+):
+    """上传文章正文/缩略图图片：校验后压缩为 WebP，存到 data/uploads/articles。"""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "图片为空")
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(400, "图片超过 10MB 上限")
+    try:
+        from PIL import Image, ImageOps
+
+        im = Image.open(io.BytesIO(raw))
+        im.load()
+        if (im.format or "").upper() not in ("JPEG", "PNG", "WEBP", "GIF", "BMP"):
+            raise ValueError("unsupported image format")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(400, "不是有效的图片文件（支持 JPG/PNG/WebP/GIF/BMP）")
+    im = ImageOps.exif_transpose(im)
+    im.thumbnail((2000, 2000), Image.LANCZOS)
+    im = im.convert("RGBA") if im.mode in ("RGBA", "LA", "P") else im.convert("RGB")
+    buf = io.BytesIO()
+    im.save(buf, "WEBP", quality=85, method=6)
+    data = buf.getvalue()
+    brand = re.sub(r"[^A-Za-z0-9_-]", "", brand_id or "")[:32] or "common"
+    sub = now_cn().strftime("%Y%m")
+    folder = os.path.join(ARTICLE_UPLOADS_DIR, brand, sub)
+    os.makedirs(folder, exist_ok=True)
+    name = f"{uuid.uuid4().hex}.webp"
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(data)
+    return {
+        "url": f"/api/uploads/articles/{brand}/{sub}/{name}",
+        "width": im.width,
+        "height": im.height,
+        "size": len(data),
+    }
 
 
 def _platform_config(db: Session, brand_id: str, platform: str) -> m.BrandPlatformConfig:

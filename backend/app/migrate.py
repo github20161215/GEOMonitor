@@ -52,6 +52,7 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("articles", "origin", "VARCHAR(20) DEFAULT 'local'"),
     ("articles", "article_type", "VARCHAR(20) DEFAULT 'normal'"),
     ("articles", "summary", "VARCHAR(500) DEFAULT ''"),
+    ("articles", "video_script", "MEDIUMTEXT NULL"),
     ("articles", "publish_url", "VARCHAR(1000) DEFAULT ''"),
     ("articles", "generate_error", "VARCHAR(500) DEFAULT ''"),
     ("articles", "profile_id", "VARCHAR(32) DEFAULT ''"),

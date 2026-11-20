@@ -137,6 +137,9 @@ PLATFORM_SELECTORS = {
         "stable_secs": 6,
         "min_answer_chars": 200,
         "answer_start_timeout": 180,
+        # 冷启动 / 无 Chrome 回退 Edge/Chromium 时豆包首屏可能较慢
+        "ready_timeout": 35,
+        "ready_timeout_cold": 45,
         # 实测（2026-11-06）：www.doubao.com/chat/completion 返回 text/event-stream，
         # 正文分散在 CHUNK_DELTA 与 STREAM_CHUNK 的 text_block 里，流结束即生成结束。
         "stream_urls": ["/chat/completion"],

@@ -260,6 +260,9 @@ PLATFORM_SELECTORS = {
         "stable_secs": 6,
         "min_answer_chars": 200,
         "answer_start_timeout": 180,
+        # 冷启动 / 无 Chrome 回退 Edge/Chromium 时豆包首屏可能较慢，20 秒不够
+        "ready_timeout": 35,
+        "ready_timeout_cold": 45,
         # 桌面端网络层完成判定（2026-11-06 实测 www.doubao.com/chat/completion）
         "stream_urls": ["/chat/completion"],
         "stream_parser": "doubao",

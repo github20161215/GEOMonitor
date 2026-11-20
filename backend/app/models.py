@@ -455,12 +455,13 @@ class Article(Base):
     brand_id = Column(String(32), ForeignKey("brands.id"), index=True)
     title = Column(String(500), nullable=False)
     content = Column(MEDIUMTEXT().with_variant(Text, "sqlite"), default="")
+    video_script = Column(MEDIUMTEXT().with_variant(Text, "sqlite"), default="")  # 视频脚本（拍摄/剪辑参考，MCP 可读写）
     tags = Column(JSON, default=list)
     keywords = Column(JSON, default=list)
     keyword_tags = Column(JSON, default=list)
     status = Column(Integer, default=1)
     # 新状态体系（对齐内容管理页 Tab；与旧 status 互不影响）
-    article_state = Column(String(32), default="draft")  # draft 待发布/generating 生成中/publishing 发布中/adjusted 已调整/failed 生成失败/published 已发布
+    article_state = Column(String(32), default="draft")  # draft 待发布/pending_review 待审核/generating 生成中/publishing 发布中/reviewing 审核中/adjusted 已调整/failed 生成失败/published 已发布
     origin = Column(String(20), default="local")         # ai=AI生成 / local=本地导入 / published=已发布导入
     article_type = Column(String(20), default="normal")  # normal 常规 / promo 宣传文章
     summary = Column(String(500), default="")            # 摘要

@@ -1,6 +1,7 @@
+import os
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -80,6 +81,24 @@ if FRONTEND_DIR.exists():
 ORIGINAL_DIR = FRONTEND_DIR / "original"
 if ORIGINAL_DIR.exists():
     app.mount("/original", SafeStaticFiles(directory=str(ORIGINAL_DIR), html=True), name="original")
+
+# 文章图片上传目录：data/uploads（容器内已持久化挂载）。URL 走 /api/uploads/...，
+# 这样两台服务器的 nginx 都能沿用现有 /api/ 反代，不需要额外加 location。
+UPLOADS_DIR = (
+    Path(os.getenv("GEO_DATA_DIR") or (Path(__file__).resolve().parent.parent / "data"))
+    / "uploads"
+).resolve()
+
+
+@app.get("/api/uploads/{path:path}")
+def serve_upload(path: str):
+    target = (UPLOADS_DIR / path).resolve()
+    if not target.is_relative_to(UPLOADS_DIR) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(
+        target,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 @app.on_event("startup")

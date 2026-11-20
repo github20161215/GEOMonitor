@@ -1341,6 +1341,7 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
     new_ids: list[tuple[str, str]] = []
     successes: set[str] = set(already)
     failures: list[tuple[str, str, str]] = []
+    not_applicable: set[str] = set()
     reported_statuses: dict[str, dict] = {}
     for pr in payload.platforms:
         code = (pr.platform or "").strip()
@@ -1350,6 +1351,17 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
         if code in already or (pr.status == "skipped" and "已有成功回答" in (pr.error or "")):
             successes.add(code)
             reported_statuses[code] = {"status": "success", "error": ""}
+            continue
+        # 百度AI+ 没有 AI 总结是“该 query 无此平台回答”，不是采集失败：
+        # 记为 not_applicable，不阻塞批次完成（仍保留平台结果为跳过供后台查看）。
+        if (code == "baidu_ai" and pr.status not in ("success", "skipped")
+                and any(k in (pr.error or "")
+                        for k in ("未取得百度AI+总结", "未出现 AI 总结"))):
+            not_applicable.add(code)
+            reported_statuses[code] = {
+                "status": "skipped",
+                "error": "该 query 无百度AI+总结（页面未出现 AI 卡片，不阻塞批次）",
+            }
             continue
         text = (pr.answer_text or "").strip()[:100_000]
         if pr.status == "success" and text:
@@ -1413,11 +1425,14 @@ def desktop_result(token: str, payload: DesktopPromptResult, db: Session = Depen
         allowed=allowed,
         successes=successes,
         failures=failures,
+        not_applicable=not_applicable,
     )
     line = (
         f"[{now_cn().strftime('%H:%M:%S')}] 提问 {payload.prompt_id[-8:]}："
         f"{prompt_status}（成功平台 {len(successes)} 个"
-        + (f"，失败 {len(failures)} 个" if failures else "") + "）"
+        + (f"，失败 {len(failures)} 个" if failures else "")
+        + (f"，无AI总结 {len(not_applicable)} 个" if not_applicable else "")
+        + "）"
     )
     batch.log = (batch.log or [])[-200:] + [line]
 
