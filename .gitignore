@@ -83,7 +83,6 @@ _patch_srv_perm.py
 build_*.py
 verify_*.py
 
-# Production-only branch excludes project readme and AI skill package
-README.md
+# Production-only branch excludes AI skill package and MCP server source
 skills/
 mcp_server/
