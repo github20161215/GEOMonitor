@@ -42,8 +42,8 @@ __pycache__/
 node_modules/
 
 # Backups and temporary recovery copies
-*.bak
-*.bak-*
+*.bak*
+*~owner
 _recovery/
 Ai-answerbit-from-server/
 RESTORE_NOTE_*
@@ -52,6 +52,9 @@ _sync_server_*/
 _*.db
 *.db-journal
 *.db-wal
+
+# 本地调试/状态快照（含真实采集分享 token，禁止入库）
+/*.json
 
 # Local screenshots and imported snapshots
 _shot/
