@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """geo.zs-sy.com 远程部署助手（凭据从中心信息目录读取，不写死在仓库里）。
 
-前置：`E:/centerInfo/geo.zs-sy.com/`（或 `CENTERINFO_DIR` 指定的目录）里放着
-`*_ed25519` 私钥和 `*_password.txt`（私钥口令）。
+前置：`E:/centerInfo/<服务器>/`（或 `CENTERINFO_DIR` 指定的目录）里放着
+`*_ed25519` 私钥和 `*_password.txt`（私钥口令）。默认主机为 `geo.zs-sy.com`，
+凭据目录默认按主机名命名；如目录名与主机名不一致，用 `CENTERINFO_DIR` 指定。
 
 用法：
   python scripts/deploy_geo.py exec  "df -h /"

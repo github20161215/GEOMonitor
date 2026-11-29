@@ -219,7 +219,7 @@ python backend/scripts/test_host_agent_ime_and_direct.py
 
 ### 本次生产发布记录（2026-11-17，两台服务器）
 
-**12:10 · geo.zs-sy.com（geo.zs-sy.com）**
+**12:10 · geo.zs-sy.com**
 
 - 数据库备份：`/geomonitor/backup_multi_device_20261117.sql`（289K，farm_devices/farm_enrollment_codes/farm_jobs/collect_share_batches）
 - EXE 备份：`/geomonitor/data/downloads/AnswerBitCollector-0.1.46.exe`（102,750,963 字节）
@@ -229,7 +229,7 @@ python backend/scripts/test_host_agent_ime_and_direct.py
 - 验证：`/api/health` 200、`/admin/` 200、下载信息 `version=0.1.47 size=102757642`，容器日志无 error/traceback
 - Git Bash 上传注意：`deploy_geo.py put` 必须加 `MSYS_NO_PATHCONV=1`，否则 `/geomonitor/...` 会被改写成 Windows 路径导致 ENOENT
 
-**12:38 · geo.zs-kjhn.cn（119.29.191.227，/geosys）**
+**12:38 · geo.zs-kjhn.cn（/geosys）**
 
 - 数据库备份：`/geosys/backups/multi_device_20261117.sql`（36K）
 - EXE 备份：`/geosys/data/downloads/AnswerBitCollector.exe.bak.20261117-multi`（旧 0.1.45）
@@ -237,7 +237,7 @@ python backend/scripts/test_host_agent_ime_and_direct.py
 - 定向部署 7 项：6 个后端/管理端文件 + EXE；镜像 `geosys-api:latest` 重建成功
 - 启动迁移：`schema upgrade: 4 条语句`；slot_id 列和索引已确认
 - 验证：health 200；download-info `version=0.1.47`；分享页仍有「桌面助手一键启动」、无「生成绑定二维码」
-- 部署方式：`MSYS_NO_PATHCONV=1 GEO_HOST=119.29.191.227 GEO_REMOTE_ROOT=/geosys CENTERINFO_DIR=G:/centerInfo/119.29.191.227 GEO_VERIFY_BASE=https://geo.zs-kjhn.cn GEO_COLLECT_PATH=/app/collect.html python scripts/deploy_android_mode.py --apply --force --stamp 20261117-multi`
+- 部署方式：`MSYS_NO_PATHCONV=1 GEO_HOST=geo.zs-kjhn.cn GEO_REMOTE_ROOT=/geosys CENTERINFO_DIR=<凭据目录> GEO_VERIFY_BASE=https://geo.zs-kjhn.cn GEO_COLLECT_PATH=/app/collect.html python scripts/deploy_android_mode.py --apply --force --stamp 20261117-multi`
 - 远程文件与本地 HEAD 已逐文件核对：227 生产文件除版本号外与 HEAD 一致，未覆盖任何 227 独有改动
 
 **15:30 · 0.1.50 LIVE（输入法自动化 + 发送校验 + 直接回传过滤）**

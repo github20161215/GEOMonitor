@@ -169,7 +169,7 @@ MySQL，共 53 张表（定义见 `backend/app/models.py`，DDL 见 `backend/sql
 
 ## 部署
 
-生产环境为 `geo.zs-sy.com`（geo.zs-sy.com），服务器目录 `/geomonitor`，Docker Compose + Nginx。
+生产环境为 `geo.zs-sy.com`，服务器目录 `/geomonitor`，Docker Compose + Nginx。
 
 ```bash
 python scripts/deploy_geo.py deploy --dry-run   # 预检：查看哪些文件不一致
@@ -180,7 +180,7 @@ python scripts/deploy_geo.py put <本地> <远端>    # 上传单个文件
 python scripts/deploy_geo.py putdir <本地> <远端> # 上传目录
 ```
 
-凭据从 `E:/centerInfo/geo.zs-sy.com/` 读取（私钥 + 口令），不写入仓库。部署细节见 `deploy/README.md`。
+凭据从 `E:/centerInfo/` 下对应服务器的目录读取（私钥 + 口令），不写入仓库。部署细节见 `deploy/README.md`。
 
 ## 测试
 
