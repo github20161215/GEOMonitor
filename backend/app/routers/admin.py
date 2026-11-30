@@ -29,7 +29,9 @@ from app.timeutil import now_cn
 from html.parser import HTMLParser
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import (
+    APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile,
+)
 from pydantic import BaseModel
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -42,11 +44,15 @@ from ..collect_rules import COLLECT_RULES
 from .. import vs_standard as vs
 from ..batch_lifecycle import release_previous_day_ai_batches
 from ..browser_runtime import chromium_sandbox_enabled, server_browser_status
-from ..platforms import BUILTIN_AI_PLATFORM_CODES, BUILTIN_AI_PLATFORM_SET
+from ..platforms import (
+    BUILTIN_AI_PLATFORM_CODES, BUILTIN_AI_PLATFORM_SET, default_chat_url,
+)
 from ..article_utils import normalize_image_urls
 from ..database import get_db, SessionLocal
 from ..recompute import run as recompute_run
-from .auth_admin import TOKENS, guard, get_current_admin, super_guard
+from .auth_admin import (
+    TOKENS, admin_can_access_brand, guard, get_current_admin, super_guard,
+)
 from fastapi.responses import FileResponse, HTMLResponse
 from pathlib import Path
 
@@ -68,7 +74,22 @@ def _prompt_out(obj):
     return data
 
 
+def _assert_brand_access(brand_id: str) -> None:
+    """后台管理员品牌范围校验（无登录上下文 / 超管 / 未限制则放行）。"""
+    admin = get_current_admin()
+    if admin and not admin_can_access_brand(admin, brand_id):
+        raise HTTPException(403, "当前管理员无权访问该品牌")
+
+
+def _require_brand_scope(brand_id: str | None) -> None:
+    """受限管理员调用“不带品牌 = 全品牌”的接口时必须显式指定品牌。"""
+    admin = get_current_admin()
+    if admin and not admin.is_super and not (brand_id or "").strip():
+        raise HTTPException(403, "当前管理员必须指定品牌")
+
+
 def _brand_or_404(db: Session, brand_id: str) -> m.Brand:
+    _assert_brand_access(brand_id)
     brand = db.get(m.Brand, brand_id)
     if not brand or brand.deleted_at is not None:
         raise HTTPException(404, "brand not found")
@@ -276,6 +297,7 @@ def update_prompt(prompt_id: str, payload: PromptUpdate, db: Session = Depends(g
     p = db.get(m.Prompt, prompt_id)
     if not p:
         raise HTTPException(404, "prompt not found")
+    _assert_brand_access(p.brand_id or "")
     changed = {}
     if payload.query_str is not None and payload.query_str.strip():
         p.query_str = payload.query_str.strip()
@@ -332,6 +354,7 @@ def prompt_deletion_impact(prompt_id: str, db: Session = Depends(get_db)):
     p = db.get(m.Prompt, prompt_id)
     if not p:
         raise HTTPException(404, "prompt not found")
+    _assert_brand_access(p.brand_id or "")
     answers = db.query(m.AnswerRecord).filter(m.AnswerRecord.prompt_id == prompt_id).all()
     aids = [a.id for a in answers]
     cites: list[str] = []
@@ -353,6 +376,7 @@ def delete_prompt(prompt_id: str, db: Session = Depends(get_db)):
     p = db.get(m.Prompt, prompt_id)
     if not p:
         raise HTTPException(404, "prompt not found")
+    _assert_brand_access(p.brand_id or "")
     # 物理删除：连带清理采集记录 / 提及 / 引用 / 标签关联，避免指标被残留数据稀释
     aids = [a.id for a in db.query(m.AnswerRecord).filter(m.AnswerRecord.prompt_id == prompt_id).all()]
     n_t = db.query(m.PromptTagRel).filter(m.PromptTagRel.prompt_id == prompt_id).delete(synchronize_session=False)
@@ -447,6 +471,7 @@ def delete_competitor(competitor_id: str, db: Session = Depends(get_db)):
     c = db.get(m.Competitor, competitor_id)
     if not c:
         raise HTTPException(404, "competitor not found")
+    _assert_brand_access(c.brand_id or "")
     _audit(db, "删除竞品", "competitor", competitor_id, {"name": c.name})
     db.delete(c)
     db.commit()
@@ -462,6 +487,7 @@ def delete_article(article_id: str, db: Session = Depends(get_db)):
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    _assert_brand_access(a.brand_id or "")
     _assert_owner_or_public(a)
     db.query(m.ArticlePrompt).filter(m.ArticlePrompt.article_id == article_id).delete()
     db.query(m.ArticleTag).filter(m.ArticleTag.article_id == article_id).delete()
@@ -542,6 +568,7 @@ def move_material(material_id: str, payload: MaterialMoveBody, db: Session = Dep
     x = db.get(m.Material, material_id)
     if not x:
         raise HTTPException(404, "material not found")
+    _assert_brand_access(x.brand_id or "")
     if x.is_dir == 1 and payload.folder_id == material_id:
         raise HTTPException(400, "不能移动到自身")
     target = _validate_folder(db, x.brand_id, payload.folder_id)
@@ -588,6 +615,7 @@ def delete_material(material_id: str, db: Session = Depends(get_db)):
     x = db.get(m.Material, material_id)
     if not x:
         raise HTTPException(404, "material not found")
+    _assert_brand_access(x.brand_id or "")
     if x.is_dir == 1:
         n_child = db.query(m.Material).filter(m.Material.parent_id == material_id).count()
         if n_child:
@@ -721,6 +749,7 @@ def get_style_profile(profile_id: str, db: Session = Depends(get_db)):
     x = db.get(m.StyleProfile, profile_id)
     if not x:
         raise HTTPException(404, "style profile not found")
+    _assert_brand_access(x.brand_id or "")
     _assert_sp_viewable(x)
     d = row(x)
     d["used_count"] = 0
@@ -732,6 +761,7 @@ def update_style_profile(profile_id: str, payload: StyleProfileUpdate, db: Sessi
     x = db.get(m.StyleProfile, profile_id)
     if not x:
         raise HTTPException(404, "style profile not found")
+    _assert_brand_access(x.brand_id or "")
     _assert_sp_owner_only(x, "修改")
     data = payload.model_dump(exclude_unset=True)
     if "name" in data:
@@ -769,6 +799,7 @@ def delete_style_profile(profile_id: str, db: Session = Depends(get_db)):
     x = db.get(m.StyleProfile, profile_id)
     if not x:
         raise HTTPException(404, "style profile not found")
+    _assert_brand_access(x.brand_id or "")
     _assert_sp_owner_only(x, "删除")
     _audit(db, "删除风格画像", "style_profile", profile_id, {"name": x.name})
     db.delete(x)
@@ -779,7 +810,7 @@ def delete_style_profile(profile_id: str, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 # 内容管理三入口：导入本地 / 导入已发布 / AI 生成（LLM 走 OpenAI 兼容协议）
 # --------------------------------------------------------------------------
-ARTICLE_STATES = ("draft", "pending_review", "generating", "publishing", "reviewing", "tracked", "adjusted", "failed", "published", "deprecated")
+ARTICLE_STATES = ("draft", "pending_review", "generating", "publishing", "reviewing", "tracked", "published", "deprecated")
 
 # 发布平台识别：按 URL 域名推断（关联链接时自动落到对应平台）；清单共享于 app/platforms.py
 from app.platforms import LINK_PLATFORMS, platform_label as _platform_label, platform_sort_key
@@ -887,6 +918,7 @@ def article_link_list(article_id: str, db: Session = Depends(get_db)):
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    _assert_brand_access(a.brand_id or "")
     return {"list": _link_rows(db, article_id)}
 
 
@@ -895,6 +927,7 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    _assert_brand_access(a.brand_id or "")
     url = (payload.url or "").strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(400, "请填写 http(s):// 开头的发布链接")
@@ -925,10 +958,7 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
     )
     db.add(link)
     changed = {"platform": name}
-    # 登记第一条发布链接即视为「已追踪」；主发布链接为空时同步回填
-    if a.article_state in ("draft", "publishing"):
-        a.article_state = "tracked"
-        changed["article_state"] = "tracked"
+    # 登记链接不自动改文章状态（状态由用户手动设置）；主发布链接为空时同步回填
     if not (a.publish_url or "").strip():
         a.publish_url = url
         changed["publish_url"] = url
@@ -937,7 +967,7 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
         platforms.append(name)
         a.published_platforms = platforms
     a.updated_at = now_cn()
-    _audit(db, "关联文章链接（开始追踪）", "article", a.id, {"title": a.title, "url": url, "platform": name})
+    _audit(db, "关联文章链接", "article", a.id, {"title": a.title, "url": url, "platform": name})
     db.commit()
     return {"link": row(link), "article_state": a.article_state, "platforms": a.published_platforms}
 
@@ -953,6 +983,7 @@ def article_link_update(link_id: str, payload: ArticleLinkUpdate,
     x = db.get(m.ArticleLink, link_id)
     if not x:
         raise HTTPException(404, "link not found")
+    _assert_brand_access(x.brand_id or "")
     a = db.get(m.Article, x.article_id)
     if a:
         _assert_owner_or_public(a)
@@ -1016,6 +1047,7 @@ def article_link_delete(link_id: str, db: Session = Depends(get_db)):
     x = db.get(m.ArticleLink, link_id)
     if not x:
         raise HTTPException(404, "link not found")
+    _assert_brand_access(x.brand_id or "")
     a = db.get(m.Article, x.article_id)
     _audit(db, "删除追踪链接", "article", x.article_id, {"url": x.url})
     # 同一平台可能有多条链接：还有别的链接在用这个平台名时，不能从文章平台列表里删掉
@@ -1044,6 +1076,7 @@ def article_link_check(link_id: str, db: Session = Depends(get_db)):
     x = db.get(m.ArticleLink, link_id)
     if not x:
         raise HTTPException(404, "link not found")
+    _assert_brand_access(x.brand_id or "")
     brand = db.get(m.Brand, x.brand_id)
     result = _check_link_url(x.url, brand.brand_name if brand else "")
     x.status = result["status"]
@@ -1061,6 +1094,10 @@ def article_link_check(link_id: str, db: Session = Depends(get_db)):
 @router.post("/articles/{article_id}/links/check-all")
 def article_links_check_all(article_id: str, db: Session = Depends(get_db)):
     """批量检测一篇文章的全部追踪链接（= 卡片上的「已发布平台」监控刷新）。"""
+    a = db.get(m.Article, article_id)
+    if not a:
+        raise HTTPException(404, "article not found")
+    _assert_brand_access(a.brand_id or "")
     links = db.query(m.ArticleLink).filter(m.ArticleLink.article_id == article_id).all()
     brand = None
     results = []
@@ -1093,6 +1130,7 @@ def article_link_citations(link_id: str, limit: int = 200,
     x = db.get(m.ArticleLink, link_id)
     if not x:
         raise HTTPException(404, "link not found")
+    _assert_brand_access(x.brand_id or "")
     article = db.get(m.Article, x.article_id)
     if article:
         _assert_owner_or_public(article, "查看")
@@ -1182,7 +1220,6 @@ class ArticleImportLocal(BaseModel):
     tags: list = []
     keywords: list = []
     keyword_tags: list = []
-    article_type: str = "normal"   # normal / promo 宣传文章
     query_id: str = ""             # 关联提问（可选）
 
 
@@ -1197,7 +1234,6 @@ class ArticleImportPublished(BaseModel):
     tags: list = []
     keywords: list = []
     keyword_tags: list = []
-    article_type: str = "normal"
     query_id: str = ""             # 关联提问（可选）
 
 
@@ -1225,7 +1261,6 @@ def _normalize_article_text_list(value, max_items: int = 100,
 class ArticleStateUpdate(BaseModel):
     title: Optional[str] = None  # 文章标题（内容管理详情页可改；空串拒绝）
     article_state: Optional[str] = None
-    article_type: Optional[str] = None
     origin: Optional[str] = None  # 来源：ai=AI 生成 / local=本地导入 / published=外部发布
     publish_url: Optional[str] = None
     publish_platform: Optional[str] = None  # 发布平台：code（weixin/toutiao/...）或自定义平台名；"" = 清空
@@ -1235,6 +1270,7 @@ class ArticleStateUpdate(BaseModel):
     keywords: Optional[list] = None
     keyword_tags: Optional[list] = None
     query_id: Optional[str] = None  # "" = 取消关联
+    site_synced: Optional[int] = None  # 官网同步状态：0=未同步 / 1=已同步（内容管理手动标记）
 
 
 def _validate_query_id(db: Session, brand_id: str, query_id: str, required: bool = False) -> str:
@@ -1337,12 +1373,12 @@ def query_options(brand_id: str, db: Session = Depends(get_db)):
 def import_article_local(payload: ArticleImportLocal, db: Session = Depends(get_db)):
     if not payload.title.strip():
         raise HTTPException(400, "文章标题不能为空")
+    _brand_or_404(db, payload.brand_id)
     a = _new_article(
         db, payload.brand_id, payload.title,
         content=payload.content, summary=payload.summary[:500],
         tags=payload.tags or [], keywords=_normalize_article_text_list(payload.keywords),
         keyword_tags=_normalize_article_text_list(payload.keyword_tags),
-        article_type=payload.article_type if payload.article_type in ("normal", "promo") else "normal",
         article_state="draft", origin="local",
         query_id=_validate_query_id(db, payload.brand_id, payload.query_id, required=True),
     )
@@ -1376,7 +1412,7 @@ async def import_article_files(
         a = _new_article(
             db, brand_id, title[:300],
             content=content[:_MAX_CONTENT_CHARS], summary=content[:120],
-            tags=[], article_type="normal", article_state="draft", origin="local", query_id=qid,
+            tags=[], article_state="draft", origin="local", query_id=qid,
         )
         _audit(db, "上传导入文章", "article", a.id, {"title": title, "chars": len(content), "file": name})
         created.append({"id": a.id, "title": title, "chars": len(content)})
@@ -1395,6 +1431,8 @@ def article_fetch_url(payload: ArticleFetchUrl, db: Session = Depends(get_db)):
     url = (payload.url or "").strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(400, "请填写 http(s):// 开头的链接")
+    if payload.brand_id:
+        _brand_or_404(db, payload.brand_id)
     brand = db.get(m.Brand, payload.brand_id) if payload.brand_id else None
     code, name = _detect_platform(url, brand)
     headers = {
@@ -1437,12 +1475,12 @@ def import_article_published(payload: ArticleImportPublished, db: Session = Depe
             published_at = datetime.fromisoformat(payload.published_at)
         except ValueError:
             pass
+    _brand_or_404(db, payload.brand_id)
     a = _new_article(
         db, payload.brand_id, payload.title,
         content=payload.content, summary=payload.summary[:500],
         tags=payload.tags or [], keywords=_normalize_article_text_list(payload.keywords),
         keyword_tags=_normalize_article_text_list(payload.keyword_tags),
-        article_type=payload.article_type if payload.article_type in ("normal", "promo") else "normal",
         article_state="published", origin="published",
         publish_url=payload.publish_url.strip(),
         # 存中文名（code 翻译 / 自定义平台名原样），卡片平台标签直接可用
@@ -1461,6 +1499,7 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    _assert_brand_access(a.brand_id or "")
     _assert_owner_or_public(a)
     changed = {}
     old_title = a.title
@@ -1476,9 +1515,6 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
             raise HTTPException(400, f"article_state 取值不合法：{payload.article_state}")
         a.article_state = payload.article_state
         changed["article_state"] = payload.article_state
-    if payload.article_type is not None and payload.article_type in ("normal", "promo"):
-        a.article_type = payload.article_type
-        changed["article_type"] = payload.article_type
     if payload.origin is not None:
         if payload.origin not in ("ai", "local", "published"):
             raise HTTPException(400, f"origin 取值不合法：{payload.origin}")
@@ -1534,6 +1570,11 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
     if payload.query_id is not None:
         a.query_id = _validate_query_id(db, a.brand_id, payload.query_id)
         changed["query_id"] = a.query_id or "（已取消关联）"
+    if payload.site_synced is not None:
+        if payload.site_synced not in (0, 1):
+            raise HTTPException(400, "site_synced 取值不合法（0=未同步 / 1=已同步）")
+        a.site_synced = payload.site_synced
+        changed["site_synced"] = "已同步官网" if payload.site_synced else "未同步官网"
     a.updated_at = now_cn()
     detail = {"title": a.title, "changed": list(changed.keys())}
     if "title" in changed:
@@ -2335,6 +2376,7 @@ def update_share_thumb(answer_id: str, payload: ShareThumbUpdate, db: Session = 
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     url = (payload.url or "").strip()
     if url:
         if not url.startswith(("http://", "https://")):
@@ -2379,6 +2421,7 @@ def update_record_prompt(answer_id: str, payload: RecordPromptUpdate,
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     prompt_id = (payload.prompt_id or "").strip()
     prompt = None
     if prompt_id:
@@ -2406,6 +2449,7 @@ def update_share_url(answer_id: str, payload: ShareUrlUpdate, db: Session = Depe
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     url = (payload.share_url or "").strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(400, "分享链接需以 http(s):// 开头")
@@ -2444,6 +2488,7 @@ def delete_answer_record(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     brand_id = rec.brand_id
     mention_n = db.query(m.AnswerMention).filter(
         m.AnswerMention.answer_id == answer_id).delete()
@@ -2501,6 +2546,7 @@ def capture_share_shot(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     if not (rec.share_url or "").strip():
         raise HTTPException(400, "该记录没有分享链接")
     out = _SHOT_DIR / f"{answer_id}.png"
@@ -2523,6 +2569,7 @@ def share_snapshot_image(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     from ..share_snapshot import snapshot_dir
     png = snapshot_dir(answer_id) / "page.png"
     if not png.is_file():
@@ -2542,6 +2589,7 @@ def share_shot_image(answer_id: str, request: Request, t: str = "", db: Session 
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec or (rec.share_thumb or "") != f"{_SHOT_URL_PREFIX}{answer_id}/share-shot.png":
         raise HTTPException(404, "screenshot not found")
+    _assert_brand_access(rec.brand_id or "")
     f = (_SHOT_DIR / f"{answer_id}.png").resolve()
     if f.parent != _SHOT_DIR.resolve() or not f.is_file():
         raise HTTPException(404, "screenshot file missing")
@@ -2558,11 +2606,40 @@ def share_snapshot_page(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     from ..share_snapshot import page_html
     page = page_html(answer_id, rec.query_str or "分享页")
     if page is None:
         raise HTTPException(404, "本地快照尚未生成")
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/records/statistics.xlsx")
+def records_statistics_xlsx(
+    brand_id: str,
+    prompt_id: str = "",
+    platform: str = "",
+    start: str = "",
+    end: str = "",
+    range_key: str = Query("", alias="range"),
+    db: Session = Depends(get_db),
+):
+    """回答记录「统计分析」Excel（按回答记录页当前筛选条件）。
+
+    四张表：当前筛选统计（提及率/排名/正面率/准确率/信源引用）、
+    前 2 期对比、负面情况要点、负面信源列表。
+    """
+    _brand_or_404(db, brand_id)
+    from ..records_stats import build_records_statistics
+
+    data = build_records_statistics(db, brand_id, prompt_id, platform,
+                                    start, end, range_key)
+    filename = f"records-statistics-{now_cn():%Y%m%d-%H%M%S}.xlsx"
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 class AnswerShotBody(BaseModel):
@@ -2793,6 +2870,7 @@ def fetch_share_content(answer_id: str, payload: FetchShareBody | None = None, d
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     url = (rec.share_url or "").strip()
     if not url:
         raise HTTPException(400, "该记录没有分享链接")
@@ -2817,6 +2895,7 @@ def capture_answer_shot(answer_id: str, payload: AnswerShotBody, db: Session = D
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     answer_html = (payload.html or "").strip()
     if not answer_html:
         raise HTTPException(400, "该记录没有回答正文")
@@ -3170,7 +3249,7 @@ class ArticleGenerateRequest(BaseModel):
 
 @router.post("/articles/generate")
 def generate_article(payload: ArticleGenerateRequest, db: Session = Depends(get_db)):
-    """AI 生成文章：先建 generating 占位文章，后台调 LLM，完成后回写 draft/failed。"""
+    """AI 生成文章：先建 generating 占位文章，后台调 LLM，完成后回写 draft。"""
     if ARTICLE_GEN_JOB.get("status") == "running":
         raise HTTPException(409, "已有文章生成任务在运行，请稍候")
     if not payload.topic.strip():
@@ -3209,6 +3288,7 @@ def generate_article(payload: ArticleGenerateRequest, db: Session = Depends(get_
 
 @router.get("/articles/generate/status")
 def generate_article_status() -> dict:
+    _assert_brand_access(ARTICLE_GEN_JOB.get("brand_id") or "")
     return ARTICLE_GEN_JOB
 
 
@@ -3315,6 +3395,7 @@ def score_article(article_id: str, force: int = 0, db: Session = Depends(get_db)
     a = db.get(m.Article, article_id)
     if not a:
         raise HTTPException(404, "article not found")
+    _assert_brand_access(a.brand_id or "")
     me = get_current_admin()
     if (a.quality_score or 0) > SCORE_LOCK_THRESHOLD and not (force and me and me.is_super):
         raise HTTPException(
@@ -3365,7 +3446,7 @@ def article_title_suggestions(payload: TitleSuggestRequest, db: Session = Depend
     brand_name = brand.brand_name if brand else "本品牌"
 
     system_lines = [
-        f"你是资深的 GEO 内容编辑，为品牌「{brand_name}」的待发布文章拟标题。",
+        f"你是资深的 GEO 内容编辑，为品牌「{brand_name}」的草稿文章拟标题。",
         "要求：每个标题 15~32 个字，含核心关键词，具体可信（有数字/口径/场景更佳），吸引点击但不标题党、不夸大；",
         "只输出标题本身：每行一个，共 3~5 个，不要编号、不要引号、不要任何解释。",
     ]
@@ -3474,7 +3555,7 @@ def _bg_article_generate() -> None:
                 _glog(f"已到最大修订轮次（3 稿），取最高分 {best_score} 分稿入库，建议人工润色后重评")
             final_chars = len(art.content)
         job.update(status="done", finished_at=now_cn().isoformat())
-        _glog(f"生成完成：正文 {final_chars} 字 · 最终评分 {best_score if best_score is not None else '未评'} 分（目标 {ARTICLE_TARGET_SCORE}+），已入库（状态=待发布）")
+        _glog(f"生成完成：正文 {final_chars} 字 · 最终评分 {best_score if best_score is not None else '未评'} 分（目标 {ARTICLE_TARGET_SCORE}+），已入库（状态=草稿）")
     except Exception as exc:  # noqa: BLE001
         err = f"{type(exc).__name__}: {exc}"
         _glog(f"生成失败：{err}")
@@ -3482,7 +3563,8 @@ def _bg_article_generate() -> None:
             with SessionLocal() as s:
                 art = s.get(m.Article, job["article_id"])
                 if art:
-                    art.article_state = "failed"
+                    # 「生成失败」状态已下线：失败的占位稿退回草稿，失败原因保留在 generate_error
+                    art.article_state = "draft"
                     art.generate_error = err[:500]
                     s.commit()
         except Exception:  # noqa: BLE001
@@ -3672,6 +3754,7 @@ def fetch_material_url(material_id: str, db: Session = Depends(get_db)):
     x = db.get(m.Material, material_id)
     if not x:
         raise HTTPException(404, "material not found")
+    _assert_brand_access(x.brand_id or "")
     u = (x.url or "").strip()
     if not u:
         raise HTTPException(400, "该素材没有登记网址，无法抓取")
@@ -3816,6 +3899,7 @@ def update_card(card_id: str, payload: CardUpdate, db: Session = Depends(get_db)
     c = db.get(m.ProductCard, card_id)
     if not c:
         raise HTTPException(404, "card not found")
+    _assert_brand_access(c.brand_id or "")
     changed = payload.model_dump(exclude_none=True)
     if "card_type" in changed and changed["card_type"] not in ("own", "competitor"):
         raise HTTPException(400, "card_type 仅支持 own/competitor")
@@ -3833,6 +3917,7 @@ def delete_card(card_id: str, db: Session = Depends(get_db)):
     c = db.get(m.ProductCard, card_id)
     if not c:
         raise HTTPException(404, "card not found")
+    _assert_brand_access(c.brand_id or "")
     brand_id = c.brand_id
     _audit(db, "删除商品卡", "product_card", card_id,
            {"product": c.product_name}, target_name=c.product_name)
@@ -3999,6 +4084,7 @@ def get_metric_def(def_id: str, db: Session = Depends(get_db)):
     x = db.get(m.MetricDef, def_id)
     if not x:
         raise HTTPException(404, "指标定义不存在")
+    _assert_brand_access(x.brand_id or "")
     if x.owner_admin_id not in (None, me.id) and not me.is_super:
         raise HTTPException(403, "只能查看自己的 AI 判定指标")
     return row(x)
@@ -4012,6 +4098,7 @@ def update_metric_def(def_id: str, payload: MetricDefUpdateIn, db: Session = Dep
     x = db.get(m.MetricDef, def_id)
     if not x:
         raise HTTPException(404, "指标定义不存在")
+    _assert_brand_access(x.brand_id or "")
     if x.owner_admin_id not in (None, me.id) and not me.is_super:
         raise HTTPException(403, "只能修改自己的 AI 判定指标")
     if x.owner_admin_id is None:
@@ -4047,6 +4134,7 @@ def delete_metric_def(def_id: str, db: Session = Depends(get_db)):
     x = db.get(m.MetricDef, def_id)
     if not x:
         raise HTTPException(404, "指标定义不存在")
+    _assert_brand_access(x.brand_id or "")
     if x.owner_admin_id not in (None, me.id) and not me.is_super:
         raise HTTPException(403, "只能删除自己的 AI 判定指标")
     _audit(db, "删除 AI 判定指标", "metric_def", x.id, {"name": x.name})
@@ -4236,6 +4324,7 @@ class BrandCreate(BaseModel):
 
 @router.post("/brands")
 def create_brand(payload: BrandCreate, db: Session = Depends(get_db)):
+    _require_super_only("新增品牌")
     name = payload.brand_name.strip()
     if not name:
         raise HTTPException(400, "品牌名称不能为空")
@@ -4370,6 +4459,9 @@ class CollectRequest(BaseModel):
 @router.post("/collector/run")
 def trigger_collection(payload: CollectRequest, db: Session = Depends(get_db)):
     """手动触发一轮采集。同步执行；量大时建议改为后台任务队列。"""
+    _require_brand_scope(payload.brand_id)
+    if payload.brand_id:
+        _assert_brand_access(payload.brand_id)
     try:
         stats = collector.run_collection(payload.platform, payload.brand_id, payload.limit)
     except SystemExit as e:
@@ -4676,6 +4768,8 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
     if missing:
         raise HTTPException(404, f"提问不存在：{','.join(missing[:3])}")
     brand_id = prompts_brand = _brand_of_prompts(ids)
+    if brand_id:
+        _assert_brand_access(brand_id)
     if payload.share_id:
         share = db.get(m.CollectShare, payload.share_id)
         if not share:
@@ -4772,7 +4866,9 @@ def run_prompt_collection(payload: PromptCollectRequest, db: Session = Depends(g
 
 @router.get("/collector/prompt/run/status")
 def prompt_run_status(brand_id: str = "", db: Session = Depends(get_db)) -> dict:
+    _assert_brand_access(PROMPT_RUN_JOB.get("brand_id") or "")
     if brand_id:
+        _assert_brand_access(brand_id)
         _hydrate_prompt_run_from_db(db, brand_id)
     return PROMPT_RUN_JOB
 
@@ -4780,6 +4876,7 @@ def prompt_run_status(brand_id: str = "", db: Session = Depends(get_db)) -> dict
 @router.post("/collector/prompt/run/stop")
 def stop_prompt_run() -> dict:
     """手动停止正在运行的批量/单条采集：协作式中止，当前这条采完后停止。"""
+    _assert_brand_access(PROMPT_RUN_JOB.get("brand_id") or "")
     if PROMPT_RUN_JOB.get("status") != "running":
         raise HTTPException(409, "当前没有正在运行的采集任务")
     PROMPT_RUN_STOP.set()
@@ -4962,12 +5059,14 @@ def run_curiosity_probe_now(adapter: str = "http", brand_id: str = "", db: Sessi
     """手动抽一道随机探针提问试跑（回答不入库），用于验证题库与平台是否正常作答。"""
     if adapter not in ("http", "browser"):
         raise HTTPException(400, "adapter 仅支持 http / browser")
+    _require_brand_scope(brand_id)
     bid = brand_id
     if not bid:
         row = db.query(m.Brand.id).order_by(m.Brand.id).first()
         bid = row[0] if row else ""
     if not bid:
         raise HTTPException(400, "请传 brand_id")
+    _assert_brand_access(bid)
     logs: list[str] = []
     try:
         stats = collector.run_curiosity_probe(bid, adapter, log_fn=logs.append)
@@ -5189,9 +5288,10 @@ def _doctor(db: Session, brand_id: str | None, platform: str | None) -> list[dic
             .first()
         )
         ec = (c.execution_config if c and c.execution_config else {}) or {}
-        has_url = bool(ec.get("chat_url"))
+        effective_url = (ec.get("chat_url") or "").strip() or default_chat_url(platform)
+        has_url = bool(effective_url)
         items.append({"key": "chat_url", "name": f"{platform} 对话页地址", "ok": has_url,
-                      "hint": ec.get("chat_url") or "未配置，填写后保存"})
+                      "hint": effective_url or "未配置，填写后保存"})
         state = ec.get("storage_state") or ""
         profile = ec.get("profile_dir") or ""
         if state:
@@ -5217,6 +5317,8 @@ def _doctor(db: Session, brand_id: str | None, platform: str | None) -> list[dic
 
 @router.get("/collector/browser/doctor")
 def browser_doctor(brand_id: str | None = None, platform: str | None = None, db: Session = Depends(get_db)):
+    if brand_id:
+        _assert_brand_access(brand_id)
     return {
         "items": _doctor(db, brand_id, platform),
         "job": BROWSER_JOB,
@@ -5309,6 +5411,8 @@ async def upload_article_image(
     brand_id: str = Form(""),
 ):
     """上传文章正文/缩略图图片：校验后压缩为 WebP，存到 data/uploads/articles。"""
+    if brand_id:
+        _assert_brand_access(brand_id)
     raw = await file.read()
     if not raw:
         raise HTTPException(400, "图片为空")
@@ -5414,9 +5518,10 @@ def browser_login(payload: BrowserTestRequest, db: Session = Depends(get_db)):
     brand_id = payload.brand_id or ""
     if not brand_id:
         raise HTTPException(400, "缺少 brand_id")
+    _assert_brand_access(brand_id)
     c = _platform_config(db, brand_id, platform)
     ec = c.execution_config or {}
-    chat_url = (ec.get("chat_url") or "").strip()
+    chat_url = (ec.get("chat_url") or "").strip() or default_chat_url(platform)
     if not chat_url:
         raise HTTPException(400, f"平台 {platform} 未配置对话页地址 chat_url，请先在上方填写并保存")
 
@@ -5426,7 +5531,7 @@ def browser_login(payload: BrowserTestRequest, db: Session = Depends(get_db)):
     os.makedirs(PROFILES_DIR, exist_ok=True)
     os.makedirs(SHOTS_DIR, exist_ok=True)
 
-    LOGIN_JOB.update(status="running", log=[], platform=platform, error="",
+    LOGIN_JOB.update(status="running", log=[], platform=platform, brand_id=brand_id, error="",
                      started_at=now_cn().isoformat(), finished_at=None)
     evt = threading.Event()
     _login_events[platform] = evt
@@ -5505,6 +5610,7 @@ def _bg_login(platform: str, brand_id: str, chat_url: str, state_path: str, head
 @router.post("/collector/browser/login/save")
 def browser_login_save(payload: BrowserTestRequest):
     """用户在页面上点「我已登录，保存登录态」时调用。"""
+    _assert_brand_access(LOGIN_JOB.get("brand_id") or "")
     evt = _login_events.get(payload.platform)
     if not evt:
         raise HTTPException(400, "没有进行中的登录流程")
@@ -5514,6 +5620,7 @@ def browser_login_save(payload: BrowserTestRequest):
 
 @router.get("/collector/browser/login/status")
 def browser_login_status():
+    _assert_brand_access(LOGIN_JOB.get("brand_id") or "")
     return {"job": LOGIN_JOB}
 
 
@@ -5523,6 +5630,7 @@ def browser_cleanup(payload: BrowserTestRequest, db: Session = Depends(get_db)):
     brand_id = payload.brand_id or ""
     if not brand_id:
         raise HTTPException(400, "缺少 brand_id")
+    _assert_brand_access(brand_id)
     platform = payload.platform
     c = _platform_config(db, brand_id, platform)
     ec = dict(c.execution_config or {})
@@ -5557,6 +5665,9 @@ def browser_cleanup(payload: BrowserTestRequest, db: Session = Depends(get_db)):
 @router.post("/collector/browser/test")
 def browser_test(payload: BrowserTestRequest, db: Session = Depends(get_db)):
     """一键测试：用浏览器适配器真实采 1 条提问。"""
+    _require_brand_scope(payload.brand_id)
+    if payload.brand_id:
+        _assert_brand_access(payload.brand_id)
     collector._ensure_adapters()
     try:
         stats = collector.run_collection(
@@ -5587,6 +5698,9 @@ BROWSER_RUN_JOB: dict = {
 @router.post("/collector/browser/run")
 def browser_run(payload: BrowserRunRequest, db: Session = Depends(get_db)):
     """浏览器通道完整采集：跑所选平台全部（或指定条数）提问；后台线程执行避免请求超时。"""
+    _require_brand_scope(payload.brand_id)
+    if payload.brand_id:
+        _assert_brand_access(payload.brand_id)
     platforms = payload.platforms or ([payload.platform] if payload.platform else [])
     if not platforms:
         raise HTTPException(400, "未选择任何平台")
@@ -5631,6 +5745,7 @@ def _bg_browser_run() -> None:
 
 @router.get("/collector/browser/run/status")
 def browser_run_status() -> dict:
+    _assert_brand_access(BROWSER_RUN_JOB.get("brand_id") or "")
     return BROWSER_RUN_JOB
 
 
@@ -5761,7 +5876,8 @@ def _platform_row(platform: m.Platform, config: m.BrandPlatformConfig | None,
     ec = dict(config.execution_config or {}) if config else {}
     selectors = _effective_platform_selectors(platform.code, ec)
     missing = _platform_missing_fields(platform.code, ec)
-    chat_url = (ec.get("chat_url") or "").strip()
+    # 内置平台没存 chat_url 时展示默认对话页地址，与采集端回退逻辑保持一致
+    chat_url = (ec.get("chat_url") or "").strip() or default_chat_url(platform.code)
     verified_at = (ec.get("verified_at") or "").strip()
     if not chat_url or missing:
         status = "missing"
@@ -6073,7 +6189,7 @@ def start_collector_platform_test(
     if not config:
         raise HTTPException(400, "该品牌尚未配置此平台，请先编辑保存配置")
     ec = dict(config.execution_config or {})
-    if not (ec.get("chat_url") or "").strip():
+    if not ((ec.get("chat_url") or "").strip() or default_chat_url(code)):
         raise HTTPException(400, "缺少 chat_url 配置，无法试采")
     missing = _platform_missing_fields(code, ec)
     if missing:
@@ -6237,6 +6353,7 @@ def try_collect_start(payload: TryCollectRequest, db: Session = Depends(get_db))
         raise HTTPException(409, "已有试采任务在运行，请稍候")
     if not payload.brand_id:
         raise HTTPException(400, "缺少 brand_id")
+    _assert_brand_access(payload.brand_id)
     TRY_COLLECT_JOB.update(
         status="running", log=[], platform=payload.platform,
         brand_id=payload.brand_id, limit=max(1, min(payload.limit, 10)),
@@ -6252,6 +6369,7 @@ def try_collect_start(payload: TryCollectRequest, db: Session = Depends(get_db))
 
 @router.get("/collector/try/status")
 def try_collect_status() -> dict:
+    _assert_brand_access(TRY_COLLECT_JOB.get("brand_id") or "")
     return TRY_COLLECT_JOB
 
 
@@ -6344,6 +6462,7 @@ def delete_issue(issue_id: str, db: Session = Depends(get_db)):
     x = db.get(m.Issue, issue_id)
     if not x:
         raise HTTPException(404, "issue not found")
+    _assert_brand_access(x.brand_id or "")
     _audit(db, "删除问题", "issue", issue_id, {"title": x.title}, target_name=x.title)
     db.delete(x)
     db.commit()
@@ -6361,6 +6480,7 @@ def collection_runs(
 
     9.58 起分页返回；sums 为该品牌全部批次的汇总（KPI 卡不随翻页变化）。
     """
+    _assert_brand_access(brand_id)
     from sqlalchemy import func
 
     q = db.query(m.CollectionRun).filter(m.CollectionRun.brand_id == brand_id)
@@ -6405,6 +6525,7 @@ def share_capture_stats(brand_id: str, days: int = 7,
 
     数据来自 answer_records.raw.share_capture，不新增数据库字段。
     """
+    _assert_brand_access(brand_id)
     days = max(1, min(int(days or 7), 90))
     since = now_cn() - timedelta(days=days)
     rows = (

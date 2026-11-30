@@ -85,7 +85,8 @@ curl -i https://geo.zs-sy.com/mcp
 
 - 来源：GEO 后台 `https://geo.zs-sy.com/admin/` → **管理员管理** → 对应管理员行的「**Skill 接入 / MCP 令牌**」→ 生成，形如 `abmcp_xxxxxxxx`；
 - 令牌决定数据归属（新建的画像 / 文章 / 回答记录会落在这个管理员名下），也决定能操作哪些模块；
-- 权限不够（缺 `styleProfiles / knowledge / articles / records / products / brand` 中某一项）时，让管理员在后台勾选栏目后**重新生成**令牌；
+- 权限不够（缺 `prompts / styleProfiles / knowledge / articles / records / products` 中某一项）时，让管理员在后台勾选对应栏目即可；权限改动对已生成的令牌立即生效，无需重新生成；核验标准 / 参考格式随「风格画像」权限开放；
+- 品牌范围继承令牌所属管理员：后台「管理员管理 → 编辑 → 可查看品牌」里未分配的品牌，MCP 列表/详情/写入都会返回 403；`brand_ids=NULL` 或超管 = 全部品牌；
 - 令牌明文只显示一次；写进配置文件后不要再回显、不要提交到 Git。
 
 ---
@@ -127,7 +128,7 @@ curl -i https://geo.zs-sy.com/mcp
 | 报 **403 / Invalid Host header** | 用了 IP 或非白名单域名访问 | 必须用 `https://geo.zs-sy.com/mcp`（服务端 DNS rebinding 白名单只放行该域名） |
 | 连接超时 / TLS 证书错误 | 公司代理拦截、证书中间人 | 给 `geo.zs-sy.com` 放行 443，或在客户端代理里加 `NO_PROXY=geo.zs-sy.com` |
 | 工具能列出来、调用全 401 | 工具调用时没带令牌（客户端版本旧） | 升级 DSH 桌面端；确认 `headers` 在 `config` 下而不是 `env` 下 |
-| 工具能连上但缺模块 | 令牌所属管理员没有对应栏目权限 | 后台勾选栏目后重新生成令牌 |
+| 工具能连上但缺模块 | 令牌所属管理员没有对应栏目权限 | 后台勾选对应栏目即可（权限立即生效） |
 | 调 `record_share_shot` 超时 | 同步截图 10~25 秒 | 保持 `toolCallTimeoutMs: 120000`，一次只传一条 `answer_id` |
 | 改完配置没变化 | DSH 只在启动读配置 | 完全退出再启动，不是刷新页面 |
 
@@ -158,7 +159,7 @@ user-invocable: true
 
 本技能把 DeepSeek Harness 接到 AnswerBit GEO 的**远程 MCP 服务**（Streamable HTTP：
 `https://geo.zs-sy.com/mcp`，server 名 `answerbit-geo`，47 个工具），不需要本机 Python 进程。
-MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风格画像 / 知识库 / 内容管理 / 回答记录 / AI判定 / 核验标准 / 商品卡**。
+MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风格画像 / 知识库 / 内容管理 / 回答记录 / AI判定（只读） / 核验标准 / 商品卡**。
 知识库仍为只读；用户提问支持新增提问、提问分组和提问分类。
 
 > **工具名**：本技能里的工具名是简写，实际调用要带 MCP 前缀，形如
@@ -177,7 +178,7 @@ MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风�
    - 若报 401：令牌缺失/停用/过期，提示用户到后台「管理员管理 → 对应管理员行的 Skill 接入」重新生成，
      并把新令牌写进 `cordis.patch.yml` 的 `headers.Authorization`。**不要**在对话里反复索要令牌明文，也不要猜测。
    - 若 `modules` 里没有用户要用的模块：说明该令牌所属管理员没有对应栏目权限，
-     让管理员在「管理员管理」里勾选栏目后重新生成令牌。
+     让管理员在「管理员管理」里勾选对应栏目即可；权限改动对已生成令牌立即生效。
 2. 再调 `answerbit_meta`（可带 `brand_id`）拿到 `brands / platforms / groups / prompts / categories`。
    **所有写操作都必须用真实的 brand_id**，不要编造；用户没说品牌时，用品牌列表让用户选。
 
@@ -259,7 +260,7 @@ MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风�
 - 详情：`answerbit_article_get(article_id)`
 - 新建：`answerbit_article_create(brand_id, title, content, article_state="draft",
   query_id="", profile_id="", tags=[], summary="", video_script="", image_urls=[])`
-  - `article_state`：`draft/generating/publishing/adjusted/failed/published`
+  - `article_state`：`draft（草稿）/pending_review（待审核）/generating（生成中）/publishing（发布中）/reviewing（审核中）/tracked（已追踪）/published（已发布）/deprecated（已弃用）`
   - `query_id` 关联提问（来自 `answerbit_meta` 的 prompts），`profile_id` 关联风格画像。
   - `video_script` 视频脚本（长文本，后台「查看」里也可编辑）。
   - `image_urls` 缩略图/封面 URL 数组（可多张，第一张为封面）。
@@ -334,20 +335,15 @@ MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风�
   没有修改入口，`admin_id` 仅保留兼容参数，会被忽略。
 - 等待、稳定窗、最小字数等运行参数只保留代码内置默认值，不再由管理员配置。
 
-### 5. AI判定（`answerbit_metric_def_*`）
+### 5. AI判定（`answerbit_metric_def_*`，**MCP 只读**）
 
 对应后台「AI判定」栏目（权限 key `metricDefs`），维护品牌 GEO 的指标口径与达标标准。
-数据按「品牌 + 管理员」隔离：普通令牌只能查看、修改、删除自己那套；超管令牌可传
-`admin_id` 查看或为指定管理员新增，超管也可修改/删除任何人的指标。
+**MCP 只允许查看**；新增/修改/删除请到后台网页「AI判定」操作（MCP 写接口会返回 403）。
+数据按「品牌 + 管理员」隔离：普通令牌只看自己那套；超管令牌可传 `admin_id` 查看指定管理员。
 
 - 列表：`answerbit_metric_def_list(brand_id, admin_id=0, page=1, page_size=20)`
 - 详情：`answerbit_metric_def_get(def_id)`
-- 新增：`answerbit_metric_def_create(brand_id, name, definition="", target="",
-  sort_order=0, admin_id=0)`
-- 更新：`answerbit_metric_def_update(def_id, name=None, definition=None, target=None,
-  sort_order=None)`，只传要改的字段。
-- 删除：`answerbit_metric_def_delete(def_id)`，删除前先确认。
-- 同一「品牌 + 管理员」下指标名称不可重复。
+- 写操作：不在 MCP 开放；请使用后台网页「AI判定」。
 
 ### 6. 核验标准与参考格式（`answerbit_verification_*` / `answerbit_article_format_*`）
 
@@ -361,7 +357,7 @@ MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风�
 - 超管总览：`answerbit_verification_owners(brand_id)`。
 - 参考格式同构：`answerbit_article_format_get / _update / _owners`。
 - 核验标准是生文评分标准（E-E-A-T、百分制目标 90+），AI 生文按「执行人」自己那套执行；
-  参考格式是文章交付格式底线。权限对应后台「品牌与竞品」栏目。
+  参考格式是文章交付格式底线。核验标准与参考格式的权限对应后台「风格画像」栏目（权限 key `styleProfiles`）。
 
 ### 7. 商品卡（`answerbit_product_card_*`）
 

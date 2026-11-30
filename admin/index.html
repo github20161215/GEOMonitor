@@ -1281,6 +1281,22 @@ async function copyPromptId(id) {
   toast(ok ? "prompt_id 已复制" : "复制失败，请手动选择文本", ok);
 }
 
+/* 内容管理：点击 Query 分组标题复制提问原文 */
+async function copyQueryText(text) {
+  const value = String(text || "").trim();
+  if (!value) return toast("没有可复制的提问", false);
+  const ok = await copyPlain(value);
+  toast(ok ? "提问已复制" : "复制失败，请手动选择文本", ok);
+}
+
+/* 内容管理：点击文章标题复制标题文本 */
+async function copyArticleTitle(text) {
+  const value = String(text || "").trim();
+  if (!value) return toast("没有可复制的标题", false);
+  const ok = await copyPlain(value);
+  toast(ok ? "标题已复制" : "复制失败，请手动选择文本", ok);
+}
+
 async function editRecordPrompt(answerId) {
   const rec = (state.records || []).find(x => String(x.id) === String(answerId));
   if (!rec) return toast("记录不存在", false);
@@ -1835,7 +1851,7 @@ function deprecateArticle(id, title) {
 function restoreArticle(id) {
   doAction(() => adminApi(`/articles/${id}/meta`, {
     method: "PATCH", body: JSON.stringify({ article_state: "draft" }),
-  }), "文章已恢复为「待发布」");
+  }), "文章已恢复为「草稿」");
 }
 function delArticle(id, title) {
   uiConfirm(`确认删除文章「${title}」？\n\n删除后不可恢复（普通文章请用「弃用」）。`, {
@@ -2012,7 +2028,7 @@ async function renderBrand() {
         <div class="card-title">
           <h3>${esc(d.brand_name)}</h3>
           <div style="display:flex;align-items:center;gap:8px">
-            ${rowBtn("＋ 新增品牌", "addBrandAdmin()", "primary")}${ME && ME.is_super ? rowBtn("删除当前品牌", "delBrandAdmin()") : ""}${rowBtn("编辑品牌", "editBrand()")}
+            ${ME && ME.is_super ? rowBtn("＋ 新增品牌", "addBrandAdmin()", "primary") : ""}${ME && ME.is_super ? rowBtn("删除当前品牌", "delBrandAdmin()") : ""}${rowBtn("编辑品牌", "editBrand()")}
           </div>
         </div>
         <div class="stat-row"><span>品牌别名</span><b>${esc(d.alias)}</b></div>
@@ -2355,6 +2371,7 @@ async function renderRecords() {
           style="border:1px solid #e2e8f0;border-radius:9px;padding:6px 10px;font-size:13px;background:#fff;color:#1e293b;height:34px">` : ""}
         ${(f.prompt_id || f.platform || f.range !== "today") ? `<button class="btn" onclick="onRecFilter('clear')">清除筛选</button>` : ""}
         <button class="btn" onclick="openRecordsApi()" title="按当前筛选条件输出 JSON：问题名称 / AI 原生分享链接 / 本地分享链接 / 截图 / 问答内容 / 信源列表">API 接口</button>
+        <button class="btn" onclick="downloadRecordsStatistics()" title="按当前筛选条件下载 Excel：当前统计（提及率/排名/正面率/准确率/信源引用）、前2期对比、负面情况要点、负面信源列表">📊 统计分析</button>
       </div>
       ${table([
         "ID", "提问", "平台",
@@ -2420,6 +2437,42 @@ function openRecordsApi() {
   qs.set("page", "1");
   qs.set("size", "20");
   window.open(`/api/records/export?${qs.toString()}`, "_blank", "noopener");
+}
+
+/* 统计分析：按当前筛选条件下载 Excel（当前统计 / 前2期对比 / 负面要点 / 负面信源） */
+async function downloadRecordsStatistics() {
+  const f = state.recFilters || {};
+  const qs = new URLSearchParams({ brand_id: BRAND_ID });
+  if (f.prompt_id) qs.set("prompt_id", f.prompt_id);
+  if (f.platform) qs.set("platform", f.platform);
+  if (f.start) qs.set("start", f.start);
+  if (f.end) qs.set("end", f.end);
+  if (f.range === "") qs.set("range", "all");
+  const st = stickyToast("📊 正在生成统计分析 Excel，请稍候…");
+  try {
+    const res = await fetch(`/api/admin/records/statistics.xlsx?${qs.toString()}`);
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { const j = await res.json(); msg = j.detail || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    const brand = (state.brand && state.brand.brand_name) || BRAND_ID;
+    a.href = URL.createObjectURL(blob);
+    a.download = `回答记录统计分析_${brand}_${_recToday()}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    st.textContent = "✅ 统计分析 Excel 已开始下载";
+    st.style.background = "#16a34a";
+  } catch (e) {
+    st.textContent = "下载失败：" + friendlyNetErr(e);
+    st.style.background = "#dc2626";
+  } finally {
+    setTimeout(() => st.remove(), 2600);
+  }
 }
 
 /* 平台标签：按平台着色（与 AI 详情弹窗徽章同色系），一眼区分渠道 */
@@ -3764,16 +3817,16 @@ function openCitationsModal(id) {
 
 /* ---------------- 内容管理：三入口 + 状态 Tab + 卡片流 + 右侧栏 ---------------- */
 const ART_STATE_MAP = {
-  draft: ["待发布", "slate"], pending_review: ["待审核", "orange"],
+  draft: ["草稿", "slate"], pending_review: ["待审核", "orange"],
   generating: ["生成中", "blue"], publishing: ["发布中", "cyan"],
   reviewing: ["审核中", "purple"],
-  tracked: ["已追踪", "teal"], adjusted: ["已调整", "indigo"], failed: ["生成失败", "red"], published: ["已发布", "green"],
+  tracked: ["已追踪", "teal"], published: ["已发布", "green"],
   deprecated: ["已弃用", "muted"],
 };
 /* 状态圆点色（Tab 上用），与上面的标签颜色对应 */
 const ART_STATE_DOT = {
   draft: "#64748b", pending_review: "#ea580c", generating: "#4f6ef7", publishing: "#0891b2",
-  reviewing: "#9333ea", tracked: "#0f766e", adjusted: "#4338ca", failed: "#dc2626",
+  reviewing: "#9333ea", tracked: "#0f766e",
   published: "#16a34a", deprecated: "#94a3b8",
 };
 const LINK_STATUS_MAP = {
@@ -3793,11 +3846,18 @@ function articlePlatformOptionsHtml(emptyLabel) {
   return `<option value="">${esc(emptyLabel)}</option>` +
     ARTICLE_PLATFORM_OPTIONS.map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
 }
-const artState = { tab: "all", q: "", queryId: null, queryStr: "" };
+const artState = { tab: "all", q: "", queryId: null, queryStr: "", openQueries: {} };
 
 function artStateTag(s) {
   const m = ART_STATE_MAP[s] || [s || "未知", "gray"];
   return `<span class="tag ${m[1]}">${esc(m[0])}</span>`;
+}
+
+/* 内容 JSON 接口：按品牌分页输出 标题/摘要/关键词/内容/发布时间/文章ID。
+   分页参数 page 从 1 开始，size 默认 20、最多 20；返回含 total / pages。 */
+function openArticlesApi() {
+  const qs = new URLSearchParams({ brand_id: BRAND_ID, page: "1", size: "20" });
+  window.open(`/api/articles/export?${qs.toString()}`, "_blank", "noopener");
 }
 
 function scoreBadge(score, reason) {
@@ -3805,6 +3865,34 @@ function scoreBadge(score, reason) {
   if (Number.isNaN(n)) return "";
   const cls = n >= 90 ? "green" : n >= 80 ? "blue" : n >= 70 ? "amber" : "red";
   return `<span class="tag ${cls}" style="cursor:default"${reason ? ` title="${esc(reason)}"` : ""}>📝 ${n} 分</span>`;
+}
+
+/* 官网同步标记（articles.site_synced：0=未同步 / 1=已同步）。
+   只记录运营是否已把文章同步到官网，不会自动发布；默认未同步。 */
+function siteSyncBtn(a) {
+  return a.site_synced
+    ? `<button class="btn" style="padding:4px 9px;font-size:12px;color:#15803d;border-color:#bbf7d0;background:#f0fdf4" title="该文章已标记为已同步官网（点击可取消同步标记）" onclick="event.stopPropagation();syncArticleSite('${a.id}',1)">✔ 已同步官网</button>`
+    : `<button class="btn" style="padding:4px 9px;font-size:12px" title="把该文章标记为已同步官网（只记录状态，不会自动发布到官网）" onclick="event.stopPropagation();syncArticleSite('${a.id}',0)">同步官网</button>`;
+}
+function syncArticleSite(id, synced) {
+  const next = synced ? 0 : 1;
+  uiConfirm(synced
+    ? "该文章当前已标记为「已同步官网」，确认取消同步标记？"
+    : "确认将该文章标记为「已同步官网」？", {
+    title: synced ? "取消官网同步" : "同步官网",
+    okText: synced ? "取消同步" : "标记已同步",
+  }).then(async ok => {
+    if (!ok) return;
+    try {
+      await adminApi(`/articles/${id}/meta`, {
+        method: "PATCH", body: JSON.stringify({ site_synced: next }),
+      });
+      toast(next ? "已标记为已同步官网" : "已取消官网同步标记");
+      renderArticles();
+    } catch (e) {
+      toast("操作失败：" + friendlyNetErr(e), false);
+    }
+  });
 }
 
 const SCORE_LOCK_THRESHOLD = 93;   // 评分锁定线：评分 > 93 的文章锁定，不允许普通重评
@@ -3906,18 +3994,27 @@ async function assignOwner(kind, id, curName) {
 
 async function renderArticles() {
   const d = await api(`/api/articles?brand_id=${BRAND_ID}&page_size=200`);
-  let list = d.list || [];
+  const all = d.list || [];
   const isDep = a => (a.article_state || "draft") === "deprecated";
+  /* 先按搜索词 / 指定 Query 收敛，再统计各状态数量：数量跟随当前筛选范围，
+     切换状态 Tab 不会把其他 Tab 的数字变成 0。 */
+  const scoped = all
+    .filter(a => !artState.q || (a.title || "").includes(artState.q))
+    .filter(a => !artState.queryId || a.query_id === artState.queryId);
+  const counts = { all: 0, deprecated: 0 };
+  scoped.forEach(a => {
+    const st = a.article_state || "draft";
+    counts[st] = (counts[st] || 0) + 1;
+    if (st === "deprecated") return;
+    counts.all += 1;
+  });
   const t = artState.tab;
-  if (t === "deprecated") list = list.filter(isDep);
+  let list;
+  if (t === "deprecated") list = scoped.filter(isDep);
   else {
-    list = list.filter(a => !isDep(a)); // 已弃用不在其他栏目出现
-    if (t === "user") list = list.filter(a => a.origin !== "ai");
-    else if (t === "promo") list = list.filter(a => a.article_type === "promo");
-    else if (t !== "all") list = list.filter(a => (a.article_state || "draft") === t);
+    list = scoped.filter(a => !isDep(a)); // 已弃用不在其他栏目出现
+    if (t !== "all") list = list.filter(a => (a.article_state || "draft") === t);
   }
-  if (artState.q) list = list.filter(a => (a.title || "").includes(artState.q));
-  if (artState.queryId) list = list.filter(a => a.query_id === artState.queryId);
   const queryChip = artState.queryId
     ? `<span class="tag blue" style="display:inline-flex;align-items:center;gap:6px;max-width:320px">
          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="只显示关联该提问的文章">🔗 ${esc(artState.queryStr || "该提问")}</span>
@@ -3940,17 +4037,19 @@ async function renderArticles() {
     .map(x => `<span class="tag blue" style="cursor:default">${esc(x)} ${tagStat[x]}</span>`).join(" ");
 
   const tabs = [
-    ["all", "全部"], ["draft", "待发布"], ["pending_review", "待审核"], ["tracked", "已追踪"], ["publishing", "发布中"], ["reviewing", "审核中"], ["adjusted", "已调整"],
-    ["failed", "生成失败"], ["generating", "生成中"], ["user", "用户创建"], ["promo", "宣传文章"], ["deprecated", "已弃用"],
+    ["all", "全部"], ["draft", "草稿"], ["pending_review", "待审核"], ["tracked", "已追踪"], ["published", "已发布"], ["publishing", "发布中"], ["reviewing", "审核中"],
+    ["generating", "生成中"], ["deprecated", "已弃用"],
   ].map(([k, label]) => {
     const active = artState.tab === k;
+    const n = counts[k] || 0;
     const dot = ART_STATE_DOT[k]
       ? `<i style="display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;vertical-align:1px;background:${active ? "#fff" : ART_STATE_DOT[k]}"></i>`
       : "";
-    return `<span data-arttab="${k}" style="padding:6px 14px;border-radius:8px;font-size:13px;cursor:pointer;white-space:nowrap;${active ? "background:#2563eb;color:#fff;font-weight:600" : "color:#475569"}">${dot}${label}</span>`;
+    const badge = `<span style="margin-left:6px;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:600;background:${active ? "rgba(255,255,255,.22)" : "#f1f5f9"};color:${active ? "#fff" : "#64748b"}">${n}</span>`;
+    return `<span data-arttab="${k}" style="padding:6px 14px;border-radius:8px;font-size:13px;cursor:pointer;white-space:nowrap;${active ? "background:#2563eb;color:#fff;font-weight:600" : "color:#475569"}">${dot}${label}${badge}</span>`;
   }).join("");
 
-  const cards = list.map(a => {
+  const cardHtml = a => {
     const st = a.article_state || "draft";
     const gen = st === "generating";
     const scoreLocked = a.quality_score != null && a.quality_score > SCORE_LOCK_THRESHOLD;
@@ -3962,28 +4061,30 @@ async function renderArticles() {
         <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
           ${gen ? '<span class="tag blue">生成中…</span>' : artStateTag(st)}
           ${plats.map(p => `<span class="tag" style="cursor:default;font-size:11px">${esc(p)}</span>`).join("")}
-          ${a.article_type === "promo" ? '<span class="tag amber">宣传文章</span>' : ""}
           <span style="font-size:11px;color:#94a3b8">${esc(ART_ORIGIN_MAP[a.origin] || "")}</span>
           ${a.query_str ? `<span class="tag" style="cursor:default;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="关联 Query：${esc(a.query_str)}">🔗 ${esc(a.query_str)}</span>` : ""}
           ${a.quality_score != null ? scoreBadge(a.quality_score, a.quality_reason) : ""}
         </div>
-        <div style="font-weight:700;font-size:14px;margin-bottom:4px">${esc(a.title)}</div>
-        <div style="font-size:12px;color:#64748b;line-height:1.6;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">
-          ${esc(a.summary || (a.content ? (a.content.length > 120 ? a.content.slice(0, 120) + "…" : a.content) : "暂无内容，点击「查看」补录或生成"))}
+        <div style="font-weight:700;font-size:14px;margin-bottom:4px;display:inline-block;max-width:100%;cursor:copy" title="点击复制标题：${esc(a.title)}" data-t="${esc(a.title)}" onclick="event.stopPropagation();copyArticleTitle(this.dataset.t)">${esc(a.title)}</div>
+        <div style="font-size:12px;color:#64748b;line-height:1.6;display:flex;align-items:center;gap:8px;min-width:0">
+          ${a.publish_url
+            ? `<span style="flex-shrink:0;color:#94a3b8">发布链接：</span>
+               ${safeCitationLink(a.publish_url, { className: "code", title: "点击打开追踪链接", style: "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none" })}
+               <a href="javascript:void(0)" title="复制发布链接" data-u="${esc(a.publish_url)}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="flex-shrink:0;color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>`
+            : `<span style="color:#cbd5e1">未填写发布链接</span>`}
         </div>
         <div style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:11px;color:#94a3b8;flex-wrap:wrap">
           <span title="归属管理员（MCP 生成 = 令牌所属管理员；超管点击可划归）">归属：${ownerTag("article", a)}</span>
           <span class="code" title="稿件 ID（MCP / 接口定位用），点击复制" style="cursor:pointer" onclick="event.stopPropagation();copyArticleId('${a.id}')">ID：${esc(a.id)}</span>
           <span title="生成时间" style="white-space:nowrap">生成：${esc((a.created_at || "").replace("T", " ").slice(0, 19))}</span>
           <span title="最近修改时间" style="white-space:nowrap">修改：${esc((a.updated_at || "").replace("T", " ").slice(0, 19))}</span>
-          ${a.publish_url ? `${safeCitationLink(a.publish_url, { className: "code", title: "点击打开追踪链接", style: "max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none" })}
-          <a href="javascript:void(0)" title="复制链接" data-u="${esc(a.publish_url)}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>` : ""}
           ${tr.link_count ? `<span title="最近检测：${esc(tr.last_checked_at || "未检测")}">监控 ${tr.ok_count}/${tr.link_count} 可达 · ${tr.mention_count} 命中品牌</span>` : ""}
           <span style="flex-basis:100%;height:0;overflow:hidden"></span><span style="flex:1"></span>
           ${st === "deprecated"
             ? rowBtn("查看", `showArticleDetail('${a.id}')`) +
               rowBtn("恢复", `restoreArticle('${a.id}')`)
-            : (scoreLocked
+            : siteSyncBtn(a) +
+              (scoreLocked
                 ? `<button class="btn" style="padding:4px 9px;font-size:12px;opacity:.6" title="已达 ${a.quality_score} 分（超过 ${SCORE_LOCK_THRESHOLD} 分自动锁定评分）${ME.is_super ? "，超管点击可强制重评" : ""}" onclick="event.stopPropagation();${ME.is_super ? `forceRescore('${a.id}',${a.quality_score})` : `toast('该文章 ${a.quality_score} 分已锁定（超过 ${SCORE_LOCK_THRESHOLD} 分），不允许重新评分', false)`}">🔒 ${a.quality_score} 分已锁定</button>`
                 : (a.quality_score != null
                     ? `<button class="btn" style="padding:4px 9px;font-size:12px" title="AI 评分：${a.quality_score} 分 —— ${esc(a.quality_reason || "无评分依据")}（悬停即依据，点「评分」可重新评分）" onclick="event.stopPropagation();scoreArticle('${a.id}')">评分</button>`
@@ -4000,16 +4101,74 @@ async function renderArticles() {
         ${rowBtn(plats.length ? "关联文章链接" : "+ 关联链接", `openArticleLinksModal('${a.id}')`)}
       </div>
     </div>`;
-  }).join("") || '<div class="card" style="padding:30px;text-align:center;color:#94a3b8">' + (artState.queryId ? "该提问下暂无关联文章 —— 点右上角「＋ 文章」创建，或在文章编辑里关联此提问。" : '暂无文章 —— 点右上角「＋ 文章」开始创建。') + '</div>';
+  };
+  /* 同一 Query 的文章归到一组：组头显示提问原文与篇数，点击展开/收起。
+     默认收起，避免文章多时铺满整页；从「用户提问」点进来时强制展开当前提问。 */
+  const emptyHtml = '<div class="card" style="padding:30px;text-align:center;color:#94a3b8">'
+    + (artState.queryId
+        ? "该提问下暂无关联文章 —— 点右上角「＋ 文章」创建，或在文章编辑里关联此提问。"
+        : '暂无文章 —— 点右上角「＋ 文章」开始创建。')
+    + '</div>';
+  const groups = [];
+  const groupMap = new Map();
+  list.forEach(a => {
+    const key = a.query_id || "";
+    let g = groupMap.get(key);
+    if (!g) {
+      g = {
+        key,
+        title: a.query_str || (a.query_id ? "提问已删除" : "未关联 Query"),
+        copyText: a.query_str || "",
+        items: [],
+        latest: "",
+      };
+      groupMap.set(key, g);
+      groups.push(g);
+    }
+    g.items.push(a);
+    const ts = a.updated_at || a.created_at || "";
+    if (ts > g.latest) g.latest = ts;
+  });
+  groups.sort((x, y) => {
+    if (!x.key !== !y.key) return x.key ? -1 : 1;   // 未关联 Query 固定排最后
+    return String(y.latest).localeCompare(String(x.latest));
+  });
+  artState.openQueries = artState.openQueries || {};
+  const groupOpen = g => artState.queryId
+    ? g.key === artState.queryId
+    : !!artState.openQueries[g.key || "__none__"];
+  const cards = list.length ? groups.map(g => {
+    const open = groupOpen(g);
+    const groupKey = g.key || "__none__";
+    const latest = g.latest ? String(g.latest).replace("T", " ").slice(0, 16) : "";
+    return `<div class="artCardGroup" data-qk="${esc(groupKey)}" style="margin-bottom:18px">
+      <div class="artGroupHead" style="display:flex;align-items:center;gap:10px;padding:11px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;cursor:pointer;user-select:none">
+        <span style="font-size:14px">🔗</span>
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:700;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap${g.copyText ? ";display:inline-block;max-width:100%;vertical-align:top;cursor:copy" : ""}" title="${g.copyText ? "点击复制提问：" + esc(g.copyText) : esc(g.title)}"${g.copyText ? ` data-q="${esc(g.copyText)}" onclick="event.stopPropagation();copyQueryText(this.dataset.q)"` : ""}>${esc(g.title)}</div>
+          <div style="font-size:11px;color:#94a3b8;margin-top:1px">${g.items.length} 篇文章${latest ? ` · 最近更新 ${esc(latest)}` : ""}</div>
+        </div>
+        <span class="tag ${g.key ? "blue" : "gray"}" style="cursor:default">${g.items.length} 篇</span>
+        <span class="artGroupChevron" style="display:inline-block;color:#94a3b8;transition:transform .15s;transform:rotate(${open ? "90" : "0"}deg)">▶</span>
+      </div>
+      <div class="artGroupBody" style="display:${open ? "block" : "none"};margin-top:10px;padding-left:12px;border-left:2px solid #eef2f7">
+        ${g.items.map(cardHtml).join("")}
+      </div>
+    </div>`;
+  }).join("") : emptyHtml;
 
   document.getElementById("app").innerHTML = `
-    ${viewHead("内容管理", "文章生成、发布、追踪全链路", rowBtn("自定义AI文章规则", "openArticleRuleEditor()") + rowBtn("风格画像", "openStyleProfilesModal()") + rowBtn("参考格式", "openArticleFormat()") + rowBtn("核验标准", "openVerifyStandard()") + rowBtn("＋ 文章", "openArticleCreateModal()", "primary") + rowBtn("批量导入", "toast('批量导入为演示占位，后续接入')"))}
+    ${viewHead("内容管理", "文章生成、发布、追踪全链路", rowBtn("内容api接口", "openArticlesApi()") + rowBtn("自定义AI文章规则", "openArticleRuleEditor()") + rowBtn("风格画像", "openStyleProfilesModal()") + rowBtn("参考格式", "openArticleFormat()") + rowBtn("核验标准", "openVerifyStandard()") + rowBtn("＋ 文章", "openArticleCreateModal()", "primary") + rowBtn("批量导入", "toast('批量导入为演示占位，后续接入')"))}
     <div style="display:flex;gap:4px;margin:14px 0 4px;flex-wrap:wrap" id="artTabs">${tabs}</div>
     <div style="display:flex;gap:10px;margin:10px 0 14px;align-items:center">
       <input type="text" id="artSearch" placeholder="搜索文章标题…" value="${esc(artState.q)}"
         style="width:260px;border:1px solid #e2e8f0;border-radius:8px;padding:7px 12px;font-size:13px">
       ${queryChip}
-      <span style="font-size:12px;color:#94a3b8">共 ${list.length} 篇</span>
+      <span style="font-size:12px;color:#94a3b8">共 ${list.length} 篇 · ${groups.length} 个 Query 分组</span>
+      ${groups.length > 1 ? `<span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+        <button class="btn" style="padding:4px 10px;font-size:12px" onclick="toggleAllArtGroups(true)">展开全部</button>
+        <button class="btn" style="padding:4px 10px;font-size:12px" onclick="toggleAllArtGroups(false)">收起全部</button>
+      </span>` : ""}
     </div>
     <div style="display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:16px;align-items:start">
       <div id="artCards">${cards}</div>
@@ -4053,6 +4212,29 @@ async function renderArticles() {
       renderArticles();
     };
   });
+  /* Query 分组：点组头展开/收起（不重新请求接口，保留滚动位置） */
+  document.querySelectorAll("#artCards .artGroupHead").forEach(head => {
+    head.onclick = () => {
+      const group = head.closest(".artCardGroup");
+      const body = group.querySelector(".artGroupBody");
+      const isOpen = body.style.display !== "none";
+      body.style.display = isOpen ? "none" : "block";
+      artState.openQueries[group.dataset.qk] = !isOpen;
+      const chev = head.querySelector(".artGroupChevron");
+      if (chev) chev.style.transform = isOpen ? "" : "rotate(90deg)";
+    };
+  });
+}
+
+function toggleAllArtGroups(open) {
+  artState.openQueries = artState.openQueries || {};
+  document.querySelectorAll("#artCards .artCardGroup").forEach(group => {
+    const body = group.querySelector(".artGroupBody");
+    const chev = group.querySelector(".artGroupChevron");
+    body.style.display = open ? "block" : "none";
+    if (chev) chev.style.transform = open ? "rotate(90deg)" : "";
+    artState.openQueries[group.dataset.qk] = !!open;
+  });
 }
 
 /* 关联文章链接：发布平台追踪（登记 URL → 抓取检测 → 可达性 + 品牌命中） */
@@ -4089,7 +4271,6 @@ async function openArticleLinksModal(articleId) {
         如果文章被折叠成仅自己可见或正文没渲染出来，抓取时就检测不到品牌，等于这篇文章对 AI 引擎不存在（GEO 的核心前提）。
         <b>添加时可选择平台</b>；选「其他平台（手动填写）」可手写平台名（如：雪球 / 36氪）。登记后也可点击平台标签改名，
         平台会同步到内容管理列表的「发布平台」。每条链接可点「改链接」修正 URL，修改后旧检测结果会清空，需重新检测。
-        登记第一条链接后，文章状态自动变为「已追踪」。
       </div>
       ${links.map(l => {
         const sm = LINK_STATUS_MAP[l.status] || ["未知", "gray"];
@@ -4143,7 +4324,7 @@ async function openArticleLinksModal(articleId) {
       msg.style.color = ""; msg.textContent = "登记中…";
       try {
         const r = await adminApi(`/articles/${articleId}/links`, { method: "POST", body: JSON.stringify(payload) });
-        msg.textContent = `已登记（${r.link.platform_name}），文章状态：已追踪。正在首次检测…`;
+        msg.textContent = `已登记（${r.link.platform_name}），正在首次检测…`;
         await adminApi(`/articles/links/${r.link.id}/check`, { method: "POST" });
         msg.textContent = "";
         await refresh(); renderArticles();
@@ -4521,10 +4702,6 @@ async function showArticleDetail(id) {
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px">
           <div><div style="font-size:11px;color:#94a3b8">状态</div>
             <select id="art_state" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">${opts}</select></div>
-          <div><div style="font-size:11px;color:#94a3b8">类型</div>
-            <select id="art_type" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">
-              <option value="normal"${a.article_type !== "promo" ? " selected" : ""}>常规</option>
-              <option value="promo"${a.article_type === "promo" ? " selected" : ""}>宣传文章</option></select></div>
           <div><div style="font-size:11px;color:#94a3b8">来源</div>
             <select id="art_origin" style="width:100%;border:1px solid #e2e8f0;border-radius:8px;padding:7px;font-size:13px">${Object.entries(ART_ORIGIN_MAP).map(([k, v]) => `<option value="${k}"${(a.origin || "local") === k ? " selected" : ""}>${v}</option>`).join("")}</select></div>
           <div><div style="font-size:11px;color:#94a3b8">发布平台</div>
@@ -4584,7 +4761,7 @@ async function showArticleDetail(id) {
         <div style="margin-bottom:14px">
           <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
             <div data-copy="art_content_md" data-label="正文" style="font-size:11px;color:#94a3b8;flex:1">正文（<span id="art_content_count">${(a.content || "").length}</span> 字）</div>
-            <span style="font-size:11px;color:#94a3b8">可直接粘贴/拖拽图片，自动上传</span>
+            <span style="font-size:11px;color:#94a3b8">可直接粘贴/拖拽图片，自动上传；点正文图片可调大小</span>
           </div>
           <input type="hidden" id="art_content_md" value="">
           <div id="art_content_editor" style="border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;background:#fff"></div>
@@ -4727,6 +4904,162 @@ async function showArticleDetail(id) {
     fallbackTa.oninput = syncContentMeta;
     toast("富文本编辑器加载失败，已切换为纯文本编辑", false);
   }
+  /* 正文图片调大小：点选图片 → 浮动尺寸条 → 把 Markdown 图片改写为带 width 的 HTML 图片。
+     纯 Markdown 语法没有宽度概念，Vditor 也不支持拖拽缩放，所以只能改写源码。 */
+  if (vditor) {
+    const imgPanel = document.createElement("div");
+    imgPanel.id = "artImgSizePanel";
+    imgPanel.style.cssText = "position:fixed;z-index:95;display:none;align-items:center;gap:4px;padding:5px 8px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 8px 28px rgba(15,23,42,.18);white-space:nowrap";
+    imgPanel.innerHTML = `<span style="font-size:11px;color:#64748b;margin-right:2px">图片宽度</span>`
+      + ["25%", "50%", "75%", "100%"].map(w =>
+        `<button class="btn" data-w="${w}" style="padding:3px 8px;font-size:11px">${w}</button>`).join("")
+      + `<button class="btn" data-w="custom" style="padding:3px 8px;font-size:11px">自定义</button>`
+      + `<button class="btn" data-w="reset" style="padding:3px 8px;font-size:11px">原图</button>`;
+    mask.appendChild(imgPanel);
+    let pickedImg = null;
+    const hideImgPanel = () => {
+      imgPanel.style.display = "none";
+      if (pickedImg) { try { pickedImg.style.outline = ""; } catch (_) {} }
+      pickedImg = null;
+    };
+    const decodeEntities = s => {
+      const t = document.createElement("textarea");
+      t.innerHTML = String(s || "");
+      return t.value;
+    };
+    const escapeRe = s => String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const imgSrc = el => el.getAttribute("src") || "";
+    /* 源码里与 DOM 中同 src 的图片按出现顺序一一对应，返回每处的起止位置与类型 */
+    const imageSpans = (md, src) => {
+      const out = [];
+      const mdRe = new RegExp(
+        "!\\[([^\\]]*)\\]\\(\\s*<?(" + escapeRe(src) + ")>?(?:\\s+(?:\"[^\"]*\"|'[^']*'))?\\s*\\)", "g");
+      let m;
+      while ((m = mdRe.exec(md))) {
+        out.push({ start: m.index, end: mdRe.lastIndex, kind: "md", alt: m[1], src: m[2] });
+      }
+      const tagRe = /<img\b[^>]*>/gi;
+      while ((m = tagRe.exec(md))) {
+        const tag = m[0];
+        const sm = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+        const tsrc = sm ? (sm[1] ?? sm[2] ?? sm[3] ?? "") : "";
+        if (tsrc === src || decodeEntities(tsrc) === src) {
+          out.push({ start: m.index, end: tagRe.lastIndex, kind: "html", tag });
+        }
+      }
+      out.sort((a, b) => a.start - b.start);
+      return out;
+    };
+    const mdImgToHtml = (hit, width) => {
+      const alt = String(hit.alt || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+      return `<img src="${String(hit.src).replace(/"/g, "&quot;")}"`
+        + (alt ? ` alt="${alt}"` : "")
+        + ` style="width:${width};max-width:100%;height:auto">`;
+    };
+    const setHtmlImgWidth = (tag, width) => {
+      let t = tag.replace(/\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+      const st = t.match(/\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      let style = st ? (st[1] ?? st[2] ?? "") : "";
+      style = style.replace(/(?:^|;)\s*(?:width|max-width|height)\s*:[^;]*/gi, "")
+        .replace(/;{2,}/g, ";").replace(/^;+|;+$/g, "").trim();
+      const extra = `width:${width};max-width:100%;height:auto`;
+      const merged = style ? `${style.replace(/;?$/, ";")}${extra}` : extra;
+      return st
+        ? t.replace(st[0], ` style="${merged.replace(/"/g, "&quot;")}"`)
+        : t.replace(/^<img\b/i, `<img style="${merged}"`);
+    };
+    const htmlImgToMd = tag => {
+      const sm = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+      const am = tag.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+      const src = sm ? (sm[1] ?? sm[2] ?? sm[3] ?? "") : "";
+      if (!src) return tag;
+      const alt = am ? (am[1] ?? am[2] ?? am[3] ?? "") : "";
+      return `![${alt}](${src})`;
+    };
+    const applyImgWidth = width => {
+      if (!vditor || !pickedImg) return;
+      if (width != null) {
+        /* Vditor 只把「独占一段」的 HTML 图片渲染成块；和文字混排或是链接图片
+           改写后会变成可见的 HTML 源码，这里直接拦截并提示。 */
+        if (pickedImg.closest("a")) {
+          toast("这张图片带了跳转链接，请先取消链接再调大小", false); return;
+        }
+        if (!pickedImg.closest(".vditor-wysiwyg__preview")) {
+          const p = pickedImg.closest("p");
+          if (p) {
+            const clone = p.cloneNode(true);
+            clone.querySelectorAll("img").forEach(i => i.remove());
+            if (clone.textContent.replace(/\u200b/g, "").trim()) {
+              toast("图片和文字在同一段，请先把图片单独放一行再调大小", false); return;
+            }
+          }
+        }
+      }
+      const src = imgSrc(pickedImg);
+      const all = [...editorHost.querySelectorAll(".vditor-reset img")];
+      const same = all.filter(i => imgSrc(i) === src);
+      const nth = same.indexOf(pickedImg);
+      if (nth < 0) return;
+      const md = vditor.getValue();
+      const hit = imageSpans(md, src)[nth];
+      if (!hit) { toast("没有定位到这张图片的源码，请刷新后再试", false); return; }
+      let repl = "";
+      if (width == null) {
+        if (hit.kind === "md") { toast("这张图片已经是原图大小"); hideImgPanel(); return; }
+        repl = htmlImgToMd(hit.tag);
+        if (repl === hit.tag) { toast("没有定位到这张图片的源码，请刷新后再试", false); return; }
+      } else {
+        repl = hit.kind === "md" ? mdImgToHtml(hit, width) : setHtmlImgWidth(hit.tag, width);
+      }
+      const next = md.slice(0, hit.start) + repl + md.slice(hit.end);
+      hideImgPanel();
+      vditor.setValue(next, false);
+      syncContentMeta();
+      toast(width == null ? "已恢复原图大小" : `图片宽度已设为 ${width}`);
+    };
+    editorHost.addEventListener("click", e => {
+      const img = e.target.closest && e.target.closest(".vditor-reset img");
+      if (!img) return;
+      editorHost.querySelectorAll(".vditor-reset img").forEach(i => { i.style.outline = ""; });
+      pickedImg = img;
+      img.style.outline = "2px solid #93c5fd";
+      imgPanel.style.display = "flex";
+      const r = img.getBoundingClientRect();
+      const pw = imgPanel.offsetWidth, ph = imgPanel.offsetHeight;
+      const left = Math.min(Math.max(8, r.left + r.width / 2 - pw / 2), window.innerWidth - pw - 8);
+      const top = r.bottom + 8 + ph > window.innerHeight - 8
+        ? Math.max(8, r.top - ph - 8) : r.bottom + 8;
+      imgPanel.style.left = left + "px";
+      imgPanel.style.top = top + "px";
+    });
+    imgPanel.addEventListener("click", async e => {
+      const btn = e.target.closest && e.target.closest("button[data-w]");
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      let w = btn.dataset.w;
+      if (w === "custom") {
+        const out = await uiForm([{
+          key: "w", label: "图片宽度（如 50% 或 480px）", required: true,
+          value: "50%", placeholder: "50%",
+        }], { title: "自定义图片宽度", okText: "应用" });
+        if (!out) return;
+        w = out.w.trim();
+        if (!/^\d+(?:\.\d+)?(?:%|px)?$/.test(w)) { toast("宽度格式：50% 或 480px", false); return; }
+        if (!/[%a-z]/i.test(w)) w += "%";
+      }
+      applyImgWidth(w === "reset" ? null : w);
+    });
+    /* 点击其他区域或滚动弹窗时收起尺寸条 */
+    mask.addEventListener("click", e => {
+      if (imgPanel.style.display === "none") return;
+      if (imgPanel.contains(e.target)) return;
+      if (e.target.closest && e.target.closest(".vditor-reset img")) return;
+      hideImgPanel();
+    });
+    const scroller = editorHost.closest("div[style*='overflow-y:auto']");
+    if (scroller) scroller.addEventListener("scroll", hideImgPanel, { passive: true });
+  }
   /* Vditor 原生只监听正文 <pre> 的 drop；拖到工具栏/内边距时转发过去，
      避免用户“拖了图片但没反应”。 */
   editorHost.addEventListener("dragover", (e) => {
@@ -4838,7 +5171,6 @@ async function showArticleDetail(id) {
       const body = {
         title: mask.querySelector("#art_title").value,
         article_state: mask.querySelector("#art_state").value,
-        article_type: mask.querySelector("#art_type").value,
         origin: mask.querySelector("#art_origin").value,
         publish_url: mask.querySelector("#art_url").value,
         summary: mask.querySelector("#art_summary").value,
@@ -5143,7 +5475,7 @@ async function openArticleCreateModal() {
       formBox.innerHTML = `
         <div style="font-size:12px;color:#64748b;margin-bottom:6px">
           上传本地文章文件（txt / md / csv / pdf / docx / xlsx，可多选，一次最多 20 个）；
-          <b>文件名将作为文章标题</b>，正文自动解析入库，状态为「待发布」。
+          <b>文件名将作为文章标题</b>，正文自动解析入库，状态为「草稿」。
         </div>
         <div id="al_drop" style="border:2px dashed #cbd5e1;border-radius:12px;padding:28px;text-align:center;cursor:pointer;transition:all .15s">
           <div style="font-size:28px;margin-bottom:6px">📄</div>
@@ -5220,7 +5552,7 @@ async function openArticleCreateModal() {
     } else {
       formBox.innerHTML = `
         ${fld("文章标题（必填）", `<input type="text" id="ap_title" maxlength="300" style="${inputSt}">`)}
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div style="display:grid;grid-template-columns:1fr;gap:12px">
           ${fld("发布平台", `<select id="ap_platform" style="${inputSt}">
             <option value="weixin">微信公众号</option><option value="toutiao">今日头条</option>
             <option value="baijiahao">百家号</option><option value="zhihu">知乎</option>
@@ -5232,7 +5564,6 @@ async function openArticleCreateModal() {
             <option value="other">其他平台（手动填写）</option>
           </select>
           <input type="text" id="ap_platform_other" placeholder="输入平台名称，如：雪球 / 36氪 / 虎嗅…" style="${inputSt};margin-top:6px;display:none">`)}
-          ${fld("类型", `<select id="ap_type" style="${inputSt}"><option value="normal">常规</option><option value="promo">宣传文章</option></select>`)}
         </div>
         ${fld("发布链接（必填，粘贴已发布的线上地址，粘贴后可一键抓取标题和正文）", `
           <div style="display:flex;gap:8px">
@@ -5295,7 +5626,6 @@ async function openArticleCreateModal() {
             body: JSON.stringify({
               brand_id: BRAND_ID, title, publish_url: url,
               publish_platform: platFinal,
-              article_type: formBox.querySelector("#ap_type").value,
               content: formBox.querySelector("#ap_content").value,
               tags: [],
               query_id: mask.querySelector("#ac_query").value,
@@ -5640,7 +5970,7 @@ function _openGenLogOverlay() {
     try {
       const st = await adminApi("/articles/generate/status");
       append(st.log || []);
-      if (st.status === "done") { append(["✔ 生成完成，文章已入库（待发布）"]); finish(true); }
+      if (st.status === "done") { append(["✔ 生成完成，文章已入库（草稿）"]); finish(true); }
       else if (st.status === "failed") { append(["✘ 生成失败：" + (st.error || "未知错误")]); finish(false); }
       else if (st.status === "idle") { append(["✘ 任务已中断（后台服务重启过）"]); finish(false); }
     } catch (e) { /* 瞬时网络错误忽略，下一轮再取 */ }
@@ -5657,7 +5987,7 @@ function _pollArticleGen() {
       const st = await adminApi("/articles/generate/status");
       if (st.status === "done") {
         clearInterval(timer);
-        toast("AI 文章生成完成，已入库（待发布）");
+        toast("AI 文章生成完成，已入库（草稿）");
         if (state.view === "articles") renderArticles();
       } else if (st.status === "failed") {
         clearInterval(timer);
@@ -7358,101 +7688,11 @@ function collectorPlatformTable(rows) {
   )}</div>`;
 }
 
-function collectorHostTokenCard(devices) {
-  const rows = (devices || []).map(d => [
-    `<b>${esc(d.name || d.id)}</b><div class="hint">${esc(d.id)}</div>`,
-    `${esc(d.model || "-")}<div class="hint">Helper ${esc(d.helper_version || "-")}</div>`,
-    esc((d.last_seen || "-").replace("T", " ").slice(0, 19)),
-    rowBtn("生成 8h Token", `createHostToken('${esc(d.id)}','${esc(d.name || d.id).replace(/'/g, "&#39;")}')`) +
-      rowBtn("已发 Token", `showHostTokens('${esc(d.id)}','${esc(d.name || d.id).replace(/'/g, "&#39;")}')`),
-  ]);
-  return `<div class="card" style="margin-bottom:16px">
-    <div class="card-title"><h3>Host 接入（Android 采集主机）</h3><span>短时令牌 · 只显示一次</span></div>
-    <div class="notice" style="margin-bottom:12px">
-      Host Agent 使用独立的 <span class="code">abht_</span> 令牌，只能调用 host-commands / 环境检查 / 任务状态，
-      不能调用 Helper 的分享上报接口。默认 8 小时，最长 24 小时，可单独吊销。
-      生成后写入 Host 机器的用户环境变量 <span class="code">ANSWERBIT_HOST_TOKEN</span>，不要写进仓库或脚本。
-    </div>
-    ${table(["设备", "型号 / Helper", "最近在线", "操作"], rows, "暂无已绑定设备；先在采集页扫码绑定 Helper")}
-  </div>`;
-}
-
-function hostTokenMask(title, bodyHtml) {
-  document.querySelectorAll("#hostTokenMask").forEach(m => m.remove());
-  const mask = document.createElement("div");
-  mask.id = "hostTokenMask";
-  mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:90;display:flex;align-items:center;justify-content:center";
-  mask.innerHTML = `<div style="width:680px;max-width:94vw;max-height:86vh;overflow:auto;background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.25);padding:20px 22px">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <h3 style="margin:0;font-size:16px">${esc(title)}</h3>
-      <button class="btn" onclick="document.querySelectorAll('#hostTokenMask').forEach(m => m.remove())">关闭</button>
-    </div>${bodyHtml}</div>`;
-  document.body.appendChild(mask);
-  mask.onclick = e => { if (e.target === mask) mask.remove(); };
-  return mask;
-}
-
-async function createHostToken(deviceId, deviceName) {
-  try {
-    const r = await adminApi(`/farm/devices/${encodeURIComponent(deviceId)}/host-tokens`, {
-      method: "POST", body: JSON.stringify({ ttl_hours: 8 }),
-    });
-    const mask = hostTokenMask(`Host Token · ${deviceName}`, `
-      <div class="notice" style="border-left-color:#f59e0b;margin-bottom:12px">
-        明文只显示这一次。请立即复制到 Host 机器的用户环境变量
-        <span class="code">ANSWERBIT_HOST_TOKEN</span>，关闭后无法再次查看。
-      </div>
-      <div style="display:flex;gap:8px">
-        <input id="htValue" readonly value="${esc(r.token)}" style="flex:1;border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;font-size:12px;font-family:monospace">
-        <button class="btn primary" id="htCopy">复制</button>
-      </div>
-      <div class="hint" style="margin-top:10px">设备 ${esc(deviceId)} · 生效至 ${esc((r.expires_at || "").replace("T", " ").slice(0, 19))}</div>`);
-    mask.querySelector("#htCopy").onclick = async () => {
-      const inp = mask.querySelector("#htValue");
-      inp.select();
-      try { await navigator.clipboard.writeText(inp.value); toast("Host Token 已复制"); }
-      catch (e) { document.execCommand("copy"); toast("Host Token 已复制"); }
-    };
-  } catch (e) {
-    toast(`生成失败：${e.message}`, false);
-  }
-}
-
-async function showHostTokens(deviceId, deviceName) {
-  try {
-    const d = await adminApi(`/farm/devices/${encodeURIComponent(deviceId)}/host-tokens`);
-    const rows = (d.list || []).map(t => [
-      esc((t.created_at || "-").replace("T", " ").slice(0, 19)),
-      esc((t.expires_at || "-").replace("T", " ").slice(0, 19)),
-      esc((t.last_used_at || "-").replace("T", " ").slice(0, 19)),
-      t.revoked_at ? '<span class="tag red">已吊销</span>' : '<span class="tag green">有效</span>',
-      t.revoked_at ? "-" : rowBtn("吊销", `revokeHostToken('${esc(deviceId)}','${esc(t.id)}')`),
-    ]);
-    hostTokenMask(`已发 Host Token · ${deviceName}`,
-      table(["创建", "到期", "最后使用", "状态", "操作"], rows, "暂无 Host Token"));
-  } catch (e) {
-    toast(`读取失败：${e.message}`, false);
-  }
-}
-
-async function revokeHostToken(deviceId, tokenId) {
-  const ok = await uiConfirm("确认吊销该 Host Token？吊销后 Host Agent 立即失效。");
-  if (!ok) return;
-  try {
-    await adminApi(`/farm/devices/${encodeURIComponent(deviceId)}/host-tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
-    toast("Host Token 已吊销");
-    document.querySelectorAll("#hostTokenMask").forEach(m => m.remove());
-  } catch (e) {
-    toast(`吊销失败：${e.message}`, false);
-  }
-}
-
 async function renderCollectorSettings() {
-  const [list, dl, caps, hostDevices] = await Promise.all([
+  const [list, dl, caps] = await Promise.all([
     adminApi(`/collector/platforms?brand_id=${encodeURIComponent(BRAND_ID)}`),
     api("/api/collect-share/download/collector/info").catch(() => ({ available: false })),
     api("/api/collect-share/capabilities").catch(() => ({ server_browser: { available: false, reason: "无法读取服务端能力" } })),
-    adminApi("/farm/devices?status=active").catch(() => ({ list: [] })),
   ]);
   state.collectorPlatforms = list.platforms || [];
   state.collectorCollectPlatforms = list.collect_platforms || [];
@@ -7466,7 +7706,6 @@ async function renderCollectorSettings() {
       canCreate ? `<button class="btn primary" onclick="openCollectorPlatformForm()">+ 新增 AI 平台</button>` : ""
     )}
     ${collectorDownloadCard(dl, caps)}
-    ${collectorHostTokenCard(hostDevices.list || [])}
     <div class="card" style="margin-bottom:16px">
       <div class="card-title"><h3>平台列表</h3><span>共 ${state.collectorPlatforms.length} 个平台</span></div>
       ${collectorPlatformTable(state.collectorPlatforms)}
@@ -8216,10 +8455,17 @@ async function renderManagers() {
     const f = NAV_PERMS.find(x => x[0] === k);
     return f ? `<span class="tag">${esc(f[1])}</span>` : "";
   }).join(" ") || '<span style="color:#94a3b8">未授权任何栏目</span>';
+  const brandName = id => (state.meta?.brands || []).find(b => b.id === id)?.brand_name || id;
+  const brandsTag = x => {
+    if (x.is_super || x.brand_ids == null) return '<span class="tag green">全部品牌</span>';
+    if (!x.brand_ids.length) return '<span class="tag" style="background:#fee2e2;color:#dc2626">无品牌</span>';
+    return x.brand_ids.map(id => `<span class="tag blue">${esc(brandName(id))}</span>`).join(" ");
+  };
   const rows = state.managers.map(x => `<tr>
     <td>${x.id}</td>
     <td><b>${esc(x.username)}</b>${x.is_super ? ' <span class="tag blue">超级管理员</span>' : ""}</td>
     <td style="max-width:420px">${x.is_super ? '<span style="color:#64748b">全部栏目 + 管理员管理</span>' : permsTag(x.perms)}</td>
+    <td style="max-width:360px">${brandsTag(x)}</td>
     <td>${x.enabled ? '<span class="tag blue">启用</span>' : '<span class="tag" style="background:#fee2e2;color:#dc2626">停用</span>'}</td>
     <td>${esc(x.last_login_at ? String(x.last_login_at).replace("T", " ").slice(0, 19) : "从未登录")}</td>
     <td>${esc(x.remark || "—")}</td>
@@ -8232,12 +8478,12 @@ async function renderManagers() {
       <div class="card-title"><h3>管理员账号</h3>${rowBtn("＋ 新建管理员", "openManagerModal()", "primary")}</div>
       <div style="overflow-x:auto">
       <table>
-        <thead><tr><th>ID</th><th>用户名</th><th>栏目权限</th><th>状态</th><th>最后登录</th><th>备注</th><th>操作</th></tr></thead>
+        <thead><tr><th>ID</th><th>用户名</th><th>栏目权限</th><th>品牌权限</th><th>状态</th><th>最后登录</th><th>备注</th><th>操作</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       </div>
     </div>
-    <div class="notice">给普通管理员勾选「可查看栏目」后，其登录后台只能看到被授权的栏目（「设置」类栏目与「操作日志」同样按此授权）；未授权的接口在后端也会被拒绝（403）。仅超级管理员可见每行的「Skill 接入」入口，可管理该管理员的访问令牌（含有效期）与调用记录。</div>`;
+    <div class="notice">给普通管理员勾选「可查看栏目」后，其登录后台只能看到被授权的栏目（「设置」类栏目与「操作日志」同样按此授权）；未授权的接口在后端也会被拒绝（403）。「品牌权限」勾选「全部品牌」= 不限制；不勾时可指定品牌，后台品牌切换、数据接口与 MCP 令牌都会按该范围隔离。仅超级管理员可见每行的「Skill 接入」入口，可管理该管理员的访问令牌（含有效期）与调用记录。</div>`;
 }
 
 function closeManagerModal() {
@@ -8254,7 +8500,15 @@ function openManagerModal(id) {
   const lbSt = "display:block;font-size:12px;color:#64748b;margin:12px 0 4px";
   const cb = NAV_PERMS.map(([k, label]) =>
     `<label style="display:inline-flex;align-items:center;gap:5px;margin:3px 14px 3px 0;font-size:13px;white-space:nowrap">
-      <input type="checkbox" class="mg-perm" value="${k}" ${item && (item.perms || []).includes(k) ? "checked" : ""} ${isSuperRow ? "disabled" : ""}>${label}</label>`).join("");
+      <input type="checkbox" class="mg-perm" value="${k}" ${item && (item.perms || []).includes(k) ? "checked" : ""} ${isSuperRow ? "disabled" : ""}>${label}${k === "styleProfiles" ? "（含核验标准 / 参考格式）" : ""}</label>`).join("");
+  /* 品牌权限：null/未设置 = 全部品牌；[] = 无品牌；[id...] = 指定品牌 */
+  const allBrandsAllowed = !item || item.brand_ids == null;
+  const selectedBrandIds = new Set(item && Array.isArray(item.brand_ids) ? item.brand_ids : []);
+  const allBrands = state.meta?.brands || [];
+  const brandCb = allBrands.map(b =>
+    `<label style="display:inline-flex;align-items:center;gap:5px;margin:3px 14px 3px 0;font-size:13px;white-space:nowrap">
+      <input type="checkbox" class="mg-brand" value="${esc(b.id)}" ${selectedBrandIds.has(b.id) ? "checked" : ""} ${allBrandsAllowed || isSuperRow ? "disabled" : ""}>${esc(b.brand_name)}</label>`).join("")
+    || '<span style="font-size:12px;color:#94a3b8">暂无可选品牌</span>';
   const mask = document.createElement("div");
   mask.id = "mgMask";
   mask.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:90;display:flex;align-items:center;justify-content:center;overflow:auto";
@@ -8268,6 +8522,11 @@ function openManagerModal(id) {
       <input id="mg-pass" type="password" style="${inSt}" placeholder="${item ? "不修改密码请留空" : "设置登录密码"}" ${isSuperRow ? "disabled" : ""}>
       <label style="${lbSt}">可查看栏目（全部不勾 = 登录后看不到任何栏目）</label>
       <div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;max-height:180px;overflow:auto">${cb}</div>
+      <label style="${lbSt}">可查看品牌</label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;${isSuperRow ? "color:#94a3b8" : "cursor:pointer"}">
+        <input id="mg-all-brands" type="checkbox" ${allBrandsAllowed ? "checked" : ""} ${isSuperRow ? "disabled" : ""}>全部品牌（不限制）</label>
+      <div id="mg-brand-list" style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;max-height:150px;overflow:auto;margin-top:6px;${allBrandsAllowed ? "opacity:.55" : ""}">${brandCb}</div>
+      <div style="font-size:12px;color:#94a3b8;margin-top:4px">不勾「全部品牌」时只显示选中的品牌；一个都不选 = 登录后看不到任何品牌数据。</div>
       <label style="display:flex;align-items:center;gap:6px;margin-top:12px;font-size:13px;cursor:pointer;${lockEnabled ? "color:#94a3b8;cursor:not-allowed" : ""}">
         <input id="mg-en" type="checkbox" ${!item || item.enabled ? "checked" : ""} ${lockEnabled ? "disabled" : ""}>启用该账号</label>
       ${isSelf ? '<div style="font-size:12px;color:#94a3b8;margin-top:4px">不能启用/停用自己的账号</div>' : ""}
@@ -8278,6 +8537,17 @@ function openManagerModal(id) {
       </div>
     </div>`;
   document.body.appendChild(mask);
+  const allBrandsCb = document.getElementById("mg-all-brands");
+  const brandList = document.getElementById("mg-brand-list");
+  const syncBrandChecks = () => {
+    const all = allBrandsCb.checked;
+    brandList.style.opacity = all ? ".55" : "1";
+    brandList.querySelectorAll(".mg-brand").forEach(el => {
+      if (!isSuperRow) el.disabled = all;
+    });
+  };
+  allBrandsCb.addEventListener("change", syncBrandChecks);
+  syncBrandChecks();
   setTimeout(() => document.getElementById("mg-user").focus(), 50);
 }
 
@@ -8285,14 +8555,22 @@ async function saveManager(id) {
   const username = document.getElementById("mg-user").value.trim();
   const password = document.getElementById("mg-pass").value;
   const perms = [...document.querySelectorAll(".mg-perm:checked")].map(x => x.value);
+  const allBrands = document.getElementById("mg-all-brands").checked;
+  const brand_ids = allBrands ? null : [...document.querySelectorAll(".mg-brand:checked")].map(x => x.value);
   const enabled = document.getElementById("mg-en").checked;
   if (!username) return toast("请输入用户名", false);
   if (!id && !password) return toast("请设置登录密码", false);
+  if (!allBrands && !brand_ids.length) {
+    const ok = await uiConfirm("未选择任何品牌，该管理员登录后将看不到任何品牌数据。确定保存？", {
+      title: "确认品牌权限", okText: "仍然保存",
+    });
+    if (!ok) return;
+  }
   try {
     if (id) {
-      await adminApi(`/managers/${id}`, { method: "PUT", body: JSON.stringify({ password, perms, enabled }) });
+      await adminApi(`/managers/${id}`, { method: "PUT", body: JSON.stringify({ password, perms, brand_ids, enabled }) });
     } else {
-      await adminApi("/managers", { method: "POST", body: JSON.stringify({ username, password, perms, enabled }) });
+      await adminApi("/managers", { method: "POST", body: JSON.stringify({ username, password, perms, brand_ids, enabled }) });
     }
     closeManagerModal();
     toast("已保存");
@@ -8319,7 +8597,7 @@ async function delManager(id) {
 
 /* ---------------- MCP 接入（令牌 + 分页调用记录） ---------------- */
 const MCP_MOD_KEYS = ["prompts", "styleProfiles", "knowledge", "articles", "records"];
-const MCP_MOD_NAMES = { prompts: "用户提问", styleProfiles: "风格画像", knowledge: "知识库", articles: "内容管理", records: "回答记录" };
+const MCP_MOD_NAMES = { prompts: "用户提问", styleProfiles: "风格画像", knowledge: "知识库", articles: "内容管理", records: "回答记录", metricDefs: "AI判定指标（只读）" };
 
 function fmtMcpTime(s) {
   return s ? String(s).replace("T", " ").slice(0, 16) : "—";
@@ -8620,7 +8898,7 @@ function renderSkillGenForm() {
       <option value="0">永久有效</option>
     </select>
     <div style="font-size:12px;color:#94a3b8;margin-top:10px;line-height:1.6">
-      令牌权限 = 该管理员已有的栏目权限。Skill 按权限开放风格画像、知识库、内容管理、回答记录、核验标准和商品卡等模块。
+      令牌权限 = 该管理员已有的栏目权限。Skill 按权限开放风格画像（含核验标准、参考格式）、知识库、内容管理、回答记录、商品卡等模块。
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
       <button class="btn" onclick="skillCancelGen()">取消</button>
@@ -8722,7 +9000,7 @@ async function delMcpToken(id) {
 }
 
 /* ---------------- Hash 路由：#/栏目名 或 #/articles/子标签 ---------------- */
-const ART_TAB_KEYS = ["all", "draft", "pending_review", "tracked", "publishing", "reviewing", "adjusted", "failed", "generating", "user", "promo"];
+const ART_TAB_KEYS = ["all", "draft", "pending_review", "tracked", "published", "publishing", "reviewing", "generating", "deprecated"];
 
 function parseHash() {
   const raw = decodeURIComponent(String(location.hash || "").replace(/^#\/?/, "")).trim();
@@ -8819,6 +9097,15 @@ async function refreshNavBadges(preloaded = null) {
 
 async function bootApp() {
   await loadMeta();
+  const brands = state.meta?.brands || [];
+  if (!brands.length) {
+    document.getElementById("brandName").textContent = "无可用品牌";
+    document.getElementById("brandAvatar").textContent = "—";
+    document.getElementById("app").innerHTML = `
+      ${viewHead("无可用品牌", "当前账号未分配可查看的品牌")}
+      <div class="notice">请联系超级管理员，在「管理员管理 → 编辑 → 可查看品牌」中为该账号分配至少一个品牌。</div>`;
+    return;
+  }
   const boot = parseHash(); // 刷新后停在原来的栏目
   await switchView(boot.view || firstAllowed(), { fromHash: true });
   setHash(state.view, state.view === "articles" ? artState.tab : ""); // 首次进入补上 #/xxx，地址栏可直接收藏

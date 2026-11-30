@@ -115,6 +115,9 @@ class SharePlatformAdapter:
     answer_selectors: list[str] = field(default_factory=list)
     # 无文字/aria/title 的纯图标按钮（千问 div.cursor-pointer、Kimi .icon-button）。
     share_icon_selectors: list[str] = field(default_factory=list)
+    # 平台改版后已确定的分享入口。命中时跳过点击前的“复制链接”全量扫描，
+    # 避免在千问大页面上白耗 deadline（2026-11-27 新版工具栏）。
+    preemptive_trigger_selectors: list[str] = field(default_factory=list)
     # 一条 assistant 回答/轮次的容器；用于把扫描限制在当前消息行。
     message_selectors: list[str] = field(default_factory=list)
     # 豆包等平台点击分享入口后才出现“复制链接”，点击前扫描既无效又可能
@@ -127,12 +130,14 @@ def _adapter(code: str, triggers: list[str] | None = None,
              answers: list[str] | None = None,
              icons: list[str] | None = None,
              messages: list[str] | None = None,
-             pre_copy: bool = True) -> SharePlatformAdapter:
+             pre_copy: bool = True,
+             preemptive: list[str] | None = None) -> SharePlatformAdapter:
     return SharePlatformAdapter(
         platform_code=code,
         share_trigger_selectors=triggers or [DEFAULT_TRIGGERS],
         share_copy_selectors=copies or [DEFAULT_COPIES],
         direct_copy_before_trigger=pre_copy,
+        preemptive_trigger_selectors=preemptive or [],
         share_modal_selectors=[
             '[role="dialog"]', '[role="menu"]', '[class*="share"]',
             '[class*="modal"]', '[class*="dialog"]', '[class*="popover"]',
@@ -177,7 +182,27 @@ ADAPTERS: dict[str, SharePlatformAdapter] = {
     ], icons=[".ds-button"], messages=[".ds-message"]),
     "qwen": _adapter("qwen", answers=[
         ".answer-common-card", '[class*="answer-common-card"]',
-    ], icons=["div.flex.size-6.cursor-pointer"],
+    ], triggers=[
+        # 2026-11-27 实测：千问新版回答工具栏只保留纯图标，分享入口是
+        # 第 4 个 div.flex.size-6.cursor-pointer（右箭头 SVG），没有文字/
+        # aria/title，hover 也不出 tooltip；旧版文字/aria 选择器全部扫不到。
+        'div.flex.size-6.cursor-pointer:has(svg path[d^="M512 119.168"])',
+        # 备用：分享图标紧跟在“点踩”图标（clipPath id="bad_svg__a"）后面。
+        'div.flex.size-6.cursor-pointer:has(clipPath[id="bad_svg__a"]) + div.flex.size-6.cursor-pointer',
+        # 旧版千问底部工具栏的“复制链接”直接入口；新版不存在。
+        '.bottom-operate-bar button:has-text("复制链接")',
+        '[class*="bottom-operate"] button:has-text("复制链接")',
+        DEFAULT_TRIGGERS,
+    ], icons=[
+        "div.flex.size-6.cursor-pointer",
+        'div.flex.size-6.cursor-pointer:has(svg path[d^="M512 119.168"])',
+    ],
+        # 新版工具栏存在时，不再先扫“复制链接”（千问大页面会白耗 40 秒
+        # deadline，2026-11-20 起连续失败即因此）；旧版仍走原来的直接复制。
+        preemptive=[
+            'div.flex.size-6.cursor-pointer:has(svg path[d^="M512 119.168"])',
+            'div.flex.size-6.cursor-pointer:has(clipPath[id="bad_svg__a"]) + div.flex.size-6.cursor-pointer',
+        ],
         # 一轮回答里会有“思考卡 + 最终回答卡”两个 message-card，
         # 真正的一轮边界是 chat-answers-card-wrap。
         messages=[".chat-answers-card-wrap"]),
@@ -429,6 +454,7 @@ class ShareUrlCapturer:
                 # 都不会被记录（Codex 2026-11-12 P0）。
                 # 豆包等平台复制入口在分享选择栏里，点击前扫描只会耗 deadline。
                 if (self.adapter.direct_copy_before_trigger
+                        and not self._has_preemptive_trigger()
                         and self._try_direct_copy(result, attempt_errors)):
                     return self._finish(result, started)
                 clicked = False
@@ -656,6 +682,29 @@ class ShareUrlCapturer:
                 attempt_errors.append("share_url_rejected")
                 return False
             attempt_errors.append("copy_trigger_not_found")
+        return False
+
+    def _has_preemptive_trigger(self) -> bool:
+        """平台改版后的已知分享入口是否已出现。
+
+        千问新版工具栏没有“复制链接”文字入口，点击前全量扫描会在多个
+        ancestor 容器上白耗 30-40 秒 deadline（2026-11-27）；这里只做
+        两次选择器探测，命中就直接进入分享入口点击。
+        """
+        selectors = [str(s or "").strip()
+                     for s in self.adapter.preemptive_trigger_selectors
+                     if str(s or "").strip()]
+        if not selectors:
+            return False
+        for container in self._scope_containers():
+            if self._expired():
+                return False
+            for selector in selectors:
+                try:
+                    if self._visible_first(container.locator(selector)) is not None:
+                        return True
+                except Exception:
+                    continue
         return False
 
     def _scope_button_count(self) -> int:

@@ -50,7 +50,6 @@ COLUMNS: list[tuple[str, str, str]] = [
     # articles：内容管理页新状态体系（2026-10-27 三入口改造）
     ("articles", "article_state", "VARCHAR(32) DEFAULT 'draft'"),
     ("articles", "origin", "VARCHAR(20) DEFAULT 'local'"),
-    ("articles", "article_type", "VARCHAR(20) DEFAULT 'normal'"),
     ("articles", "summary", "VARCHAR(500) DEFAULT ''"),
     ("articles", "video_script", "MEDIUMTEXT NULL"),
     ("articles", "publish_url", "VARCHAR(1000) DEFAULT ''"),
@@ -59,6 +58,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("articles", "query_id", "VARCHAR(32) DEFAULT ''"),
     ("articles", "quality_score", "INT NULL"),
     ("articles", "quality_reason", "VARCHAR(500) DEFAULT ''"),
+    # 内容管理「同步官网」状态（2026-11-25：0=未同步 / 1=已同步）
+    ("articles", "site_synced", "TINYINT(1) DEFAULT 0"),
     ("articles", "keywords", "JSON NULL"),
     ("articles", "keyword_tags", "JSON NULL"),
     # brands：品牌级核验标准（生文注入）
@@ -89,6 +90,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("collect_share_batches", "prompt_results", "JSON NULL"),
     # collect_share_batches：逐 query × 平台状态，用于分享页/桌面端渠道配色
     ("collect_share_batches", "platform_results", "JSON NULL"),
+    # ---- 后台管理员品牌权限（2026-11-27）：NULL=全部品牌；[]=无；[id...]=指定 ----
+    ("admin_users", "brand_ids", "JSON NULL"),
     # ---- MCP / Skill 接入（2026-11-03）：业务数据按管理员归属 ----
     ("style_profiles", "owner_admin_id", "INT DEFAULT 0"),
     ("style_profiles", "owner_admin_name", "VARCHAR(64) DEFAULT ''"),
@@ -414,6 +417,22 @@ def upgrade() -> list[str]:
             conn.execute(text(sql))
             done.append(sql)
             added.add((table, column))
+
+        # 2026-11-27 内容管理下线文章「类型」（常规/宣传文章）：删除历史列
+        if "article_type" in _existing_columns(conn, "articles"):
+            sql = "ALTER TABLE articles DROP COLUMN article_type"
+            conn.execute(text(sql))
+            done.append(sql)
+
+        # 2026-11-27 内容管理状态精简：下线「已调整 / 生成失败」，历史文章统一并回「草稿」
+        if "article_state" in _existing_columns(conn, "articles"):
+            sql = (
+                "UPDATE articles SET article_state = 'draft' "
+                "WHERE article_state IN ('adjusted', 'failed')"
+            )
+            moved = conn.execute(text(sql)).rowcount
+            if moved:
+                done.append(f"{sql}  # {moved} 行")
 
         if engine.dialect.name == "mysql":
             for table, column, ddl in COLUMN_TYPE_CHANGES:

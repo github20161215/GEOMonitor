@@ -461,9 +461,8 @@ class Article(Base):
     keyword_tags = Column(JSON, default=list)
     status = Column(Integer, default=1)
     # 新状态体系（对齐内容管理页 Tab；与旧 status 互不影响）
-    article_state = Column(String(32), default="draft")  # draft 待发布/pending_review 待审核/generating 生成中/publishing 发布中/reviewing 审核中/adjusted 已调整/failed 生成失败/published 已发布
+    article_state = Column(String(32), default="draft")  # draft 草稿/pending_review 待审核/generating 生成中/publishing 发布中/reviewing 审核中/tracked 已追踪/published 已发布/deprecated 已弃用
     origin = Column(String(20), default="local")         # ai=AI生成 / local=本地导入 / published=已发布导入
-    article_type = Column(String(20), default="normal")  # normal 常规 / promo 宣传文章
     summary = Column(String(500), default="")            # 摘要
     publish_url = Column(String(1000), default="")       # 发布链接（导入已发布/发布后登记）
     generate_error = Column(String(500), default="")     # 生成失败原因
@@ -471,6 +470,7 @@ class Article(Base):
     query_id = Column(String(32), default="")             # 关联的提问（prompts.id；空 = 不关联）
     quality_score = Column(Integer, nullable=True)        # AI 按核验标准打的分（0-100，null = 未评分）
     quality_reason = Column(String(500), default="")      # 评分依据摘要
+    site_synced = Column(Integer, default=0)              # 官网同步状态（0=未同步 / 1=已同步，运营手动标记）
     template_type = Column(Integer, default=0)
     source = Column(Integer, default=3)
     ref_count = Column(Integer, default=0)
@@ -823,7 +823,8 @@ class CreditLedger(Base):
 
 class AdminUser(Base):
     """后台管理员账号。id=1 固定为超级管理员（admin/admin），拥有全部权限；
-    普通管理员按 perms（栏目 key 列表）授权可查看的栏目与操作日志。"""
+    普通管理员按 perms（栏目 key 列表）授权可查看的栏目与操作日志，
+    按 brand_ids（可查看品牌 ID 列表）限制品牌范围。"""
 
     __tablename__ = "admin_users"
 
@@ -832,6 +833,8 @@ class AdminUser(Base):
     password_hash = Column(String(128), nullable=False)
     is_super = Column(Boolean, default=False)
     perms = Column(JSON, default=list)  # 栏目 key 列表，超管忽略
+    # 品牌范围：NULL=全部品牌（兼容历史账号）；[]=无品牌；[id...]=指定品牌
+    brand_ids = Column(JSON, nullable=True)
     enabled = Column(Boolean, default=True)
     remark = Column(String(200), default="")
     last_login_at = Column(DateTime, nullable=True)

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from . import collector
 from . import failures as failures_svc
 from . import models as m
+from .platforms import default_chat_url
 from .timeutil import now_cn
 
 ACTIVE_BATCH_STATUSES = ("assigned", "running", "incomplete", "failed")
@@ -48,15 +49,12 @@ def required_platforms(db: Session, brand_id: str, prompt_ids: list[str]) -> lis
     codes = [c for c in codes if c in enabled_codes and c not in disabled_codes]
     names = {p.code: p.name for p in platform_rows}
     cfgs = {c.platform_code: (c.execution_config or {}) for c in cfg_rows}
-    # 搜索结果页平台没有「对话页」概念，用固定入口占位；旧服务端/旧配置
-    # 即使没填 chat_url 也能进入采集流程。
-    default_chat_urls = {
-        "baidu_ai": "https://www.baidu.com/s?ie=utf-8&wd=百度AI",
-    }
+    # 旧服务端/旧配置即使没填 chat_url，内置平台也回退到默认对话页地址，
+    # 避免桌面小助手显示「未配置对话页」后无法登录/开始采集。
     return [
         {"code": code, "name": names.get(code, code),
          "chat_url": (cfgs.get(code) or {}).get("chat_url", "")
-                     or default_chat_urls.get(code, "")}
+                     or default_chat_url(code)}
         for code in codes
     ]
 

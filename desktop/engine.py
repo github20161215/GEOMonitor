@@ -21,6 +21,7 @@ try:  # 支持 python -m desktop.main 与 PyInstaller 单文件两种运行方�
         LocalCollector,
         LoginExpiredError,
         PageInitTimeout,
+        PlatformUnavailableError,
         QuotaExceededError,
         SendNotDetectedError,
         start_playwright,
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover
         LocalCollector,
         LoginExpiredError,
         PageInitTimeout,
+        PlatformUnavailableError,
         QuotaExceededError,
         SendNotDetectedError,
         start_playwright,
@@ -427,7 +429,7 @@ class Engine:
         self.log(f"已清除 {code} 的本机登录数据")
 
     def _preflight_logins(self, platforms: list[dict]) -> dict[str, str]:
-        """开跑前校验各平台真实登录态；失败清标记并抛错列出平台。"""
+        """开跑前校验各平台真实登录态；登录失效抛错列出平台，其余只跳过本批。"""
         targets = [p for p in platforms if p.get("chat_url")]
         if not targets:
             return {}
@@ -446,6 +448,11 @@ class Engine:
                 skipped[code] = reason
                 self.log(f"  ⊘ {name}：{reason}；本批跳过该平台")
                 continue
+            if self._collector.selectors_for(p).get("search_mode"):
+                # 搜索结果页平台不需要登录，没有“登录态”可校验；页面打不开时
+                # 不能把整批锁死（实际采集会按平台记录失败，其它平台照常采集）。
+                self.log(f"  ⊘ {name}：搜索结果页模式，无需登录，跳过开跑前校验")
+                continue
             if self._stop_event.is_set():
                 raise RuntimeError("用户手动停止")
             try:
@@ -458,14 +465,22 @@ class Engine:
             except CaptchaError as exc:
                 self._collector.clear_login_flag(code)
                 raise RuntimeError(f"开跑前校验触发风控（{name}）：{exc}") from exc
+            except PlatformUnavailableError as exc:
+                # 网络/代理/浏览器启动失败不是登录态问题：不摘登录标记，
+                # 只跳过本批该平台，避免“重新登录”死循环。
+                reason = str(exc)
+                skipped[code] = reason
+                self.log(f"  ⊘ {name}：{reason}；本批跳过该平台")
             except LoginExpiredError as exc:
                 self._collector.clear_login_flag(code)
                 failed.append(name or code)
                 self.log(f"  ✗ {name} 登录无效：{exc}")
             except Exception as exc:  # noqa: BLE001
-                self._collector.clear_login_flag(code)
-                failed.append(name or code)
-                self.log(f"  ✗ {name} 开跑前校验异常：{exc}")
+                # 校验过程异常（页面初始化/脚本错误等）不足以证明登录失效：
+                # 保留登录标记，本批跳过该平台，避免误锁整批。
+                reason = f"开跑前校验异常，本批跳过：{exc}"
+                skipped[code] = reason
+                self.log(f"  ⊘ {name}：{reason}")
         with self._lock:
             self._phase = ""
         if failed:
@@ -687,6 +702,28 @@ class Engine:
             self.log(f"人工验证通知失败（不影响暂停）：{exc}")
         self._safe_bring_front(page)
 
+        # 验证窗口最长 5 分钟；只提醒一次容易被错过，这里每分钟再提醒，
+        # 第 1 分钟额外再尝试一次把浏览器置前，之后只出声+右下角提醒，
+        # 避免用户在操作其它窗口时被反复抢焦点。
+        reminder_stop = threading.Event()
+
+        def _reminder_loop() -> None:
+            for idx in range(1, 6):
+                if reminder_stop.wait(60.0):
+                    return
+                if not self._verification:
+                    return
+                try:
+                    remaining = max(0, int(deadline - time.time()))
+                    self.log(f"人工验证仍未完成：再次提醒（剩余约 {remaining} 秒）")
+                    self._notify_verification(name, query)
+                    if idx == 1:
+                        self._safe_bring_front(page)
+                except Exception:  # noqa: BLE001
+                    return
+
+        threading.Thread(target=_reminder_loop, daemon=True).start()
+
         result = "timeout"
         try:
             while time.time() < deadline:
@@ -742,6 +779,7 @@ class Engine:
                             0, int(deadline - time.time()))
                 self._stop_event.wait(1.0)
         finally:
+            reminder_stop.set()
             if result == "verified":
                 try:
                     self._collector.last_verification_wait_secs = max(
@@ -858,33 +896,69 @@ class Engine:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _safe_bring_front(self, page) -> None:
+    def _safe_bring_front(self, page, *, focus_app: bool = True) -> None:
+        """把采集助手窗口（可选）和当前平台的浏览器窗口拉到前台。
+
+        浏览器最后置前，保证验证码/滑块窗口在最上层；助手窗口自动滚动到
+        验证卡片，用户即使先看助手也能点「打开验证窗口」。
+        """
         try:
             page.bring_to_front()
         except Exception:  # noqa: BLE001
             pass
         if os.name != "nt":
             return
-        try:
-            code = ""
-            with self._lock:
-                code = str((self._verification or {}).get("verification_platform") or "")
-            if code:
-                self._focus_browser_window(code)
-        except Exception:  # noqa: BLE001
-            pass
+        code = ""
+        with self._lock:
+            code = str((self._verification or {}).get("verification_platform") or "")
+        app_ok = False
+        if focus_app:
+            try:
+                app_ok = self._focus_app_window()
+            except Exception:  # noqa: BLE001
+                app_ok = False
+        browser_ok = False
+        if code:
+            try:
+                browser_ok = self._focus_browser_window(code)
+            except Exception:  # noqa: BLE001
+                browser_ok = False
+            if browser_ok:
+                self.log(f"已把 {code} 的采集浏览器窗口置前，请完成验证")
+            else:
+                self.log(
+                    f"未找到 {code} 的采集浏览器窗口（可能已关闭）；"
+                    "请查看采集助手的验证提示，或重新打开该平台"
+                )
+        elif app_ok:
+            self.log("已把采集助手窗口置前")
 
-    def _focus_browser_window(self, platform_code: str) -> None:
-        """把对应平台档案的 Chrome/Edge 窗口强制拉到前台。
+    def _focus_app_window(self) -> bool:
+        """把采集助手窗口（--app 窗口）置前；--no-window 模式或失败返回 False。"""
+        if os.name != "nt":
+            return False
+        return self._focus_windows_for_profile(
+            os.path.join(self.app_dir, "window_profile"))
+
+    def _focus_browser_window(self, platform_code: str) -> bool:
+        """把对应平台档案的 Chrome/Edge 窗口强制拉到前台。"""
+        if os.name != "nt":
+            return False
+        return self._focus_windows_for_profile(
+            self._collector.profile_dir(platform_code))
+
+    def _focus_windows_for_profile(self, profile_dir_path: str) -> bool:
+        """按 user-data-dir 找到浏览器进程，恢复/置顶并闪烁任务栏。
 
         page.bring_to_front() 只切浏览器内的标签页；Windows 不允许后台进程
         直接抢焦点时，窗口仍会留在后面。这里按 user-data-dir 找到浏览器进程，
-        再用 Win32 枚举顶层窗口并恢复/置顶。
+        再用 Win32 枚举顶层窗口并恢复/置顶；同时 FlashWindowEx 闪任务栏，
+        即使用户正在别的程序里也能看到提示。
         """
         import ctypes
         from ctypes import wintypes
 
-        profile = os.path.normcase(self._collector.profile_dir(platform_code))
+        profile = os.path.normcase(profile_dir_path)
         pattern = profile.replace("'", "''")
         script = (
             "Get-CimInstance Win32_Process -Filter "
@@ -895,7 +969,7 @@ class Engine:
         out = self._run_hidden_powershell_output(script, timeout=10)
         pids = {int(x) for x in out.split() if x.strip().isdigit()}
         if not pids:
-            return
+            return False
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -935,9 +1009,30 @@ class Engine:
         user32.EnumWindows.restype = wintypes.BOOL
         user32.EnumWindows(ctypes.cast(callback, ctypes.c_void_p), 0)
         if not handles:
-            return
-        # EnumWindows 按 Z 序从上到下；取第一个即当前最上层的浏览器窗口。
+            return False
+        # EnumWindows 按 Z 序从上到下；取第一个即当前最上层的窗口。
         hwnd = handles[0]
+
+        # 任务栏闪烁：不受前台锁限制，用户在别的程序里也能看到。
+        try:
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("hwnd", wintypes.HWND),
+                    ("dwFlags", wintypes.DWORD),
+                    ("uCount", wintypes.UINT),
+                    ("dwTimeout", wintypes.DWORD),
+                ]
+
+            user32.FlashWindowEx.argtypes = [ctypes.POINTER(FLASHWINFO)]
+            info = FLASHWINFO(
+                ctypes.sizeof(FLASHWINFO), hwnd,
+                0x00000003 | 0x0000000C,  # FLASHW_ALL | FLASHW_TIMERNOFG
+                5, 0,
+            )
+            user32.FlashWindowEx(ctypes.byref(info))
+        except Exception:  # noqa: BLE001
+            pass
 
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -954,6 +1049,7 @@ class Engine:
         finally:
             if attached:
                 user32.AttachThreadInput(cur_thread, fg_thread, False)
+        return True
 
     @staticmethod
     def _run_hidden_powershell_output(script: str, *, timeout: int = 10) -> str:
@@ -1043,6 +1139,17 @@ class Engine:
         )[:40] or "平台"
         title = "AnswerBit 需要人工验证"
         body = f"{safe_name}触发了滑块/验证码，采集已暂停。请打开采集浏览器完成验证。"
+        # 先出声：Toast/右下角提醒可能被专注助手或通知设置静音，
+        # 提示音是最后一道能让人抬头的提醒。
+        try:
+            self._run_hidden_powershell(
+                "try { [System.Media.SystemSounds]::Exclamation.Play(); "
+                "Start-Sleep -Milliseconds 250; [console]::Beep(1000,200); "
+                "Start-Sleep -Milliseconds 150; [console]::Beep(1200,200) } catch {}",
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001
+            pass
         # 优先用 Windows Toast：实机已验证会出现在屏幕右下角；
         # WinRT XML 类型必须显式加载，否则 New-Object 会失败。
         aumid = "AnswerBit.Collector"
@@ -1144,12 +1251,14 @@ class Engine:
             "$f.Close();exit 0"
             "} catch { exit 1 }"
         )
-        threading.Thread(
-            target=self._run_hidden_powershell,
-            args=(script,),
-            kwargs={"timeout": 25},
-            daemon=True,
-        ).start()
+        def worker() -> None:
+            try:
+                if not self._run_hidden_powershell(script, timeout=25):
+                    self.log("右下角置顶提醒显示失败（不影响验证倒计时）")
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     @staticmethod
     def _run_hidden_powershell(script: str, *, timeout: int = 15) -> bool:
@@ -1398,7 +1507,13 @@ class Engine:
                             continue
                         try:
                             if code not in contexts:
-                                contexts[code] = self._collector.launch_context(pw, code, headless=False)
+                                contexts[code] = self._collector.launch_context(
+                                    pw, code, headless=False,
+                                    # 百度AI+ 不需要登录：用内置 Chromium，避开系统
+                                    # Chrome 的强制代理策略（代理未启动会整批失败）。
+                                    prefer_bundled=bool(
+                                        self._collector.selectors_for(p).get("search_mode")),
+                                )
                                 ctx = contexts[code]
                                 pages[code] = ctx.pages[0] if ctx.pages else ctx.new_page()
                             page = pages[code]

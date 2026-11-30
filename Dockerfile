@@ -24,6 +24,13 @@ COPY frontend /app/frontend
 COPY admin /app/admin
 # 桌面端与服务端共用的公开分享链接/抓取规则
 COPY shared /app/shared
+# 增量依赖：回答记录「统计分析」Excel 使用 openpyxl。单独一层安装，
+# 避免写进 requirements.txt 导致上面的 pip / Playwright Chromium 全量层失效
+# （生产构建网络很慢，全量重装要 1 小时以上）。
+RUN pip install --no-cache-dir \
+    --index-url https://mirrors.aliyun.com/pypi/simple/ \
+    --trusted-host mirrors.aliyun.com \
+    "openpyxl>=3.1"
 ENV PYTHONPATH=/app
 
 WORKDIR /app/backend

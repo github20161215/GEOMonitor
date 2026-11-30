@@ -44,6 +44,7 @@ _PUBLIC_EXACT = {
     "/api/portal/auth/logout",
     "/api/portal/auth/me",
     "/api/records/export",  # 问答 JSON 导出，按需公开
+    "/api/articles/export",  # 内容 JSON 导出，按需公开
 }
 _PUBLIC_PREFIXES = (
     "/api/admin",         # 后台接口，自带 guard 鉴权

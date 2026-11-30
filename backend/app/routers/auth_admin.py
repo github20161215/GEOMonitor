@@ -3,8 +3,11 @@
 - id=1 固定为超级管理员（初始 admin/admin），拥有全部权限
 - 普通管理员按 perms（栏目 key 列表）授权可查看的栏目；「设置」类栏目
   （AI 生文 / 采集设置等）与「操作日志」一样按栏目授权
+- 品牌范围由 AdminUser.brand_ids 控制：NULL=全部品牌；[]=无品牌；
+  [id...]=指定品牌；超管始终不受限
 - 权限在后端强制校验：guard 按 URL 前缀映射栏目，无权限返回 403；
-  前端导航过滤只是展示层
+  admin_brand_guard / _brand_or_404 / _brand_check 负责品牌范围；
+  前端导航与品牌切换过滤只是展示层
 - token 存内存（服务重启后需重新登录），有效期 7 天
 """
 
@@ -12,6 +15,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import re
 import secrets
 from datetime import datetime, timedelta
 from app.timeutil import now_cn
@@ -44,7 +48,8 @@ PERM_MAP: list[tuple[str, str]] = [
     ("/brands", "brand"),
     ("/brand-categories", "brand"),
     ("/competitors", "brand"),
-    ("/verification-standard", "brand"),
+    ("/verification-standard", "styleProfiles"),
+    ("/article-format", "styleProfiles"),
     ("/metric-defs", "metricDefs"),
     ("/collection-runs", "collectRuns"),
     ("/collect-platforms", "collect"),
@@ -83,9 +88,47 @@ def get_current_admin() -> m.AdminUser | None:
     return _CURRENT_ADMIN.get()
 
 
+def admin_brand_ids(admin: m.AdminUser | None) -> set[str] | None:
+    """管理员可查看品牌集合；None = 不限制（超管 / 未设置 brand_ids）。
+
+    与前台 PortalUser 不同：后台管理员 brand_ids=NULL 表示全部品牌，
+    空列表 [] 表示没有任何品牌。超管始终不限制。
+    """
+    if admin is None or admin.is_super:
+        return None
+    raw = getattr(admin, "brand_ids", None)
+    if raw is None:
+        return None
+    return {str(x) for x in raw}
+
+
+def admin_can_access_brand(admin: m.AdminUser | None, brand_id: str) -> bool:
+    ids = admin_brand_ids(admin)
+    return ids is None or str(brand_id) in ids
+
+
+def _path_without_root(request: Request) -> str:
+    path = request.url.path
+    root = (request.scope.get("root_path") or "").rstrip("/")
+    if root and path.startswith(root + "/"):
+        path = path[len(root):]
+    return path
+
+
+def _brand_from_request(request: Request) -> str:
+    """从查询参数或 /api/brands/{id}、/api/admin/brands/{id} 取 brand_id。"""
+    brand_id = (request.query_params.get("brand_id") or "").strip()
+    if brand_id:
+        return brand_id
+    path = _path_without_root(request)
+    match = re.match(r"^/api/(?:admin/)?brands/([^/]+)(?:/|$)", path)
+    return match.group(1) if match else ""
+
+
 def _me_dict(a: m.AdminUser) -> dict:
     return {"id": a.id, "username": a.username, "is_super": bool(a.is_super),
-            "perms": a.perms or [], "enabled": bool(a.enabled)}
+            "perms": a.perms or [], "brand_ids": a.brand_ids,
+            "enabled": bool(a.enabled)}
 
 
 def _resolve_token(request: Request, db: Session) -> m.AdminUser:
@@ -129,6 +172,30 @@ def resolve_optional_admin(request: Request, db: Session) -> m.AdminUser | None:
     return admin
 
 
+async def resolve_admin_ctx(request: Request, db: Session = Depends(get_db)) -> m.AdminUser | None:
+    """公开 /api 接口用：有后台 token 就写入请求上下文，供品牌范围过滤使用。
+
+    必须是 async 依赖：sync 依赖跑在线程池里，contextvar 传不回主上下文。
+    """
+    admin = resolve_optional_admin(request, db)
+    _CURRENT_ADMIN.set(admin)
+    return admin
+
+
+async def admin_brand_guard(request: Request,
+                            admin: m.AdminUser | None = Depends(resolve_admin_ctx)) -> None:
+    """/api/* 品牌范围守卫：后台管理员只能访问授权品牌。
+
+    覆盖查询参数 brand_id 与 /api/brands/{id} 路径；请求体里的 brand_id
+    由各 endpoint 的 _brand_or_404 / _assert_brand_access 兜底。
+    """
+    if admin is None:
+        return
+    brand_id = _brand_from_request(request)
+    if brand_id and not admin_can_access_brand(admin, brand_id):
+        raise HTTPException(403, "当前管理员无权访问该品牌")
+
+
 async def guard(request: Request, db: Session = Depends(get_db)) -> None:
     """栏目级权限守卫：挂在 /api/admin 路由与 /api/audit 上。
 
@@ -146,6 +213,10 @@ async def guard(request: Request, db: Session = Depends(get_db)) -> None:
     root = (request.scope.get("root_path") or "").rstrip("/")
     if root and path.startswith(root + "/"):
         path = path[len(root):]
+    # 品牌范围：查询参数或 /api/admin/brands/{id} 路径；请求体由 endpoint 兜底
+    brand_id = _brand_from_request(request)
+    if brand_id and not admin_can_access_brand(admin, brand_id):
+        raise HTTPException(403, "当前管理员无权访问该品牌")
     perms = set(admin.perms or [])
     if path == "/api/audit":
         if "audit" not in perms:
@@ -253,6 +324,7 @@ class ManagerCreate(BaseModel):
     username: str
     password: str
     perms: list[str] = []
+    brand_ids: Optional[list[str]] = None  # None=全部品牌；[]=无品牌
     enabled: bool = True
     remark: str = ""
 
@@ -260,12 +332,32 @@ class ManagerCreate(BaseModel):
 class ManagerUpdate(BaseModel):
     password: Optional[str] = None
     perms: Optional[list[str]] = None
+    brand_ids: Optional[list[str]] = None
     enabled: Optional[bool] = None
     remark: Optional[str] = None
 
 
 def _clean_perms(perms: list[str] | None) -> list[str]:
     return sorted({p for p in (perms or []) if p in PERM_ALL})
+
+
+def _clean_brand_ids(db: Session, ids: list[str] | None) -> list[str] | None:
+    """校验品牌 ID：None=全部；[]=无品牌；其余去重并校验存在且未删除。"""
+    if ids is None:
+        return None
+    wanted = {str(x).strip() for x in ids if str(x or "").strip()}
+    if not wanted:
+        return []
+    rows = (
+        db.query(m.Brand.id)
+        .filter(m.Brand.id.in_(wanted), m.Brand.deleted_at.is_(None))
+        .all()
+    )
+    valid = {r[0] for r in rows}
+    missing = wanted - valid
+    if missing:
+        raise HTTPException(422, f"品牌不存在或已删除：{', '.join(sorted(missing))}")
+    return sorted(valid)
 
 
 @managers_router.get("")
@@ -293,12 +385,13 @@ def create_manager(payload: ManagerCreate, db: Session = Depends(get_db)):
         password_hash=hash_password(payload.password),
         is_super=False,
         perms=_clean_perms(payload.perms),
+        brand_ids=_clean_brand_ids(db, payload.brand_ids),
         enabled=payload.enabled,
         remark=payload.remark or "",
     )
     db.add(a)
     _log(db, "新建管理员", "admin_user", username,
-         {"perms": a.perms, "enabled": a.enabled})
+         {"perms": a.perms, "brand_ids": a.brand_ids, "enabled": a.enabled})
     db.commit()
     return {"ok": True, "id": a.id}
 
@@ -317,6 +410,9 @@ def update_manager(admin_id: int, payload: ManagerUpdate, db: Session = Depends(
     if payload.perms is not None:
         a.perms = _clean_perms(payload.perms)
         changed["perms"] = a.perms
+    if "brand_ids" in payload.model_fields_set:
+        a.brand_ids = _clean_brand_ids(db, payload.brand_ids)
+        changed["brand_ids"] = a.brand_ids
     if payload.enabled is not None:
         admin = get_current_admin()
         if not payload.enabled and admin and admin.id == admin_id:

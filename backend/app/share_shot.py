@@ -31,6 +31,52 @@ DIAG_ROOT = Path(__file__).resolve().parents[1] / "data" / "diagnostics" / "qwen
 _LOCKS: dict = {}
 _LOCKS_GUARD = threading.Lock()
 
+# 百度AI+ 风控：一旦页面落到「百度安全验证」，同一出口 IP 继续硬撞只会持续加罚。
+# 命中后进程内冷却一段时间（默认 15 分钟，可用 GEO_BAIDU_SHOT_COOLDOWN_SECONDS 调整），
+# 冷却期内直接快速失败并返回剩余秒数，交给上层按已有退避/重试节奏处理。
+BAIDU_SHOT_COOLDOWN_SECONDS = max(
+    0, int(os.environ.get("GEO_BAIDU_SHOT_COOLDOWN_SECONDS", "900") or 0))
+_BAIDU_VERIFY_MARKERS = (
+    "百度安全验证", "请输入验证码", "请完成下方验证", "请完成验证",
+    "点击完成验证", "拖动滑块", "验证后继续访问", "网络不给力",
+)
+_baidu_blocked_until = 0.0
+_baidu_guard = threading.Lock()
+
+
+def _baidu_block_remaining() -> int:
+    with _baidu_guard:
+        return max(0, int(_baidu_blocked_until - time.time()))
+
+
+def _baidu_set_block(seconds: int) -> None:
+    global _baidu_blocked_until
+    with _baidu_guard:
+        _baidu_blocked_until = time.time() + max(1, int(seconds))
+
+
+def _baidu_clear_block() -> None:
+    global _baidu_blocked_until
+    with _baidu_guard:
+        _baidu_blocked_until = 0.0
+
+
+def _baidu_verify_blocked(page_text: str, page_url: str, page_title: str) -> bool:
+    """百度AI+ 截图页是否被安全验证/风控页拦截。
+
+    只对 baidu_ai 调用；正常搜索结果页正文远大于 120 字，这里用短正文 + 验证
+    关键词兜底，避免把正文里恰好出现「验证码」的普通回答误判成风控页。
+    """
+    page_url = page_url or ""
+    if "wappass.baidu.com" in page_url.lower() or "/captcha" in page_url.lower():
+        return True
+    joined = f"{page_title or ''}\n{page_text or ''}"
+    if "百度安全验证" in joined:
+        return True
+    if len(page_text or "") < 120 and any(k in joined for k in _BAIDU_VERIFY_MARKERS):
+        return True
+    return False
+
 # 千问中转链接：这些 query 参数里可能包着真实目标地址。平台自身域名下所有参数都尝试解析；
 # 其他域名只认下面这些强跳转参数，避免误伤普通文章的 ?url= 查询参数。
 _RELAY_PARAM_KEYS = (
@@ -704,6 +750,22 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(".tmp.png")
+    platform_l = (platform_code or "").lower()
+    # 百度AI+ 风控冷却：命中验证页后的冷却期内不启动浏览器，直接返回可重试失败。
+    if platform_l == "baidu_ai" and BAIDU_SHOT_COOLDOWN_SECONDS:
+        remain = _baidu_block_remaining()
+        if remain > 0:
+            reason = f"百度安全验证冷却中（约 {max(1, remain // 60)} 分钟后可重试）"
+            log.warning("share screenshot skipped %s: %s", url, reason)
+            return {"ok": False, "bytes": 0, "text_len": 0, "reason": reason,
+                    "verification_blocked": True, "retry_after_seconds": remain,
+                    "text": "", "links": [], "citations": [],
+                    "citation_expected_count": None,
+                    "citation_extracted_count": 0, "citation_extra_count": 0,
+                    "citation_status": "empty", "citation_warning": "",
+                    "network_summary": [], "diagnostics_dir": "",
+                    "product_cards": [], "source_toggle_clicked": False}
+    baidu_verify_reason = ""
     text_len = 0
     page_text = ""
     page_links: list[str] = []
@@ -833,6 +895,24 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                 except Exception:  # noqa: BLE001
                     page_text = ""
                     page_links = []
+                # 百度AI+ 风控页识别：安全验证/验证码页走单独失败分支并进入冷却，
+                # 不再尝试找 AI 卡片，也不截整页验证图。
+                if platform_l == "baidu_ai":
+                    try:
+                        _page_title = page.title() or ""
+                    except Exception:  # noqa: BLE001
+                        _page_title = ""
+                    try:
+                        _page_url = page.url or url
+                    except Exception:  # noqa: BLE001
+                        _page_url = url
+                    if _baidu_verify_blocked(page_text, _page_url, _page_title):
+                        baidu_verify_reason = (
+                            f"百度安全验证拦截（页面仅 {len(page_text)} 字，"
+                            f"URL={_page_url[:120]}）")
+                        if BAIDU_SHOT_COOLDOWN_SECONDS:
+                            _baidu_set_block(BAIDU_SHOT_COOLDOWN_SECONDS)
+                        log.warning("baidu share screenshot blocked: %s", url)
                 # ---- 信源提取：接口 JSON 优先，DOM 兜底 ----
                 try:
                     api_items, network_summary = _collect_network_citations(
@@ -907,7 +987,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                 # 找不到卡片时不退回整页（保留旧图/留空），避免再次出现全屏截图。
                 shot_done = False
                 shot_blocked = False
-                if (platform_code or "").lower() == "baidu_ai":
+                if platform_l == "baidu_ai" and not baidu_verify_reason:
                     try:
                         page.evaluate(_BAIDU_AI_EXPAND_FOLD_JS)
                         page.wait_for_timeout(600)
@@ -928,7 +1008,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                     if not shot_done:
                         shot_blocked = True
                         tmp_path.unlink(missing_ok=True)
-                if not shot_done and not shot_blocked:
+                if not shot_done and not shot_blocked and not baidu_verify_reason:
                     page.screenshot(path=str(tmp_path), full_page=full_page)
             finally:
                 browser.close()
@@ -942,7 +1022,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
             except Exception as exc:  # noqa: BLE001 快照失败不影响截图
                 log.warning("share html snapshot failed %s: %s", url, exc)
         ok = size > 2000 and text_len > min_text_len
-        if not ok:
+        if not ok or baidu_verify_reason:
             if diagnostics_tag and needs_diagnostics:
                 diagnostics_dir = _write_diagnostics(
                     diagnostics_root or DIAG_ROOT, diagnostics_tag,
@@ -967,19 +1047,27 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
             reason = f"截图无效（{size}B / 正文采样 {text_len} 字，疑似拦截页或空白页）"
             if shot_blocked:
                 reason = "未找到百度AI+总结卡片（按规则不截整页，保留旧图/留空）"
-            return {"ok": False, "bytes": 0, "text_len": text_len,
-                    "reason": reason,
-                    "text": page_text, "links": page_links, "citations": citation_items,
-                    "citation_expected_count": expected,
-                    "citation_extracted_count": len(citation_items),
-                    "citation_extra_count": extra_count,
-                    "citation_status": citation_status,
-                    "citation_warning": citation_warning,
-                    "network_summary": network_summary,
-                    "diagnostics_dir": diagnostics_dir,
-                    "product_cards": product_cards,
-                    "source_toggle_clicked": source_toggle_clicked}
+            if baidu_verify_reason:
+                reason = baidu_verify_reason
+            result = {"ok": False, "bytes": 0, "text_len": text_len,
+                      "reason": reason,
+                      "verification_blocked": bool(baidu_verify_reason),
+                      "text": page_text, "links": page_links, "citations": citation_items,
+                      "citation_expected_count": expected,
+                      "citation_extracted_count": len(citation_items),
+                      "citation_extra_count": extra_count,
+                      "citation_status": citation_status,
+                      "citation_warning": citation_warning,
+                      "network_summary": network_summary,
+                      "diagnostics_dir": diagnostics_dir,
+                      "product_cards": product_cards,
+                      "source_toggle_clicked": source_toggle_clicked}
+            if baidu_verify_reason and BAIDU_SHOT_COOLDOWN_SECONDS:
+                result["retry_after_seconds"] = BAIDU_SHOT_COOLDOWN_SECONDS
+            return result
         os.replace(tmp_path, out_path)
+        if platform_l == "baidu_ai":
+            _baidu_clear_block()  # 能成功出图说明风控已解除
         if diagnostics_tag and needs_diagnostics:
             diagnostics_dir = _write_diagnostics(
                 diagnostics_root or DIAG_ROOT, diagnostics_tag,
@@ -999,6 +1087,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
                 },
             )
         return {"ok": True, "bytes": size, "text_len": text_len, "reason": "",
+                "verification_blocked": False,
                 "elapsed_ms": int((time.time() - started) * 1000),
                 "text": page_text, "links": page_links, "citations": citation_items,
                 "citation_expected_count": expected,
@@ -1018,6 +1107,7 @@ def capture(url: str, out_path: Path, *, width: int = 1280,
         log.warning("share screenshot failed %s: %s", url, exc)
         return {"ok": False, "bytes": 0, "text_len": text_len,
                 "reason": f"{type(exc).__name__}: {exc}",
+                "verification_blocked": bool(baidu_verify_reason),
                 "text": page_text, "links": page_links, "citations": citation_items,
                 "citation_expected_count": expected,
                 "citation_extracted_count": len(citation_items),

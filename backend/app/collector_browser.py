@@ -48,6 +48,7 @@ from urllib.parse import urlparse
 
 from . import models as m
 from .browser_runtime import chromium_sandbox_enabled
+from .platforms import default_chat_url
 from shared.share_capture import ShareUrlCapturer
 from shared.share_url import first_share_url_from_text, normalize_share_url
 from .collector import (
@@ -248,6 +249,13 @@ PLATFORM_SELECTORS = {
         "input": '[contenteditable="true"]',
         "send": "",
         "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
+        # 2026-11-30 实测：首页会弹「下载电脑版」引导弹窗（Radix 全屏遮罩，
+        # pointer-events 拦截点击），输入框节点存在但写不进内容。
+        # 先点「下次提醒我」或弹窗右上角关闭按钮。
+        "dismiss_overlay": (
+            '[role="dialog"] button:has-text("下次提醒我"), '
+            '[role="dialog"] button[aria-label="关闭"]'
+        ),
         "answer_candidates": [
             '[data-testid="receive_message"] [class*="md-box-root"]',
             '[data-testid="receive_message"] [data-testid="message_text_content"]',
@@ -484,8 +492,13 @@ class BrowserAdapter(PlatformAdapter):
             )
             .first()
         )
-        ec = (c.execution_config if c and c.execution_config else {}) or {}
-        if not ec.get("chat_url"):
+        ec = dict((c.execution_config if c and c.execution_config else {}) or {})
+        if not str(ec.get("chat_url") or "").strip():
+            # 内置平台回退到默认对话页地址：老品牌配置里往往只有 model 没有 chat_url
+            fallback = default_chat_url(platform_code)
+            if fallback:
+                ec["chat_url"] = fallback
+        if not str(ec.get("chat_url") or "").strip():
             raise RuntimeError(f"平台 {platform_code} 未配置对话页地址 chat_url")
         if profile_dir:
             ec = {**ec, "profile_dir": profile_dir, "storage_state": ""}

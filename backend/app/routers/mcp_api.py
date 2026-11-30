@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -44,15 +45,19 @@ from ..database import get_db
 from .. import vs_standard as vs
 from ..timeutil import now_cn
 from ..article_utils import normalize_image_urls
-from .auth_admin import get_current_admin, guard
+from .auth_admin import (
+    admin_brand_ids, admin_can_access_brand, get_current_admin, guard,
+)
 from ..share_shot import capture as share_shot_capture, SHOT_DIR, SHOT_URL_PREFIX, lock_for
 from fastapi.responses import FileResponse
 
 log = logging.getLogger(__name__)
 
-# 允许通过 MCP 操作的模块（与后台栏目 key 一致；brand = 核验标准）
+# 允许通过 MCP 操作的模块（与后台栏目 key 一致）。
+# 核验标准 / 参考格式的权限已并入 styleProfiles；brand 仅保留为操作日志的模块标签。
 MCP_MODULES = (
-    "prompts", "styleProfiles", "knowledge", "articles", "records", "products", "brand",
+    "prompts", "styleProfiles", "knowledge", "articles", "records", "products",
+    "metricDefs",
 )
 MODULE_LABELS = {
     "prompts": "用户提问",
@@ -62,10 +67,11 @@ MODULE_LABELS = {
     "records": "回答记录",
     "products": "商品卡 / 商品GEO",
     "brand": "核验标准",
+    "metricDefs": "AI判定指标（只读）",
     "meta": "身份/元数据",
 }
 
-_ARTICLE_STATES = {"draft", "pending_review", "generating", "publishing", "reviewing", "adjusted", "failed", "published"}
+_ARTICLE_STATES = {"draft", "pending_review", "generating", "publishing", "reviewing", "tracked", "published", "deprecated"}
 _ARTICLE_STATUS = {1: "草稿", 2: "发布中", 3: "已发布", 4: "已下线"}
 _PARSE_STATUS = {0: "未解析", 1: "解析中", 2: "已解析", 3: "解析失败"}
 
@@ -140,10 +146,17 @@ def _paged(rows: list, total: int, page: int, page_size: int) -> dict:
     }
 
 
+_CURRENT_MCP_ADMIN: contextvars.ContextVar = contextvars.ContextVar(
+    "current_mcp_admin", default=None)
+
+
 def _brand_check(db: Session, brand_id: str) -> m.Brand:
     brand = db.get(m.Brand, brand_id) if brand_id else None
     if not brand or brand.deleted_at is not None:
         raise HTTPException(404, f"品牌不存在或已删除：{brand_id}")
+    admin = _CURRENT_MCP_ADMIN.get()
+    if admin and not admin_can_access_brand(admin, brand_id):
+        raise HTTPException(403, "当前令牌所属管理员无权访问该品牌")
     return brand
 
 
@@ -180,6 +193,18 @@ class McpContext:
         if not self.can_write(obj):
             raise HTTPException(403, "该数据归属其他管理员，当前令牌无权修改或删除")
 
+    def ensure_brand(self, brand_id: str) -> None:
+        _brand_check(self.db, brand_id)
+
+    def scope_brand_query(self, query, column):
+        """按令牌所属管理员的品牌范围过滤查询；超管/未限制返回原查询。"""
+        ids = admin_brand_ids(self.admin)
+        if ids is None:
+            return query
+        if not ids:
+            return query.filter(False)
+        return query.filter(column.in_(ids))
+
 
 def _extract_token(request: Request) -> str:
     auth = request.headers.get("Authorization", "")
@@ -212,6 +237,7 @@ async def mcp_auth(request: Request, db: Session = Depends(get_db)) -> McpContex
     except Exception:  # noqa: BLE001
         db.rollback()
 
+    _CURRENT_MCP_ADMIN.set(admin)
     return McpContext(db, token, admin, request)
 
 
@@ -295,6 +321,9 @@ def meta(brand_id: str = "", ctx: McpContext = Depends(mcp_auth)):
             .order_by(m.Brand.created_at.asc())
             .all()
         )
+        _scope = admin_brand_ids(ctx.admin)
+        if _scope is not None:
+            brands = [b for b in brands if b.id in _scope]
         brand_rows = [{"id": b.id, "name": b.brand_name, "alias": b.alias or ""} for b in brands]
         platforms = [
             {"code": p.code, "name": p.name, "enabled": bool(p.enabled)}
@@ -728,7 +757,9 @@ def list_style_profiles(
     ctx.ensure("styleProfiles")
     with _traced(ctx, "style_profile_list", "styleProfiles", "list",
                  {"brand_id": brand_id, "status": status, "q": q, "owner": owner, "page": page}) as box:
-        query = ctx.db.query(m.StyleProfile)
+        if brand_id:
+            ctx.ensure_brand(brand_id)
+        query = ctx.scope_brand_query(ctx.db.query(m.StyleProfile), m.StyleProfile.brand_id)
         if brand_id:
             query = query.filter(m.StyleProfile.brand_id == brand_id)
         if status:
@@ -758,6 +789,7 @@ def get_style_profile(profile_id: str, ctx: McpContext = Depends(mcp_auth)):
         x = ctx.db.get(m.StyleProfile, profile_id)
         if not x:
             raise HTTPException(404, "风格画像不存在")
+        ctx.ensure_brand(x.brand_id)
         if not ctx.is_super:
             _owner = x.owner_admin_id or 0
             if _owner not in (0, ctx.admin.id):
@@ -819,6 +851,7 @@ def update_style_profile(profile_id: str, payload: StyleProfilePatch,
         x = ctx.db.get(m.StyleProfile, profile_id)
         if not x:
             raise HTTPException(404, "风格画像不存在")
+        ctx.ensure_brand(x.brand_id)
         ctx.ensure_write(x)
         data = payload.model_dump(exclude_unset=True)
         if "name" in data:
@@ -856,6 +889,7 @@ def delete_style_profile(profile_id: str, ctx: McpContext = Depends(mcp_auth)):
         x = ctx.db.get(m.StyleProfile, profile_id)
         if not x:
             raise HTTPException(404, "风格画像不存在")
+        ctx.ensure_brand(x.brand_id)
         ctx.ensure_write(x)
         ctx.db.delete(x)
         ctx.db.commit()
@@ -920,7 +954,9 @@ def list_materials(
     with _traced(ctx, "knowledge_list", "knowledge", "list",
                  {"brand_id": brand_id, "parent_id": parent_id, "is_dir": is_dir,
                   "q": q, "owner": owner, "page": page}) as box:
-        query = ctx.db.query(m.Material)
+        if brand_id:
+            ctx.ensure_brand(brand_id)
+        query = ctx.scope_brand_query(ctx.db.query(m.Material), m.Material.brand_id)
         if brand_id:
             query = query.filter(m.Material.brand_id == brand_id)
         if parent_id:
@@ -947,6 +983,7 @@ def get_material(material_id: str, ctx: McpContext = Depends(mcp_auth)):
         x = ctx.db.get(m.Material, material_id)
         if not x:
             raise HTTPException(404, "素材不存在")
+        ctx.ensure_brand(x.brand_id)
         box["count"] = 1
         return _material_dict(x)
 
@@ -1137,7 +1174,9 @@ def get_metric_def(def_id: str, ctx: McpContext = Depends(mcp_auth)):
         x = ctx.db.get(m.MetricDef, def_id)
         if not x:
             raise HTTPException(404, "指标定义不存在")
-        ctx.ensure_write(x)
+        ctx.ensure_brand(x.brand_id)
+        if not ctx.is_super and (x.owner_admin_id or 0) not in (0, ctx.admin.id):
+            raise HTTPException(403, "该指标定义归属其他管理员，当前令牌无权查看")
         box["count"] = 1
         return _row(x)
 
@@ -1147,36 +1186,7 @@ def create_metric_def(payload: MetricDefIn, ctx: McpContext = Depends(mcp_auth))
     ctx.ensure("metricDefs")
     with _traced(ctx, "metric_def_create", "metricDefs", "create",
                  payload.model_dump()) as box:
-        _brand_check(ctx.db, payload.brand_id)
-        owner = int(payload.admin_id or 0) if ctx.is_super else ctx.admin.id
-        owner = owner or ctx.admin.id
-        if not ctx.db.get(m.AdminUser, owner):
-            raise HTTPException(404, f"管理员不存在：{owner}")
-        name = (payload.name or "").strip()
-        if not name:
-            raise HTTPException(422, "指标名称不能为空")
-        dup = ctx.db.query(m.MetricDef).filter(
-            m.MetricDef.brand_id == payload.brand_id,
-            m.MetricDef.owner_admin_id == owner,
-            m.MetricDef.name == name,
-        ).first()
-        if dup:
-            raise HTTPException(409, f"同名指标已存在：{name}")
-        x = m.MetricDef(
-            id=_new_id(),
-            brand_id=payload.brand_id,
-            owner_admin_id=owner,
-            name=name,
-            definition=payload.definition,
-            target=payload.target,
-            sort_order=payload.sort_order,
-            created_at=now_cn(),
-            updated_at=now_cn(),
-        )
-        ctx.db.add(x)
-        ctx.db.commit()
-        box["count"] = 1
-        return _row(x)
+        raise HTTPException(403, "AI判定指标通过 MCP 只读；请在后台网页「AI判定」里新增")
 
 
 @mcp_router.put("/metric-defs/{def_id}")
@@ -1185,46 +1195,14 @@ def update_metric_def(def_id: str, payload: MetricDefPatch,
     ctx.ensure("metricDefs")
     with _traced(ctx, "metric_def_update", "metricDefs", "update",
                  {"id": def_id, **payload.model_dump(exclude_unset=True)}) as box:
-        x = ctx.db.get(m.MetricDef, def_id)
-        if not x:
-            raise HTTPException(404, "指标定义不存在")
-        ctx.ensure_write(x)
-        if x.owner_admin_id is None:
-            x.owner_admin_id = ctx.admin.id
-        data = payload.model_dump(exclude_unset=True)
-        if "name" in data:
-            name = (data["name"] or "").strip()
-            if not name:
-                raise HTTPException(422, "指标名称不能为空")
-            dup = ctx.db.query(m.MetricDef).filter(
-                m.MetricDef.brand_id == x.brand_id,
-                m.MetricDef.owner_admin_id == x.owner_admin_id,
-                m.MetricDef.name == name,
-                m.MetricDef.id != x.id,
-            ).first()
-            if dup:
-                raise HTTPException(409, f"同名指标已存在：{name}")
-            data["name"] = name
-        for key, value in data.items():
-            setattr(x, key, value)
-        x.updated_at = now_cn()
-        ctx.db.commit()
-        box["count"] = 1
-        return _row(x)
+        raise HTTPException(403, "AI判定指标通过 MCP 只读；请在后台网页「AI判定」里修改")
 
 
 @mcp_router.delete("/metric-defs/{def_id}")
 def delete_metric_def(def_id: str, ctx: McpContext = Depends(mcp_auth)):
     ctx.ensure("metricDefs")
     with _traced(ctx, "metric_def_delete", "metricDefs", "delete", {"id": def_id}) as box:
-        x = ctx.db.get(m.MetricDef, def_id)
-        if not x:
-            raise HTTPException(404, "指标定义不存在")
-        ctx.ensure_write(x)
-        ctx.db.delete(x)
-        ctx.db.commit()
-        box["count"] = 1
-        return {"ok": True, "id": def_id}
+        raise HTTPException(403, "AI判定指标通过 MCP 只读；请在后台网页「AI判定」里删除")
 
 
 # ------------------------------- 内容管理（文章） -------------------------------
@@ -1242,7 +1220,6 @@ class ArticleIn(BaseModel):
     publish_url: str = ""
     query_id: str = ""
     profile_id: str = ""
-    article_type: str = "normal"
     language: str = "zh-CN"
 
 
@@ -1259,9 +1236,9 @@ class ArticlePatch(BaseModel):
     publish_url: Optional[str] = None
     query_id: Optional[str] = None
     profile_id: Optional[str] = None
-    article_type: Optional[str] = None
     quality_score: Optional[int] = None
     quality_reason: Optional[str] = None
+    site_synced: Optional[int] = None  # 官网同步状态：0=未同步 / 1=已同步
 
 
 def _normalize_article_text_list(value, max_items: int = 100,
@@ -1290,7 +1267,6 @@ def list_articles(
     brand_id: str = "",
     state: str = "",
     origin: str = "",
-    article_type: str = "",
     q: str = "",
     owner: str = "",
     page: int = 1,
@@ -1301,15 +1277,15 @@ def list_articles(
     with _traced(ctx, "article_list", "articles", "list",
                  {"brand_id": brand_id, "state": state, "origin": origin,
                   "q": q, "owner": owner, "page": page}) as box:
-        query = ctx.db.query(m.Article)
+        if brand_id:
+            ctx.ensure_brand(brand_id)
+        query = ctx.scope_brand_query(ctx.db.query(m.Article), m.Article.brand_id)
         if brand_id:
             query = query.filter(m.Article.brand_id == brand_id)
         if state:
             query = query.filter(m.Article.article_state == state)
         if origin:
             query = query.filter(m.Article.origin == origin)
-        if article_type:
-            query = query.filter(m.Article.article_type == article_type)
         if q:
             query = query.filter(m.Article.title.like(f"%{q}%"))
         if (owner or "").lower() in ("mine", "self"):
@@ -1334,6 +1310,7 @@ def get_article(article_id: str, ctx: McpContext = Depends(mcp_auth)):
         a = ctx.db.get(m.Article, article_id)
         if not a:
             raise HTTPException(404, "文章不存在")
+        ctx.ensure_brand(a.brand_id)
         d = _row(a)
         d["status_text"] = _ARTICLE_STATUS.get(a.status, str(a.status))
         box["count"] = 1
@@ -1362,7 +1339,6 @@ def create_article(payload: ArticleIn, ctx: McpContext = Depends(mcp_auth)):
             status=1 if state == "draft" else 2,
             article_state=state,
             origin="local",
-            article_type=payload.article_type or "normal",
             summary=(payload.summary or "")[:500],
             publish_url=payload.publish_url or "",
             query_id=payload.query_id or "",
@@ -1390,6 +1366,7 @@ def update_article(article_id: str, payload: ArticlePatch,
         a = ctx.db.get(m.Article, article_id)
         if not a:
             raise HTTPException(404, "文章不存在")
+        ctx.ensure_brand(a.brand_id)
         ctx.ensure_write(a)
         data = payload.model_dump(exclude_unset=True)
         if "title" in data:
@@ -1407,6 +1384,8 @@ def update_article(article_id: str, payload: ArticlePatch,
             data["keyword_tags"] = _normalize_article_text_list(data["keyword_tags"])
         if "image_urls" in data:
             data["image_urls"] = normalize_image_urls(data["image_urls"])
+        if "site_synced" in data:
+            data["site_synced"] = 1 if data["site_synced"] else 0
         for key, val in data.items():
             setattr(a, key, val)
         a.updated_at = now_cn()
@@ -1422,6 +1401,7 @@ def delete_article(article_id: str, ctx: McpContext = Depends(mcp_auth)):
         a = ctx.db.get(m.Article, article_id)
         if not a:
             raise HTTPException(404, "文章不存在")
+        ctx.ensure_brand(a.brand_id)
         ctx.ensure_write(a)
         ctx.db.query(m.ArticlePrompt).filter(m.ArticlePrompt.article_id == article_id).delete()
         ctx.db.query(m.ArticleTag).filter(m.ArticleTag.article_id == article_id).delete()
@@ -1456,7 +1436,9 @@ def list_records(
     with _traced(ctx, "record_list", "records", "list",
                  {"brand_id": brand_id, "platform": platform, "prompt_id": prompt_id,
                   "start": start, "end": end, "owner": owner, "page": page}) as box:
-        query = ctx.db.query(m.AnswerRecord)
+        if brand_id:
+            ctx.ensure_brand(brand_id)
+        query = ctx.scope_brand_query(ctx.db.query(m.AnswerRecord), m.AnswerRecord.brand_id)
         if brand_id:
             query = query.filter(m.AnswerRecord.brand_id == brand_id)
         if platform:
@@ -1498,6 +1480,7 @@ def get_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
+        ctx.ensure_brand(rec.brand_id)
         d = _record_row(rec)
         d["citations"] = [
             _row(x) for x in ctx.db.query(m.Citation)
@@ -1521,6 +1504,7 @@ def import_record(payload: RecordImportIn, ctx: McpContext = Depends(mcp_auth)):
         prompt = ctx.db.get(m.Prompt, payload.prompt_id)
         if not prompt:
             raise HTTPException(404, "提问不存在（prompt_id 无效）")
+        ctx.ensure_brand(prompt.brand_id)
         brand = ctx.db.get(m.Brand, prompt.brand_id)
         if not brand or brand.deleted_at is not None:
             raise HTTPException(404, "提问所属品牌不存在")
@@ -1611,6 +1595,7 @@ def update_record(answer_id: str, payload: RecordUpdateIn, ctx: McpContext = Dep
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
+        ctx.ensure_brand(rec.brand_id)
         # 回答记录整条数据放开操作：有 records 模块权限的令牌即可改/删，不按归属限制
         brand = ctx.db.get(m.Brand, rec.brand_id)
         if not brand:
@@ -1735,6 +1720,7 @@ def update_record_judgement(answer_id: str, payload: RecordJudgementIn,
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
+        ctx.ensure_brand(rec.brand_id)
         data = payload.judgement
         if isinstance(data, str):
             try:
@@ -1907,6 +1893,11 @@ def collect_share_record(payload: ShareCollectIn, ctx: McpContext = Depends(mcp_
             ).order_by(m.AnswerRecord.collected_at.desc()).first()
             if rec:
                 mode = "existing_share_url"
+
+        if rec:
+            ctx.ensure_brand(rec.brand_id)
+        elif prompt:
+            ctx.ensure_brand(prompt.brand_id)
 
         inferred_platform = _platform_from_url(url)
         explicit_platform = payload.platform_code.strip()
@@ -2132,6 +2123,7 @@ def delete_record(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
+        ctx.ensure_brand(rec.brand_id)
         brand_id = rec.brand_id
         cite_n = ctx.db.query(m.Citation).filter(
             m.Citation.answer_id == answer_id).delete()
@@ -2170,6 +2162,7 @@ def mcp_capture_share_shot(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
         rec = ctx.db.get(m.AnswerRecord, answer_id)
         if not rec:
             raise HTTPException(404, "回答记录不存在")
+        ctx.ensure_brand(rec.brand_id)
         if not (rec.share_url or "").strip():
             raise HTTPException(400, "该记录没有分享链接")
         lock = lock_for(answer_id)  # 同一记录并发重截：排队等待，避免双开浏览器互相覆盖
@@ -2203,6 +2196,7 @@ def mcp_share_shot_image(answer_id: str, ctx: McpContext = Depends(mcp_auth)):
     # share_thumb 必须恰好指向本记录的下发路径，防止借接口越权读任意文件
     if not rec or (rec.share_thumb or "") != f"{SHOT_URL_PREFIX}{answer_id}/share-shot.png":
         raise HTTPException(404, "截图不存在或尚未生成")
+    ctx.ensure_brand(rec.brand_id)
     ctx.ensure_write(rec)  # 仅本人或超管可读
     f = (SHOT_DIR / f"{answer_id}.png").resolve()
     if f.parent != SHOT_DIR.resolve() or not f.is_file():
@@ -2615,7 +2609,7 @@ def list_product_cards(
                   "card_type": card_type, "q": q, "page": page}) as box:
         if brand_id:
             _brand_check(ctx.db, brand_id)
-        query = ctx.db.query(m.ProductCard)
+        query = ctx.scope_brand_query(ctx.db.query(m.ProductCard), m.ProductCard.brand_id)
         if brand_id:
             query = query.filter(m.ProductCard.brand_id == brand_id)
         if prompt_id:
@@ -2705,6 +2699,7 @@ def get_product_card(card_id: str, ctx: McpContext = Depends(mcp_auth)):
         card = ctx.db.get(m.ProductCard, card_id)
         if not card:
             raise HTTPException(404, "商品卡不存在")
+        ctx.ensure_brand(card.brand_id)
         d = _card_rows(ctx, [card])[0]
         rec = ctx.db.get(m.AnswerRecord, card.answer_id) if card.answer_id else None
         d["answer"] = (
@@ -2791,6 +2786,7 @@ def update_product_card(card_id: str, payload: ProductCardPatch, ctx: McpContext
         card = ctx.db.get(m.ProductCard, card_id)
         if not card:
             raise HTTPException(404, "商品卡不存在")
+        ctx.ensure_brand(card.brand_id)
         ctx.ensure_write(card)
         changed = payload.model_dump(exclude_none=True)
         if not changed:
@@ -2855,6 +2851,7 @@ def delete_product_card(card_id: str, ctx: McpContext = Depends(mcp_auth)):
         card = ctx.db.get(m.ProductCard, card_id)
         if not card:
             raise HTTPException(404, "商品卡不存在")
+        ctx.ensure_brand(card.brand_id)
         ctx.ensure_write(card)
         brand_id, name = card.brand_id, card.product_name
         # P0-D：显式删除出现记录，不依赖 MySQL CASCADE，SQLite 也不留孤立行
@@ -3303,7 +3300,7 @@ def _std_owners(ctx: McpContext, brand_id: str, model):
 @mcp_router.get("/verification/owners")
 def mcp_verification_owners(brand_id: str, ctx: McpContext = Depends(mcp_auth)):
     """超管：该品牌下每个管理员的核验标准填写情况。"""
-    ctx.ensure("brand")
+    ctx.ensure("styleProfiles")
     _brand_check(ctx.db, brand_id)
     return {"brand_id": brand_id, "list": _std_owners(ctx, brand_id, m.VerificationStandard)}
 
@@ -3311,7 +3308,7 @@ def mcp_verification_owners(brand_id: str, ctx: McpContext = Depends(mcp_auth)):
 @mcp_router.get("/verification")
 def mcp_get_verification(brand_id: str, admin_id: int = 0, ctx: McpContext = Depends(mcp_auth)):
     """读取核验标准：默认当前令牌管理员自己那套；超管令牌可带 admin_id 看别人的。"""
-    ctx.ensure("brand")
+    ctx.ensure("styleProfiles")
     _brand_check(ctx.db, brand_id)
     target = _mcp_std_target(ctx, admin_id)
     row = vs.get_row(ctx.db, brand_id, target.id)
@@ -3335,7 +3332,7 @@ class VerificationUpdate(BaseModel):
 def mcp_update_verification(brand_id: str, payload: VerificationUpdate, admin_id: int = 0,
                             ctx: McpContext = Depends(mcp_auth)):
     """保存核验标准：只能写「品牌 + 令牌管理员」自己那条；超管可代看、不可代改。"""
-    ctx.ensure("brand")
+    ctx.ensure("styleProfiles")
     _brand_check(ctx.db, brand_id)
     target = _mcp_std_target(ctx, admin_id)
     if target.id != ctx.admin.id:
@@ -3355,7 +3352,7 @@ def mcp_update_verification(brand_id: str, payload: VerificationUpdate, admin_id
 @mcp_router.get("/article-format/owners")
 def mcp_article_format_owners(brand_id: str, ctx: McpContext = Depends(mcp_auth)):
     """超管：该品牌下每个管理员的参考格式填写情况。"""
-    ctx.ensure("brand")
+    ctx.ensure("styleProfiles")
     _brand_check(ctx.db, brand_id)
     return {"brand_id": brand_id, "list": _std_owners(ctx, brand_id, m.ArticleFormat)}
 
@@ -3363,7 +3360,7 @@ def mcp_article_format_owners(brand_id: str, ctx: McpContext = Depends(mcp_auth)
 @mcp_router.get("/article-format")
 def mcp_get_article_format(brand_id: str, admin_id: int = 0, ctx: McpContext = Depends(mcp_auth)):
     """读取参考格式（文章交付格式底线）：默认自己那套；超管令牌可带 admin_id 看别人的。"""
-    ctx.ensure("brand")
+    ctx.ensure("styleProfiles")
     _brand_check(ctx.db, brand_id)
     target = _mcp_std_target(ctx, admin_id)
     row = ctx.db.query(m.ArticleFormat).filter(
@@ -3390,7 +3387,7 @@ class ArticleFormatUpdate(BaseModel):
 def mcp_update_article_format(brand_id: str, payload: ArticleFormatUpdate, admin_id: int = 0,
                               ctx: McpContext = Depends(mcp_auth)):
     """保存参考格式：只能写「品牌 + 令牌管理员」自己那条；超管可代看、不可代改。"""
-    ctx.ensure("brand")
+    ctx.ensure("styleProfiles")
     _brand_check(ctx.db, brand_id)
     target = _mcp_std_target(ctx, admin_id)
     if target.id != ctx.admin.id:

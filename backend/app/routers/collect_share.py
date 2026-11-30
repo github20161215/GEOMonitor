@@ -59,7 +59,7 @@ from ..farm_service import (
     normalize_slot_id as _slot_norm,
     slot_id_from_serial as _slot_from_serial,
 )
-from .auth_admin import guard, get_current_admin
+from .auth_admin import admin_can_access_brand, guard, get_current_admin
 
 router = APIRouter(prefix="/api/collect-share", tags=["collect-share"])
 admin_router = APIRouter(prefix="/api/admin", dependencies=[Depends(guard)], tags=["collect-share"])
@@ -193,6 +193,9 @@ def create_share(payload: ShareCreateBody, db: Session = Depends(get_db)):
     brand_id = prompts[0].brand_id
     if any(p.brand_id != brand_id for p in prompts):
         raise HTTPException(400, "勾选的提问跨品牌，请按品牌分别分配")
+    me = get_current_admin()
+    if me and not admin_can_access_brand(me, brand_id):
+        raise HTTPException(403, "当前管理员无权访问该品牌")
     release_previous_day_ai_batches(db, brand_id=brand_id)
     release_previous_day_assignment_batches(
         db, brand_id=brand_id, active_ids=set(_RUNNING),
@@ -1850,8 +1853,8 @@ def desktop_installer_info():
         "size": stat.st_size if stat else 0,
         "sha256": _sha256_file(p) if ok else "",
         "filename": "AnswerBit采集小组件.exe",
-        # 下载页版本跟着已发布的安装包走；0.1.58 已打包到 data/downloads。
-        "version": "0.1.58",
+        # 下载页版本跟着已发布的安装包走；0.1.62 已打包到 data/downloads。
+        "version": "0.1.62",
         "built_at": (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             if stat else ""

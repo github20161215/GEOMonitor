@@ -1831,9 +1831,8 @@ def articles(
     brand_id: str,
     page: int = 1,
     page_size: int = 50,
-    state: str = "",        # article_state 过滤（draft/generating/publishing/adjusted/failed/published）
+    state: str = "",        # article_state 过滤（draft/pending_review/generating/publishing/reviewing/tracked/published/deprecated）
     origin: str = "",       # ai/local/published
-    article_type: str = "", # normal/promo
     q: str = "",            # 标题搜索
     db: Session = Depends(get_db),
 ):
@@ -1842,8 +1841,6 @@ def articles(
         query = query.filter(m.Article.article_state == state)
     if origin:
         query = query.filter(m.Article.origin == origin)
-    if article_type:
-        query = query.filter(m.Article.article_type == article_type)
     if q:
         query = query.filter(m.Article.title.like(f"%{q}%"))
     total = query.count()
@@ -2124,7 +2121,6 @@ def article_tracking(
             "status": article.status,
             "article_state": article.article_state,
             "origin": article.origin,
-            "article_type": article.article_type,
             "language": getattr(article, "language", "") or "zh-CN",
             "source": article.source,
             "publish_url": article.publish_url or "",

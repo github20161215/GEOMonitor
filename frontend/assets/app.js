@@ -2557,8 +2557,8 @@ function copyText() {
 /* ---------------- articles ---------------- */
 /* 内容管理 v2：按设计稿改版 —— 筛选工具条 + 状态Tab + 卡片列表 + 右侧栏（文章标签 / 引用域名排行） */
 const AR_TABS = [
-  ["all", "全部"], ["draft", "待发布"], ["publishing", "发布中"], ["tracked", "已追踪"],
-  ["failed", "生成失败"], ["ai", "平台生成"], ["local", "用户创作"], ["published", "官网文章"],
+  ["all", "全部"], ["draft", "草稿"], ["publishing", "发布中"], ["tracked", "已追踪"],
+  ["ai", "平台生成"], ["local", "用户创作"], ["published", "官网文章"],
 ];
 
 function arSt() {
@@ -2583,10 +2583,9 @@ async function renderArticles() {
 
 function arTabMatch(a, t) {
   switch (t) {
-    case "draft": return a.status === 1 && a.article_state !== "failed";
+    case "draft": return a.status === 1;
     case "publishing": return a.article_state === "publishing";
     case "tracked": return a.status === 3 || a.article_state === "published";
-    case "failed": return a.article_state === "failed";
     case "ai": return a.origin === "ai";
     case "local": return a.origin === "local";
     case "published": return a.origin === "published";
@@ -2619,10 +2618,9 @@ function arFilteredArticles() {
 }
 
 function arStateTag(a) {
-  if (a.article_state === "failed") return `<span class="tag" style="background:#fee2e2;color:#dc2626">生成失败</span>`;
   if (a.article_state === "publishing") return `<span class="tag" style="background:#cffafe;color:#0891b2">发布中</span>`;
   if (a.status === 3 || a.article_state === "published") return `<span class="tag" style="background:#dcfce7;color:#16a34a">已追踪</span>`;
-  return `<span class="tag" style="background:#dbeafe;color:#2563eb">待发布</span>`;
+  return `<span class="tag" style="background:#dbeafe;color:#2563eb">草稿</span>`;
 }
 
 function arOriginTag(a) {
@@ -3269,7 +3267,7 @@ function openArticleEditor(id) {
       <input id="editTags" class="select" style="width:100%;padding:10px" value="${esc(tags)}" placeholder="例如：品牌, 纯牛奶, FAQ" />
       <label class="tiny muted">状态</label>
       <select id="editStatus" class="select" style="width:100%;padding:10px">
-        <option value="1" ${a?.status === 1 ? "selected" : ""}>待发布</option>
+        <option value="1" ${a?.status === 1 ? "selected" : ""}>草稿</option>
         <option value="3" ${a?.status === 3 ? "selected" : ""}>已追踪</option>
       </select>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">

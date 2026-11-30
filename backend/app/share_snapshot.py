@@ -109,6 +109,10 @@ def _eligible(rec, now_ts: float) -> bool:
     status = str(raw.get("share_snapshot_status") or "")
     if status == "ok":
         return False
+    # 百度风控等环境问题写入的延后重试时间（避免冷却期内反复抓同一个平台）。
+    retry_at = _parse_ts(raw.get("share_snapshot_retry_at"))
+    if retry_at and now_ts < retry_at:
+        return False
     if status == "running":
         return (now_ts - _parse_ts(raw.get("share_snapshot_started_at"))
                 > _RUNNING_STALE_SECONDS)
@@ -145,14 +149,22 @@ def _process(record_id: str) -> None:
         )
 
         raw = _raw(rec)
-        raw["share_snapshot_attempts"] = int(
-            raw.get("share_snapshot_attempts") or 0) + 1
         raw["share_snapshot_at"] = now_cn().isoformat()
         raw.pop("share_snapshot_started_at", None)
+        if result.get("verification_blocked"):
+            # 百度安全验证属于出口 IP 层面的风控，不是单条记录的问题：
+            # 不计入 3 次上限，只写延后重试时间，冷却后再试。
+            delay = int(result.get("retry_after_seconds") or 900)
+            raw["share_snapshot_retry_at"] = (
+                now_cn() + timedelta(seconds=max(60, delay))).isoformat()
+        else:
+            raw["share_snapshot_attempts"] = int(
+                raw.get("share_snapshot_attempts") or 0) + 1
         if result.get("ok"):
             raw["share_snapshot_url"] = SNAPSHOT_URL.format(record_id=record_id)
             raw["share_snapshot_status"] = "ok"
             raw["share_snapshot_error"] = ""
+            raw.pop("share_snapshot_retry_at", None)
             status = "ok"
         else:
             raw["share_snapshot_status"] = "failed"

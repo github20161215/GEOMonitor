@@ -493,14 +493,41 @@ function fmtRemain(seconds) {
   return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
 }
 
+let VERIFY_SIG = "";
+
+function restoreTitle() {
+  if (VERIFY_SIG) {
+    VERIFY_SIG = "";
+    document.title = "AnswerBit 采集小组件";
+  }
+}
+
 function renderVerification(s) {
   const v = s.verification;
   const card = $("verificationCard");
   if (!card) return;
-  card.classList.toggle("hidden", MODE === "android" || !v);
-  if (!v) return;
+  if (MODE === "android") {
+    card.classList.add("hidden");
+    restoreTitle();
+    return;
+  }
+  card.classList.toggle("hidden", !v);
+  if (!v) {
+    restoreTitle();
+    return;
+  }
 
   const name = v.verification_platform_name || v.verification_platform || "平台";
+  // 新出现的人工验证：窗口标题提醒 + 自动滚动到验证卡片，避免用户
+  // 停留在采集日志区域而错过 5 分钟验证窗口。
+  const verifySig = `${v.verification_platform}|${v.verification_started_at}|${v.status}`;
+  if (verifySig !== VERIFY_SIG) {
+    VERIFY_SIG = verifySig;
+    document.title = `⚠ ${name}需要人工验证 · AnswerBit 采集小组件`;
+    try {
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+    } catch (e) { /* 老内核不支持 smooth，忽略 */ }
+  }
   $("verifyTitle").textContent = `${name}需要人工验证`;
   $("verifyReason").textContent = v.status === "manual_paused"
     ? "已暂停该平台，当前问题保留未完成。"

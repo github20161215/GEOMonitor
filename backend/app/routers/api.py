@@ -43,9 +43,12 @@ def _apply_filters_pub(q, brand_id: str, **f):
 from ..database import get_db, SessionLocal
 from ..platforms import platform_label as _platform_label
 from .portal_auth import portal_brand_ids
-from .auth_admin import resolve_optional_admin
+from .auth_admin import (
+    admin_brand_guard, admin_brand_ids, admin_can_access_brand,
+    get_current_admin, resolve_optional_admin,
+)
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", dependencies=[Depends(admin_brand_guard)])
 
 # 文章状态语义（对齐抓包 content_008.json）
 ARTICLE_STATUS = {1: "草稿", 2: "发布中", 3: "已发布", 4: "已下线"}
@@ -53,14 +56,30 @@ PROMPT_STATUS = {1: "启用", 2: "停用"}
 
 
 def _scoped_brands(db: Session) -> list:
-    """按当前门户账号的品牌范围过滤品牌列表；后台管理员/公开接口不限制。"""
+    """按当前身份过滤品牌列表：前台门户看 brand_ids，后台管理员看品牌授权。
+
+    普通后台管理员 brand_ids 非 NULL 时只返回授权品牌；NULL/超管 = 全部。
+    公开接口（无身份）也不限制。
+    """
     ids = portal_brand_ids()
+    admin_ids = admin_brand_ids(get_current_admin())
     q = db.query(m.Brand).filter(m.Brand.deleted_at.is_(None))
     if ids is not None:
         if not ids:
             return []
         q = q.filter(m.Brand.id.in_(ids))
+    elif admin_ids is not None:
+        if not admin_ids:
+            return []
+        q = q.filter(m.Brand.id.in_(admin_ids))
     return q.order_by(m.Brand.created_at.asc()).all()
+
+
+def _assert_brand_access(brand_id: str) -> None:
+    """后台管理员品牌范围校验（无 identity / 超管 / 未限制则放行）。"""
+    admin = get_current_admin()
+    if admin and not admin_can_access_brand(admin, brand_id):
+        raise HTTPException(403, "当前管理员无权访问该品牌")
 
 
 def row(obj):
@@ -97,6 +116,7 @@ def _prompt_row(obj):
 
 
 def _brand_or_404(db: Session, brand_id: str) -> m.Brand:
+    _assert_brand_access(brand_id)
     brand = db.get(m.Brand, brand_id)
     if not brand or brand.deleted_at is not None:
         raise HTTPException(404, "brand not found")
@@ -1852,6 +1872,7 @@ def record_brand_mentions(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "回答记录不存在")
+    _assert_brand_access(rec.brand_id or "")
     text = rec.answer_text or ""
     entries, target_name = _brand_mention_dictionary(db, rec.brand_id or "")
     ai_names = _ai_extract_brands(db, rec, text)
@@ -2033,6 +2054,7 @@ def record_detail(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec:
         raise HTTPException(404, "record not found")
+    _assert_brand_access(rec.brand_id or "")
     data = _record_row(rec)
     data["citations"] = [
         row(x) for x in db.query(m.Citation).filter(m.Citation.answer_id == answer_id).all()
@@ -2060,6 +2082,7 @@ def answer_screenshot(answer_id: str, db: Session = Depends(get_db)):
     rec = db.get(m.AnswerRecord, answer_id)
     if not rec or not (rec.screenshot_path or "").strip():
         raise HTTPException(404, "screenshot not found")
+    _assert_brand_access(rec.brand_id or "")
     raw = Path(rec.screenshot_path.strip())
     candidates = [raw] if raw.is_absolute() else [_SCREENSHOT_ROOT / raw, _SCREENSHOT_ROOT / "backend" / raw]
     for cand in candidates:
@@ -2595,14 +2618,65 @@ def competitors(brand_id: str, db: Session = Depends(get_db)):
 # --------------------------------------------------------------------------
 # 文章 / 素材
 # --------------------------------------------------------------------------
+@router.get("/articles/export")
+def export_articles_json(brand_id: str, page: int = 1, size: int = 20,
+                         state: str = "", query_id: str = "", q: str = "",
+                         db: Session = Depends(get_db)):
+    """公开接口：分页导出品牌文章内容 JSON。
+
+    page 从 1 开始；size 每页条数（默认 20，最多 20）。
+    字段：id / title / summary / keywords / content / publish_time / site_synced。
+    publish_time 取文章创建时间（导入已发布文章时为导入时填写的发布时间）。
+    site_synced：官网同步状态（0=未同步 / 1=已同步）。
+    顶层返回 page / size / total / pages / returned。
+    """
+    _brand_or_404(db, brand_id)
+    page = max(1, int(page or 1))
+    size = max(1, min(int(size or 20), 20))
+    query = db.query(m.Article).filter(m.Article.brand_id == brand_id)
+    st = (state or "").strip()
+    if st:
+        query = query.filter(m.Article.article_state == st)
+    qid = (query_id or "").strip()
+    if qid:
+        query = query.filter(m.Article.query_id == qid)
+    kw = (q or "").strip()
+    if kw:
+        query = query.filter(m.Article.title.like(f"%{kw}%"))
+    total = query.count()
+    rows = (query.order_by(m.Article.created_at.desc())
+            .offset((page - 1) * size).limit(size).all())
+    items = []
+    for a in rows:
+        items.append({
+            "id": a.id,
+            "title": a.title or "",
+            "summary": a.summary or "",
+            "keywords": list(a.keywords or []),
+            "content": a.content or "",
+            "publish_time": (a.created_at.strftime("%Y-%m-%d %H:%M:%S")
+                             if a.created_at else ""),
+            "site_synced": 1 if a.site_synced else 0,
+        })
+    return {
+        "brand_id": brand_id,
+        "filters": {"state": st, "query_id": qid, "q": kw},
+        "page": page,
+        "size": size,
+        "pages": (total + size - 1) // size,
+        "total": total,
+        "returned": len(items),
+        "list": items,
+    }
+
+
 @router.get("/articles")
 def articles(
     brand_id: str,
     page: int = 1,
     page_size: int = 50,
-    state: str = "",        # article_state 过滤（draft/generating/publishing/adjusted/failed/published）
+    state: str = "",        # article_state 过滤（draft/pending_review/generating/publishing/reviewing/tracked/published/deprecated）
     origin: str = "",       # ai/local/published
-    article_type: str = "", # normal/promo
     q: str = "",            # 标题搜索
     request: Request = None,
     db: Session = Depends(get_db),
@@ -2618,8 +2692,6 @@ def articles(
         query = query.filter(m.Article.article_state == state)
     if origin:
         query = query.filter(m.Article.origin == origin)
-    if article_type:
-        query = query.filter(m.Article.article_type == article_type)
     if q:
         query = query.filter(m.Article.title.like(f"%{q}%"))
     total = query.count()
@@ -2732,6 +2804,7 @@ def _normalize_article_text_list(value, max_items: int = 100,
 
 @router.post("/articles")
 def create_article(payload: ArticleCreate, db: Session = Depends(get_db)):
+    _brand_or_404(db, payload.brand_id)
     article = m.Article(
         id=f"ART-{int(now_cn().timestamp())}",
         brand_id=payload.brand_id,
@@ -2768,6 +2841,7 @@ def update_article(article_id: str, payload: ArticleUpdate, db: Session = Depend
     article = db.get(m.Article, article_id)
     if not article:
         raise HTTPException(404, "article not found")
+    _assert_brand_access(article.brand_id or "")
     for field in ("title", "content", "tags", "status"):
         v = getattr(payload, field)
         if v is not None:
@@ -2797,6 +2871,7 @@ def article_tracking(
     article = db.get(m.Article, article_id)
     if not article:
         raise HTTPException(404, "article not found")
+    _assert_brand_access(article.brand_id or "")
     days = max(1, min(int(days or 30), 366))
     end_dt = now_cn()
     start_dt = end_dt - timedelta(days=days)
@@ -2944,7 +3019,6 @@ def article_tracking(
             "status": article.status,
             "article_state": article.article_state,
             "origin": article.origin,
-            "article_type": article.article_type,
             "language": getattr(article, "language", "") or "zh-CN",
             "source": article.source,
             "publish_url": article.publish_url or "",
@@ -3048,6 +3122,7 @@ def update_issue(issue_id: str, payload: IssueUpdate, db: Session = Depends(get_
     issue = db.get(m.Issue, issue_id)
     if not issue:
         raise HTTPException(404, "issue not found")
+    _assert_brand_access(issue.brand_id or "")
     if payload.status:
         issue.status = payload.status
     if payload.owner_name is not None:
@@ -3086,6 +3161,7 @@ def _month_range(period: str):
 
 @router.post("/reports")
 def create_report(payload: ReportCreate, db: Session = Depends(get_db)):
+    _brand_or_404(db, payload.brand_id)
     # period='YYYY-MM' 时按该月数据出快照；不传则按全量数据（兼容旧调用）
     start, end = _month_range(payload.period)
     sample_q = db.query(m.AnswerRecord).filter(m.AnswerRecord.brand_id == payload.brand_id)

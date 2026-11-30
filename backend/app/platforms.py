@@ -29,6 +29,30 @@ BUILTIN_AI_PLATFORM_CODES = (
 )
 BUILTIN_AI_PLATFORM_SET = set(BUILTIN_AI_PLATFORM_CODES)
 
+# 内置 AI 平台默认对话页地址：新建品牌/老品牌的平台配置里可能只有 model 没有
+# chat_url，采集端（桌面小助手、服务器浏览器、分配采集）统一回退到这里，
+# 避免桌面端显示「未配置对话页」并把「开始采集」按钮锁死。
+DEFAULT_CHAT_URLS = {
+    "chatgpt": "https://chatgpt.com",
+    "claude": "https://claude.ai/new",
+    "deepseek": "https://chat.deepseek.com",
+    "doubao": "https://www.doubao.com/chat/",
+    "gemini": "https://gemini.google.com/app",
+    "kimi": "https://kimi.moonshot.cn",
+    "perplexity": "https://www.perplexity.ai",
+    "qwen": "https://www.qianwen.com/",
+    "wenxin": "https://yiyan.baidu.com",
+    "yuanbao": "https://yuanbao.tencent.com/chat/",
+    # 百度AI+ 是搜索结果页，不是对话页；沿用固定入口占位
+    "baidu_ai": "https://www.baidu.com/s?ie=utf-8&wd=百度AI",
+}
+
+
+def default_chat_url(code: str) -> str:
+    """平台 code → 默认对话页地址；自定义平台无默认值（返回空字符串）。"""
+    return DEFAULT_CHAT_URLS.get((code or "").strip(), "")
+
+
 # 列表展示排序：国内平台在前、海外平台在后（/api/meta、采集设置、分配采集等共用）。
 # 未列出的平台（含自定义）排在已列出平台之后，按 code 字母序。
 PLATFORM_DISPLAY_ORDER = (

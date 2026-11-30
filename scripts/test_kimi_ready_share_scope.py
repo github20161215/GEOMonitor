@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from desktop.collector import LocalCollector, PageReadyTimeout  # noqa: E402
-from shared.share_capture import ShareUrlCapturer  # noqa: E402
+from shared.share_capture import ADAPTERS, ShareUrlCapturer  # noqa: E402
 
 
 KIMI_READY = """<!doctype html><meta charset="utf-8">
@@ -120,6 +120,39 @@ QWEN_COPY_NOOP = """<!doctype html><meta charset="utf-8">
 </div>
 """
 
+# 2026-11-27 新版千问：回答工具栏只剩纯图标，分享入口是第 4 个
+# div.flex.size-6.cursor-pointer（右箭头 SVG，无文字/aria/tooltip），
+# 点开后底部才出现“复制链接”。
+QWEN_NEW_TOOLBAR = """<!doctype html><meta charset="utf-8">
+<div class="chat-answers-card-wrap">
+  <div class="answer-common-card"><div class="markdown">当前回答</div></div>
+  <div class="mb-2 mt-4" data-answer-feedback-toolbar="true">
+    <div class="flex size-6 cursor-pointer" id="copy-icon"
+         onclick="window.__copyIconClicked=true">
+      <svg viewBox="0 0 1024 1024"><path d="M832 64a96 96 0 0 1 96 96v480"/></svg>
+    </div>
+    <div class="flex size-6 cursor-pointer" id="bad-icon">
+      <svg viewBox="0 0 16 16"><defs><clipPath id="bad_svg__a"></clipPath></defs>
+        <path d="M2.5 2h8.77"/></svg>
+    </div>
+    <div class="flex size-6 cursor-pointer" id="share-icon" onclick="
+      window.__shareClicked=true;
+      document.getElementById('share-bar').style.display='block'">
+      <svg viewBox="0 0 1024 1024">
+        <path d="M512 119.168c0-49.024 59.264-73.6 93.952-38.976"/></svg>
+    </div>
+    <div class="flex size-6 cursor-pointer" id="regen-icon">
+      <svg viewBox="0 0 16 16"><path d="M14.949 9.059"/></svg>
+    </div>
+  </div>
+  <div id="share-bar" style="display:none" class="share-selection-fixture">
+    <div class="share-selection-text">全选</div>
+    <button id="copy-link" onclick="
+      window.__copied='https://qianwen.my.cn/share/chat/new-ui'">复制链接</button>
+  </div>
+</div>
+"""
+
 
 class Handler(BaseHTTPRequestHandler):
     loads = 0
@@ -154,6 +187,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(QWEN_NO_ACTION)
         elif path == "/qwen-copy-noop":
             self._send(QWEN_COPY_NOOP)
+        elif path == "/qwen-new-toolbar":
+            self._send(QWEN_NEW_TOOLBAR)
         else:
             self._send("<!doctype html><div>ok</div>")
 
@@ -172,6 +207,15 @@ def _capture(page, code: str, answer: str, path: str, base: str,
 
 
 def main() -> None:
+    # 2026-11-27 千问新版工具栏：纯图标分享入口，不能再先扫“复制链接”
+    # 白耗 40 秒 deadline；旧版直接复制入口保留在 trigger 兜底里。
+    qwen_adapter = ADAPTERS["qwen"]
+    assert qwen_adapter.direct_copy_before_trigger is True
+    assert any("M512 119.168" in s
+               for s in qwen_adapter.preemptive_trigger_selectors)
+    assert any("M512 119.168" in s
+               for s in qwen_adapter.share_trigger_selectors)
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -252,6 +296,18 @@ def main() -> None:
             assert result.source == "clipboard", result
             assert result.direct_copy_found is True, result
             assert "share_trigger_not_found" not in result.errors, result.errors
+
+            # 5.1) 新版千问：纯图标分享入口 -> 分享选择栏 -> 复制链接
+            page.goto(base + "/qwen-new-toolbar", wait_until="domcontentloaded")
+            result = _capture(
+                page, "qwen", ".answer-common-card", "/qwen-new-toolbar", base,
+                clipboard_get=lambda: page.evaluate("window.__copied || ''"),
+                clipboard_clear=lambda: page.evaluate("window.__copied=''"),
+            )
+            assert result.url == "https://qianwen.my.cn/share/chat/new-ui", result
+            assert result.source == "clipboard", result
+            assert page.evaluate("window.__shareClicked || false") is True
+            assert page.evaluate("window.__copyIconClicked || false") is False
 
             # 6) 私有 /chat/ 地址被拒绝并记录 share_url_rejected
             page.goto(base + "/qwen-private", wait_until="domcontentloaded")

@@ -39,6 +39,35 @@ except ImportError:  # 直接运行/打包时把仓库根目录加入路径
         normalize_share_url,
     )
 
+
+def _ensure_frozen_browser_path() -> None:
+    """打包成 EXE 后，让 Playwright/Patchright 能找到本机已有的浏览器缓存。
+
+    PyInstaller 冻结环境里 patchright 默认把 PLAYWRIGHT_BROWSERS_PATH 设为 "0"
+    （到 EXE 解压目录找浏览器），但浏览器二进制没有打进 EXE，内置 Chromium 会报
+    "Executable doesn't exist"，百度AI+ 只能回退系统 Chrome，遇到企业代理策略
+    时仍会失败。这里主动指向本机 Playwright 缓存（%LOCALAPPDATA%/ms-playwright），
+    缓存不存在时保持原行为（回退系统 Chrome/Edge），不影响其它平台。
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        return
+    if os.name == "nt":
+        base = os.path.join(
+            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+            "ms-playwright",
+        )
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Caches/ms-playwright")
+    else:
+        base = os.path.expanduser("~/.cache/ms-playwright")
+    if os.path.isdir(base):
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = base
+
+
+_ensure_frozen_browser_path()
+
 def merge_citation_links(dom_links, stream_links, limit: int = 200) -> list[str]:
     """合并 DOM 与网络流信源，按完整 URL（去 fragment）去重。
 
@@ -123,6 +152,13 @@ PLATFORM_SELECTORS = {
         "input": '[contenteditable="true"]',
         "send": "",
         "login_indicator": '[data-testid="to_login_button"], [data-testid="not_login_about_us"]',
+        # 2026-11-30 实测：首页会弹「下载电脑版」引导弹窗（Radix 全屏遮罩，
+        # pointer-events 拦截点击），输入框节点存在但写不进内容。
+        # 先点「下次提醒我」或弹窗右上角关闭按钮。
+        "dismiss_overlay": (
+            '[role="dialog"] button:has-text("下次提醒我"), '
+            '[role="dialog"] button[aria-label="关闭"]'
+        ),
         "login_trigger": '[data-testid="to_login_button"]',
         # 新版工作台 UI：思考区（data-thinking-box）会先出现，正文区在 receive_message 内
         "answer_candidates": [
@@ -558,6 +594,57 @@ class LoginExpiredError(RuntimeError):
     """页面显示未登录，需要重新登录。"""
 
 
+class PlatformUnavailableError(RuntimeError):
+    """平台页面暂时无法访问（网络 / 代理 / 浏览器启动失败），不是登录态问题。
+
+    不能当成 LoginExpiredError：否则会误删登录标记，并让用户陷入
+    「点开始采集 → 提示重新登录 → 再点开始采集」的死循环。
+    """
+
+
+_NETWORK_ERROR_HINTS = (
+    "net::err_",
+    "err_proxy_connection_failed",
+    "err_name_not_resolved",
+    "err_internet_disconnected",
+    "err_connection_",
+    "err_tunnel_connection_failed",
+    "err_network_access_denied",
+    "err_cert_",
+    "navigation timeout",
+    "无法启动本机浏览器",
+)
+
+
+def is_platform_unavailable_error(exc: BaseException) -> bool:
+    """判断异常是否属于「平台暂时不可达」，而不是登录态失效。"""
+    text = str(exc or "").lower()
+    if any(hint in text for hint in _NETWORK_ERROR_HINTS):
+        return True
+    # Playwright 的 page.goto 超时：Timeout 30000ms exceeded
+    return "timeout" in text and "exceeded" in text
+
+
+def _unavailable_reason(exc: BaseException, name: str) -> str:
+    """把底层网络错误翻译成用户能看懂、能处理的一句话。"""
+    text = str(exc or "")
+    upper = text.upper()
+    if "ERR_PROXY_CONNECTION_FAILED" in upper:
+        return (
+            f"{name} 暂时无法访问：浏览器代理连接失败（系统/Chrome 代理指向的地址没有启动）。"
+            "请检查代理设置，或把该平台域名加入直连后重试"
+        )
+    if "ERR_NAME_NOT_RESOLVED" in upper:
+        return f"{name} 暂时无法访问：域名解析失败，请检查网络或 DNS 后重试"
+    if "ERR_INTERNET_DISCONNECTED" in upper or "ERR_NETWORK_ACCESS_DENIED" in upper:
+        return f"{name} 暂时无法访问：本机网络不可用或访问被拦截，请检查网络/代理后重试"
+    if "无法启动本机浏览器" in text:
+        return f"{name} 暂时无法访问：本机浏览器启动失败，请安装或修复 Chrome/Edge 后重试"
+    if "net::err" in text.lower():
+        return f"{name} 暂时无法访问：{text.splitlines()[0][:160]}"
+    return f"{name} 暂时无法访问：{text.splitlines()[0][:160]}"
+
+
 class PageReadyTimeout(RuntimeError):
     """页面超时后仍没有出现可交互输入框。"""
 
@@ -870,11 +957,16 @@ class LocalCollector:
         return ctx
 
     def launch_context(self, pw, platform: str, headless: bool = False,
-                       *, for_login: bool = False):
+                       *, for_login: bool = False, prefer_bundled: bool = False):
         """真实 Chrome / Edge 优先；都没有才退回内置 Chromium。
 
         for_login=True：不加 stealth 脚本，并阻止 AutomationControlled 黄条（仅作 CDP 回退路径）。
         采集流程仍走默认反检测注入。
+
+        prefer_bundled=True：优先用组件内置 Chromium（成功后不再尝试系统 Chrome）。
+        搜索结果页平台（百度AI+）不需要登录，但系统 Chrome 可能被企业代理策略
+        强制走一个未启动的代理（net::ERR_PROXY_CONNECTION_FAILED）；内置 Chromium
+        不读取 Google Chrome 策略，可直连。内置浏览器缺失时仍回退系统 Chrome/Edge。
 
         任一渠道报「浏览器秒退/已关闭」类瞬时错误（多为残留进程占着采集 profile、
         Edge 启动增强后台驻留、浏览器自动更新瞬间），自动清理残留进程与锁文件后
@@ -894,7 +986,10 @@ class LocalCollector:
             chromium_sandbox=chromium_sandbox_enabled(),
         )
         last: Exception | None = None
-        for channel in ("chrome", "msedge", None):
+        channels = ("chrome", "msedge", None)
+        if prefer_bundled:
+            channels = (None, "chrome", "msedge")
+        for channel in channels:
             label = channel or "chromium"
             for attempt in (1, 2):
                 try:
@@ -1302,7 +1397,9 @@ class LocalCollector:
     def preflight_login(self, cfg: dict, *, ready_timeout: int = 12) -> None:
         """开跑前轻量校验：短超时打开对话页并 verify_login。
 
-        只证明当前档案还能进对话页；失败抛 LoginExpiredError（由调用方清标记）。
+        只证明当前档案还能进对话页；登录态问题抛 LoginExpiredError（调用方清标记），
+        网络/代理/浏览器启动失败抛 PlatformUnavailableError（调用方只跳过本批，
+        不能摘登录标记，更不能让用户误以为需要重新登录）。
         """
         code = (cfg.get("code") or "").strip()
         name = cfg.get("name") or code or "平台"
@@ -1317,7 +1414,10 @@ class LocalCollector:
         ctx = None
         try:
             self.log(f"开跑前校验 {name}（{flavor}，超时 {ready_timeout}s）…")
-            ctx = self.launch_context(pw, code, headless=False)
+            ctx = self.launch_context(
+                pw, code, headless=False,
+                prefer_bundled=self._search_mode(self.selectors_for(cfg)),
+            )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
             try:
@@ -1330,9 +1430,11 @@ class LocalCollector:
                 ) from exc
             self.verify_login(page, cfg, "开跑前校验")
             self.log(f"  ✓ {name} 登录态有效")
-        except (CaptchaError, LoginExpiredError):
+        except (CaptchaError, LoginExpiredError, PlatformUnavailableError):
             raise
         except Exception as exc:  # noqa: BLE001
+            if is_platform_unavailable_error(exc):
+                raise PlatformUnavailableError(_unavailable_reason(exc, name)) from exc
             raise LoginExpiredError(
                 f"开跑前校验失败：{name}（{type(exc).__name__}: {exc}）"
             ) from exc
@@ -1715,6 +1817,9 @@ class LocalCollector:
             pass
 
     def _fill_input(self, page, sel: dict, text: str) -> dict:
+        # 弹窗可能在就绪检查之后才渲染出来（如豆包首页桌面版引导），
+        # 每次写入前都先尝试关闭，失败重写时也能兜住。
+        self._dismiss_transient_overlays(page, sel)
         tried = []
         last_write_error = ""
         for target in dict.fromkeys([sel.get("input") or "", "textarea", '[contenteditable="true"]']):

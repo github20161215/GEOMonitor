@@ -1308,10 +1308,15 @@ def _claim_failure_response(db: Session, event: m.FarmShareEvent) -> dict:
 
 
 def _mark_processing_failed(db: Session, event: m.FarmShareEvent,
-                            token: str, error: str) -> m.FarmShareEvent | None:
-    """processing → processing_failed → retryable；token 不匹配返回 None。"""
+                            token: str, error: str,
+                            backoff_seconds: int | None = None) -> m.FarmShareEvent | None:
+    """processing → processing_failed → retryable；token 不匹配返回 None。
+
+    backoff_seconds 非空时覆盖默认退避（百度安全验证等风控场景用更长冷却）。
+    """
     now = now_cn()
-    backoff = retry_backoff_seconds(event.attempt_count)
+    backoff = (max(1, int(backoff_seconds)) if backoff_seconds is not None
+               else retry_backoff_seconds(event.attempt_count))
     first = db.execute(
         update(m.FarmShareEvent)
         .where(m.FarmShareEvent.id == event.id,
@@ -1693,8 +1698,13 @@ def _process_claimed(db: Session, event: m.FarmShareEvent,
         return _response(event, "retryable", reason=event.error_message or "capture_exception")
     if not shot.get("ok"):
         temp_shot.unlink(missing_ok=True)
+        # 百度安全验证命中后按截图服务给出的冷却秒数退避，避免 5 分钟一次硬撞
+        # 把出口 IP 的封禁拖得更久；其他失败仍走默认指数退避。
+        _retry_hint = (int(shot.get("retry_after_seconds") or 0)
+                       if shot.get("verification_blocked") else None)
         event = _mark_processing_failed(
-            db, event, token, f"capture_failed: {shot.get('reason') or 'unknown'}")
+            db, event, token, f"capture_failed: {shot.get('reason') or 'unknown'}",
+            backoff_seconds=_retry_hint)
         if event is None:
             return _lease_lost()
         return _response(event, "retryable", reason=event.error_message or "capture_failed")
