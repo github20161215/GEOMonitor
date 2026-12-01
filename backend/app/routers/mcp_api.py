@@ -385,6 +385,12 @@ class QueryIn(BaseModel):
     classification_id: int = 0
 
 
+class QueryCategoryUpdateIn(BaseModel):
+    """提问更新：MCP 只开放分类（classification_id）修改，其它字段一律不可改。"""
+
+    classification_id: int = 0
+
+
 def _query_tags(db: Session, prompt_id: str) -> list[dict]:
     rows = (
         db.query(m.PromptTag)
@@ -688,6 +694,25 @@ def create_query(payload: QueryIn, ctx: McpContext = Depends(mcp_auth)):
         ctx.db.add(p)
         ctx.db.flush()
         _set_query_tags(ctx.db, p.id, payload.tags)
+        ctx.db.commit()
+        box["count"] = 1
+        return _query_out(ctx.db, p)
+
+
+@mcp_router.put("/queries/{query_id}")
+def update_query_category(query_id: str, payload: QueryCategoryUpdateIn,
+                          ctx: McpContext = Depends(mcp_auth)):
+    """修改一条提问的分类：仅开放 classification_id，其它字段不可改。"""
+    ctx.ensure("prompts")
+    with _traced(ctx, "answerbit_query_update", "prompts", "update",
+                 {"query_id": query_id, **payload.model_dump()}) as box:
+        p = ctx.db.get(m.Prompt, query_id)
+        if not p:
+            raise HTTPException(404, "提问不存在")
+        _brand_check(ctx.db, p.brand_id or "")
+        p.classification_id = _query_category_id(
+            ctx.db, p.brand_id or "", payload.classification_id)
+        p.updated_at = now_cn()
         ctx.db.commit()
         box["count"] = 1
         return _query_out(ctx.db, p)

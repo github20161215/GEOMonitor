@@ -223,7 +223,9 @@ MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风�
     - `platforms` 传平台 code 数组，空 = 跟随品牌启用的全部平台；
     - 创建后归属令牌所属管理员，返回新提问的 `id`，可直接用于 `answerbit_record_import`
       或 `answerbit_article_create` 的 `query_id`。
-- 当前 MCP 只提供新增与查询；修改/删除提问请让用户到后台网页操作。
+  - 修改分类：`answerbit_query_update(query_id, classification_id)`，**只能改分类**；
+    `classification_id=0` 表示改为未分类，分类必须属于提问所在品牌。
+- MCP 只支持新增、查询和修改分类；修改提问内容/分组/状态或删除提问请到后台网页操作。
 
 ### 1. 风格画像（`answerbit_style_profile_*`）
 
