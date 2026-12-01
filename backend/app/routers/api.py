@@ -850,17 +850,14 @@ def _article_rank_rows(db: Session, brand_id: str, days: int = 30, limit: int | 
     # 前端点自有文章可直接跳内容管理的文章详情、状态列显示真实状态。匹配源：发布追踪链接 + 文章发布链接，标题兜底。
     url2art: dict[str, tuple[str, str]] = {}
     title2art: dict[str, tuple[str, str]] = {}
-    for aid, atitle, purl, astate in (
-        db.query(m.Article.id, m.Article.title, m.Article.publish_url, m.Article.article_state)
+    for aid, atitle, astate in (
+        db.query(m.Article.id, m.Article.title, m.Article.article_state)
         .filter(m.Article.brand_id == brand_id)
         .all()
     ):
         t_n = (atitle or "").strip().lower()
         if t_n and t_n not in title2art:
             title2art[t_n] = (aid, astate or "draft")
-        u_n = (purl or "").strip().rstrip("/")
-        if u_n and u_n not in url2art:
-            url2art[u_n] = (aid, astate or "draft")
     for aid, lurl, astate in (
         db.query(m.ArticleLink.article_id, m.ArticleLink.url, m.Article.article_state)
         .join(m.Article, m.Article.id == m.ArticleLink.article_id)
@@ -2711,7 +2708,10 @@ def articles(
         if aids else []
     )
     track_map: dict = {}
+    link_urls_map: dict = {}
     for lk in link_rows:
+        if (lk.url or "").strip():
+            link_urls_map.setdefault(lk.article_id, []).append(lk.url.strip())
         t = track_map.setdefault(lk.article_id, {"platforms": [], "link_count": 0, "ok_count": 0, "mention_count": 0, "last_checked_at": ""})
         t["link_count"] += 1
         if lk.platform_name and lk.platform_name not in t["platforms"]:
@@ -2728,26 +2728,32 @@ def articles(
     repaired = False
     for a in items:
         if (a.article_state == "tracked"
-                and not (a.publish_url or "").strip()
                 and track_map.get(a.id, {}).get("link_count", 0) == 0):
             a.article_state = "publishing"
             a.updated_at = now_cn()
             repaired = True
     if repaired:
         db.commit()
-    # 「仅看我的」：发布链接命中品牌自有登记（官网域名 / 登记的发布链接）
+    # 「仅看我的」：关联链接命中品牌自有登记（官网域名 / 登记的发布链接）
     own_hosts, own_urls = _own_markers(db, brand_id)
     out = []
     for a in items:
         data = row(a)
-        pu = (a.publish_url or "").strip().rstrip("/")
-        data["own"] = bool(pu and pu in own_urls)
-        if not data["own"] and pu:
+        data["own"] = False
+        for lu in link_urls_map.get(a.id, []):
+            lu_n = lu.strip().rstrip("/")
+            if not lu_n:
+                continue
+            if lu_n in own_urls:
+                data["own"] = True
+                break
             try:
-                host = urlparse(pu).netloc.lower()
+                host = urlparse(lu_n).netloc.lower()
                 host = host[4:] if host.startswith("www.") else host
-                data["own"] = bool(host) and any(host == h or host.endswith("." + h) for h in own_hosts)
-            except Exception:
+                if host and any(host == h or host.endswith("." + h) for h in own_hosts):
+                    data["own"] = True
+                    break
+            except Exception:  # noqa: BLE001
                 pass
         data["status_text"] = ARTICLE_STATUS.get(a.status, str(a.status))
         data["query_str"] = qmap.get(a.query_id or "", "") if getattr(a, "query_id", "") else ""
@@ -2889,10 +2895,13 @@ def article_tracking(
         pass  # 非法日期格式回退 days 口径
 
     plat_sel = [p for p in (platform or "").split(",") if p]
-    # 命中口径：citations.title == article.title，或引用 url 命中文章发布链接
-    pu = (article.publish_url or "").strip().rstrip("/")
-    # LIKE 通配符转义，避免 publish_url 中的 %/_ 扩大匹配
-    pu_esc = pu.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") if pu else ""
+    # 命中口径：citations.title == article.title，或引用 url 命中该文章的「关联链接」
+    link_urls = [
+        (lk.url or "").strip().rstrip("/")
+        for lk in db.query(m.ArticleLink)
+        .filter(m.ArticleLink.article_id == article.id).all()
+        if (lk.url or "").strip()
+    ]
     q = (
         db.query(m.Citation, m.AnswerRecord)
         .join(m.AnswerRecord, m.Citation.answer_id == m.AnswerRecord.id)
@@ -2902,8 +2911,9 @@ def article_tracking(
         q = q.filter(m.AnswerRecord.collected_at < end_exclusive)
     from sqlalchemy import or_ as _or
     cond = [m.Citation.title == article.title]
-    if pu:
-        cond.append(m.Citation.url.like(f"{pu_esc}%", escape="\\"))
+    for lu in link_urls:
+        lu_esc = lu.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        cond.append(m.Citation.url.like(f"{lu_esc}%", escape="\\"))
     q = q.filter(_or(*cond))
     rows = q.all()
     if plat_sel:
@@ -2918,8 +2928,9 @@ def article_tracking(
     if plat_sel:
         prev_q = prev_q.filter(m.AnswerRecord.platform_code.in_(plat_sel))
     prev_cond = [m.Citation.title == article.title]
-    if pu:
-        prev_cond.append(m.Citation.url.like(f"{pu_esc}%", escape="\\"))
+    for lu in link_urls:
+        lu_esc = lu.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        prev_cond.append(m.Citation.url.like(f"{lu_esc}%", escape="\\"))
     prev_count = prev_q.filter(_or(*prev_cond)).count()
 
     # 逐日轴（与洞察分析一致，起始为 start 日期）
@@ -3021,7 +3032,10 @@ def article_tracking(
             "origin": article.origin,
             "language": getattr(article, "language", "") or "zh-CN",
             "source": article.source,
-            "publish_url": article.publish_url or "",
+            "source_path": article.source_path or "",
+            "online_url": article.online_url or "",
+            # 发布链接已统一放进「关联链接」；对外用 link_urls 提供，供门户「来源」页展示
+            "link_urls": link_urls,
             "created_at": article.created_at.isoformat() if article.created_at else "",
         },
         "range": {"days": days, "start": axis[0], "end": axis[-1]},

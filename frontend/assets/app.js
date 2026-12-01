@@ -3105,11 +3105,13 @@ function artTrackBody() {
   if (st.tab === "source") {
     const a = d.article;
     const cits = (d.questions || []).filter((q) => q.cited_url).map((q) => q.cited_url);
+    // 发布链接已统一放在「关联链接」里，由 article.link_urls 返回
+    const published = (a.link_urls || []).filter((u) => /^https?:\/\//i.test(u));
     // 仅放行 http(s) 链接，拦截 javascript:/data: 等不可信协议
-    const urls = [...new Set([a.publish_url, ...cits].filter(Boolean))].filter((u) => /^https?:\/\//i.test(u));
+    const urls = [...new Set([...published, ...cits].filter(Boolean))].filter((u) => /^https?:\/\//i.test(u));
     return `<div class="card">${table(
       ["来源", "链接"],
-      urls.map((u) => [u === a.publish_url ? "发布链接" : "模型引用", `<a href="${esc(u)}" target="_blank" rel="noopener" class="mono" style="color:#2563eb;word-break:break-all">${esc(u)}</a>`]),
+      urls.map((u) => [published.includes(u) ? "发布链接" : "模型引用", `<a href="${esc(u)}" target="_blank" rel="noopener" class="mono" style="color:#2563eb;word-break:break-all">${esc(u)}</a>`]),
       { className: "mini-table", empty: "暂无出处链接" },
     )}</div>`;
   }

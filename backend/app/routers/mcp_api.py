@@ -23,6 +23,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import re
 import secrets
 import shutil
 import time
@@ -45,6 +46,7 @@ from ..database import get_db
 from .. import vs_standard as vs
 from ..timeutil import now_cn
 from ..article_utils import normalize_image_urls
+from ..platforms import LINK_PLATFORMS, platform_label
 from .auth_admin import (
     admin_brand_ids, admin_can_access_brand, get_current_admin, guard,
 )
@@ -1217,7 +1219,7 @@ class ArticleIn(BaseModel):
     keyword_tags: list = []
     article_state: str = "draft"
     summary: str = ""
-    publish_url: str = ""
+    source_path: str = ""     # 本地原始文件路径（本地目录/路径，供溯源）
     query_id: str = ""
     profile_id: str = ""
     language: str = "zh-CN"
@@ -1233,7 +1235,7 @@ class ArticlePatch(BaseModel):
     keyword_tags: Optional[list] = None
     article_state: Optional[str] = None
     summary: Optional[str] = None
-    publish_url: Optional[str] = None
+    source_path: Optional[str] = None  # 本地原始文件路径（本地目录/路径，供溯源）
     query_id: Optional[str] = None
     profile_id: Optional[str] = None
     quality_score: Optional[int] = None
@@ -1340,7 +1342,7 @@ def create_article(payload: ArticleIn, ctx: McpContext = Depends(mcp_auth)):
             article_state=state,
             origin="local",
             summary=(payload.summary or "")[:500],
-            publish_url=payload.publish_url or "",
+            source_path=(payload.source_path or "").strip()[:1000],
             query_id=payload.query_id or "",
             profile_id=payload.profile_id or "",
             language=payload.language or "zh-CN",
@@ -1409,6 +1411,215 @@ def delete_article(article_id: str, ctx: McpContext = Depends(mcp_auth)):
         ctx.db.commit()
         box["count"] = 1
         return {"ok": True, "id": article_id}
+
+
+# ------------------------- 关联文章链接（发布平台追踪） -------------------------
+# 与后台「关联文章链接」弹窗同一套口径：登记 URL → 按域名识别平台 → 同步
+# articles.published_platforms。发布链接只存 article_links，不再写文章表。
+# MCP 只用自带操作日志（_traced），不写后台 AuditLog（MCP 没有后台登录上下文）。
+class ArticleLinkIn(BaseModel):
+    url: str
+    platform: str = ""         # 平台 code（可选）；空 = 按 URL 自动识别
+    platform_name: str = ""    # 自定义平台名（可选）；填写后优先于自动识别
+
+
+class ArticleLinkPatch(BaseModel):
+    url: Optional[str] = None
+    platform_name: Optional[str] = None
+
+
+def _url_host(url: str) -> str:
+    mt = re.match(r"^https?://([^/?#]+)", (url or "").strip().lower())
+    if not mt:
+        return ""
+    h = mt.group(1)
+    return h[4:] if h.startswith("www.") else h
+
+
+def _detect_link_platform(url: str, brand: m.Brand | None = None) -> tuple[str, str]:
+    host = _url_host(url)
+    if brand is not None:
+        for w in (brand.website or []):
+            if _url_host(str(w)) and _url_host(str(w)) == host:
+                return "guanwang", "官网"
+    for h, code, name in LINK_PLATFORMS:
+        if h in (url or "").lower():
+            return code, name
+    return "other", "其他平台"
+
+
+def _link_out(x: m.ArticleLink) -> dict:
+    d = _row(x)
+    d["brand_mention"] = bool(x.brand_mention)
+    d["last_checked_at"] = (
+        x.last_checked_at.strftime("%Y-%m-%d %H:%M") if x.last_checked_at else "")
+    return d
+
+
+def _mcp_article_or_404(ctx: "McpContext", article_id: str) -> m.Article:
+    a = ctx.db.get(m.Article, article_id)
+    if not a:
+        raise HTTPException(404, "文章不存在")
+    ctx.ensure_brand(a.brand_id)
+    return a
+
+
+@mcp_router.get("/articles/{article_id}/links")
+def mcp_article_link_list(article_id: str, ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("articles")
+    with _traced(ctx, "article_link_list", "articles", "list",
+                 {"article_id": article_id}) as box:
+        a = _mcp_article_or_404(ctx, article_id)
+        rows = (
+            ctx.db.query(m.ArticleLink)
+            .filter(m.ArticleLink.article_id == a.id)
+            .order_by(m.ArticleLink.created_at.desc())
+            .all()
+        )
+        box["count"] = len(rows)
+        return {
+            "article_id": a.id,
+            "article_title": a.title,
+            "list": [_link_out(x) for x in rows],
+            "total": len(rows),
+        }
+
+
+@mcp_router.post("/articles/{article_id}/links")
+def mcp_article_link_add(article_id: str, payload: ArticleLinkIn,
+                         ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("articles")
+    with _traced(ctx, "article_link_add", "articles", "create",
+                 {"article_id": article_id, **payload.model_dump()}) as box:
+        a = _mcp_article_or_404(ctx, article_id)
+        url = (payload.url or "").strip()
+        if not url.startswith(("http://", "https://")):
+            raise HTTPException(400, "请填写 http(s):// 开头的发布链接")
+        brand = ctx.db.get(m.Brand, a.brand_id)
+        code, name = _detect_link_platform(url, brand)
+        # 手动平台名/平台 code 优先于域名自动识别（与后台「添加并追踪」一致）
+        manual_code = (payload.platform or "").strip()
+        manual_name = (payload.platform_name or "").strip()[:64]
+        if manual_name:
+            name = manual_name
+            code = manual_code if manual_code and manual_code != "other" else "other"
+        elif manual_code and manual_code != "other":
+            code = manual_code
+            name = platform_label(manual_code)
+        # 自动识别为「其他平台」时沿用文章已填写的唯一平台名，避免同一链接变成两个平台
+        generic_names = ("", "其他平台", "其他")
+        if not manual_name and not manual_code and code == "other":
+            labels = [str(x).strip() for x in (a.published_platforms or [])
+                      if str(x).strip() and str(x).strip() not in generic_names]
+            if len(set(labels)) == 1:
+                name = labels[0]
+        link = m.ArticleLink(
+            id=_new_id(), brand_id=a.brand_id, article_id=a.id,
+            platform=code, platform_name=name, url=url, status="pending",
+        )
+        ctx.db.add(link)
+        # 登记链接不自动改文章状态；发布链接只存关联链接
+        platforms = list(a.published_platforms or [])
+        if name not in platforms:
+            platforms.append(name)
+            a.published_platforms = platforms
+        a.updated_at = now_cn()
+        ctx.db.commit()
+        box["count"] = 1
+        return {"link": _link_out(link), "article_state": a.article_state,
+                "platforms": a.published_platforms}
+
+
+@mcp_router.put("/article-links/{link_id}")
+def mcp_article_link_update(link_id: str, payload: ArticleLinkPatch,
+                            ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("articles")
+    with _traced(ctx, "article_link_update", "articles", "update",
+                 {"link_id": link_id, **payload.model_dump(exclude_unset=True)}) as box:
+        x = ctx.db.get(m.ArticleLink, link_id)
+        if not x:
+            raise HTTPException(404, "链接不存在")
+        ctx.ensure_brand(x.brand_id or "")
+        a = ctx.db.get(m.Article, x.article_id)
+        if a:
+            ctx.ensure_write(a)
+
+        # 1) 修改 URL：旧检测结果作废，主发布链接同步更新
+        if payload.url is not None:
+            new_url = payload.url.strip()
+            if not new_url.startswith(("http://", "https://")):
+                raise HTTPException(400, "请填写 http(s):// 开头的发布链接")
+            old_url = (x.url or "").strip()
+            if new_url != old_url:
+                x.url = new_url
+                x.status = "pending"
+                x.brand_mention = 0
+                x.check_count = 0
+                x.last_checked_at = None
+                x.last_message = "链接已修改，待重新检测"
+
+        # 2) 修改平台名：同步文章 published_platforms（旧名没有其他链接使用时替换）
+        if payload.platform_name is not None:
+            old = (x.platform_name or "").strip()
+            name = (payload.platform_name or "").strip()[:64] or "其他平台"
+            if name != old:
+                x.platform_name = name
+                if a:
+                    platforms = [str(p).strip() for p in (a.published_platforms or [])
+                                 if str(p).strip()]
+                    still_used = ctx.db.query(m.ArticleLink.id).filter(
+                        m.ArticleLink.article_id == a.id,
+                        m.ArticleLink.id != x.id,
+                        m.ArticleLink.platform_name == old,
+                    ).first() is not None
+                    if old and not still_used:
+                        platforms = [name if p == old else p for p in platforms]
+                    if name not in platforms:
+                        platforms.append(name)
+                    a.published_platforms = list(dict.fromkeys(platforms))
+                    a.updated_at = now_cn()
+
+        if payload.url is not None or payload.platform_name is not None:
+            ctx.db.commit()
+        box["count"] = 1
+        return {"link": _link_out(x),
+                "article_platforms": (a.published_platforms if a else [])}
+
+
+@mcp_router.delete("/article-links/{link_id}")
+def mcp_article_link_delete(link_id: str, ctx: McpContext = Depends(mcp_auth)):
+    ctx.ensure("articles")
+    with _traced(ctx, "article_link_delete", "articles", "delete",
+                 {"link_id": link_id}) as box:
+        x = ctx.db.get(m.ArticleLink, link_id)
+        if not x:
+            raise HTTPException(404, "链接不存在")
+        ctx.ensure_brand(x.brand_id or "")
+        a = ctx.db.get(m.Article, x.article_id)
+        if a:
+            ctx.ensure_write(a)
+        # 同一平台可能有多条链接：还有别的链接在用这个平台名时，保留文章平台列表项
+        same_platform_left = ctx.db.query(m.ArticleLink.id).filter(
+            m.ArticleLink.article_id == x.article_id,
+            m.ArticleLink.id != x.id,
+            m.ArticleLink.platform_name == x.platform_name,
+        ).first() is not None
+        ctx.db.delete(x)
+        if a:
+            if not same_platform_left:
+                a.published_platforms = [
+                    p for p in (a.published_platforms or []) if p != x.platform_name]
+            # 删光后回滚：状态从「已追踪」退回「发布中」
+            rest = ctx.db.query(m.ArticleLink).filter(
+                m.ArticleLink.article_id == a.id,
+                m.ArticleLink.id != x.id,
+            ).count()
+            if rest == 0 and a.article_state == "tracked":
+                a.article_state = "publishing"
+        ctx.db.commit()
+        box["count"] = 1
+        return {"ok": True, "id": link_id,
+                "article_platforms": (a.published_platforms if a else [])}
 
 
 # ------------------------------- 回答记录 -------------------------------

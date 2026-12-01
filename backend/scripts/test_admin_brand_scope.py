@@ -111,6 +111,20 @@ def main() -> None:
         except HTTPException as exc:
             assert exc.status_code == 403, exc
 
+        # 3.5) 新增品牌仅超管：普通管理员即使有 brand 权限也被拒
+        auth_admin._CURRENT_ADMIN.set(all_admin)
+        try:
+            admin_router.create_brand(
+                admin_router.BrandCreate(brand_name="越权品牌"), db)
+            raise AssertionError("non-super should not create brand")
+        except HTTPException as exc:
+            assert exc.status_code == 403, exc
+            assert "只有超级管理员才能新增品牌" in exc.detail, exc.detail
+        auth_admin._CURRENT_ADMIN.set(super_admin)
+        nb = admin_router.create_brand(
+            admin_router.BrandCreate(brand_name="超管新品牌"), db)
+        assert nb["brand_name"] == "超管新品牌", nb
+
         # 4) 后台 guard：查询参数 brand_id 越权 → 403
         auth_admin.TOKENS["t-one"] = {"id": 4, "exp": now_cn().replace(year=2099)}
         try:

@@ -256,17 +256,37 @@ MCP 工具可碰这些模块：**用户提问（含提问分组/分类） / 风�
 
 ### 3. 内容管理（`answerbit_article_*`）
 
+- **字段与发布流程（2026-11-30 起）**：文章只有 `source_path`（本地原始文件路径，本地目录/路径，
+  可写，供溯源）和 `online_url`（文件上传到服务器后的链接，由后台「上传服务器」生成，MCP 只读）；
+  **已经没有 `publish_url`**。文章发布成功后，必须调用
+  `answerbit_article_link_add(article_id, url, ...)` 把发布链接登记到「关联链接」
+  （查看 `answerbit_article_link_list`，修改/删除 `answerbit_article_link_update/delete`）；
+  不要把发布链接写进文章字段，`source_path` / `online_url` 都不是发布链接。
 - 列表：`answerbit_article_list(brand_id, state="", origin="", q="")`
 - 详情：`answerbit_article_get(article_id)`
 - 新建：`answerbit_article_create(brand_id, title, content, article_state="draft",
-  query_id="", profile_id="", tags=[], summary="", video_script="", image_urls=[])`
+  query_id="", profile_id="", tags=[], summary="", video_script="", image_urls=[], source_path="")`
   - `article_state`：`draft（草稿）/pending_review（待审核）/generating（生成中）/publishing（发布中）/reviewing（审核中）/tracked（已追踪）/published（已发布）/deprecated（已弃用）`
   - `query_id` 关联提问（来自 `answerbit_meta` 的 prompts），`profile_id` 关联风格画像。
   - `video_script` 视频脚本（长文本，后台「查看」里也可编辑）。
   - `image_urls` 缩略图/封面 URL 数组（可多张，第一张为封面）。
-- 更新：`answerbit_article_update(article_id, ...)`，可改正文、视频脚本、缩略图、标记发布、登记 `publish_url`、
-  写 `quality_score/quality_reason`。
+  - `source_path` 本地原始文件路径（本地目录/路径，供溯源）；`online_url` 为服务器文件链接，
+    由后台「上传服务器」按钮生成，MCP 只读。
+- 更新：`answerbit_article_update(article_id, ...)`，可改正文、视频脚本、缩略图、标记发布、
+  `source_path`、`quality_score/quality_reason`。
 - 删除前必须确认。
+- **发布链接不再保存在文章上**，统一用「关联链接」管理（发布平台追踪）：
+  - 列表：`answerbit_article_link_list(article_id)`
+  - 添加：`answerbit_article_link_add(article_id, url, platform="", platform_name="")`
+    —— `url` 必须是 http(s) 发布页；`platform` 可传平台 code（zhihu/toutiao/weixin/…），
+    留空按域名识别；`platform_name` 自定义平台名优先级最高。
+  - 修改：`answerbit_article_link_update(link_id, url=None, platform_name=None)`，
+    URL 变更后旧检测结果清空，等待后台重新检测。
+  - 删除：`answerbit_article_link_delete(link_id)`（先与用户确认）；删光后「已追踪」自动退回「发布中」。
+- 本地导入文章时，后台会把上传的原始文档存到 `data/uploads/article_sources/…` 并写入 `online_url`；
+  内容列表同时显示「本地原始文件」（`source_path`）和「服务器文件」（`online_url`）。
+- 历史文章的 `publish_url` 会在启动迁移时自动拆分：http(s) 链接转成「关联链接」，
+  本地路径转入 `source_path`。
 
 ### 4. 回答记录（`answerbit_record_*`）
 

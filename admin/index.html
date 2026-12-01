@@ -1752,6 +1752,7 @@ async function openQueryCategoryManager() {
 }
 
 function addBrandAdmin() {
+  if (!ME || !ME.is_super) return toast("只有超级管理员才能新增品牌，请联系超级管理员", false);
   openBrandModal("add");
 }
 function uiConfirm(message, opts) {
@@ -2028,7 +2029,7 @@ async function renderBrand() {
         <div class="card-title">
           <h3>${esc(d.brand_name)}</h3>
           <div style="display:flex;align-items:center;gap:8px">
-            ${ME && ME.is_super ? rowBtn("＋ 新增品牌", "addBrandAdmin()", "primary") : ""}${ME && ME.is_super ? rowBtn("删除当前品牌", "delBrandAdmin()") : ""}${rowBtn("编辑品牌", "editBrand()")}
+            ${rowBtn("＋ 新增品牌", "addBrandAdmin()", "primary")}${ME && ME.is_super ? rowBtn("删除当前品牌", "delBrandAdmin()") : ""}${rowBtn("编辑品牌", "editBrand()")}
           </div>
         </div>
         <div class="stat-row"><span>品牌别名</span><b>${esc(d.alias)}</b></div>
@@ -2517,6 +2518,57 @@ function copyArticleId(id) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(id).then(done).catch(() => { _copyFallback(id, done); });
   } else _copyFallback(id, done);
+}
+
+/* 服务器文件链接：历史数据可能是相对路径，统一补成完整 http 地址 */
+function absUploadUrl(u) {
+  const s = String(u || "").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s)) return s;
+  return location.origin + (s.startsWith("/") ? s : "/" + s);
+}
+
+/* 「上传服务器」：把本地原始文件传到服务器，写入文章的 online_url（服务器文件链接） */
+function uploadArticleFile(articleId, sourcePath, file, done) {
+  const src = String(sourcePath || "").trim();
+  if (!src) {
+    toast("本地原始文件为空，请先填写本地原始文件路径再上传", false);
+    return;
+  }
+  if (!file) {
+    const inp = document.createElement("input");
+    inp.type = "file";
+    inp.accept = ".txt,.md,.markdown,.csv,.pdf,.docx,.xlsx,.mp4";
+    inp.onchange = () => {
+      const f = inp.files && inp.files[0];
+      if (f) uploadArticleFile(articleId, src, f, done);
+    };
+    inp.click();
+    return;
+  }
+  const fd = new FormData();
+  fd.append("file", file);
+  toast("上传服务器中…");
+  fetch(`/api/admin/articles/${articleId}/upload-file`, { method: "POST", body: fd })
+    .then(async (r) => {
+      const text = await r.text();
+      let data = {};
+      try { data = JSON.parse(text); } catch (e) {}
+      if (!r.ok) throw new Error(data.detail || ("HTTP " + r.status));
+      if (!data.url) throw new Error("服务器未返回文件链接");
+      return data;
+    })
+    .then((data) => {
+      toast("已上传到服务器", true);
+      if (done) done(data);
+      renderArticles();
+    })
+    .catch((e) => {
+      const msg = (e instanceof TypeError)
+        ? "网络错误，请检查网络后重试"
+        : ((e && e.message) ? e.message : "未知错误");
+      toast("上传失败：" + msg, false);
+    });
 }
 
 /* 分享链接添加：手动登记一条 AI 分享回答链接，保存后立即新增一条占位记录 */
@@ -4066,12 +4118,22 @@ async function renderArticles() {
           ${a.quality_score != null ? scoreBadge(a.quality_score, a.quality_reason) : ""}
         </div>
         <div style="font-weight:700;font-size:14px;margin-bottom:4px;display:inline-block;max-width:100%;cursor:copy" title="点击复制标题：${esc(a.title)}" data-t="${esc(a.title)}" onclick="event.stopPropagation();copyArticleTitle(this.dataset.t)">${esc(a.title)}</div>
-        <div style="font-size:12px;color:#64748b;line-height:1.6;display:flex;align-items:center;gap:8px;min-width:0">
-          ${a.publish_url
-            ? `<span style="flex-shrink:0;color:#94a3b8">发布链接：</span>
-               ${safeCitationLink(a.publish_url, { className: "code", title: "点击打开追踪链接", style: "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none" })}
-               <a href="javascript:void(0)" title="复制发布链接" data-u="${esc(a.publish_url)}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="flex-shrink:0;color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>`
-            : `<span style="color:#cbd5e1">未填写发布链接</span>`}
+        <div style="font-size:12px;color:#64748b;line-height:1.6;display:flex;flex-direction:column;gap:2px;min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <span style="flex-shrink:0;color:#94a3b8">本地原始文件：</span>
+            ${a.source_path
+              ? `<span class="code" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#475569" title="${esc(a.source_path)}">${esc(a.source_path)}</span>
+                 <a href="javascript:void(0)" title="复制本地原始文件路径" data-u="${esc(a.source_path)}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="flex-shrink:0;color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>`
+              : `<span style="color:#cbd5e1;flex:1">未填写</span>`}
+            <a href="javascript:void(0)" title="上传本地原始文件到服务器" data-src="${esc(a.source_path || '')}" onclick="event.stopPropagation();uploadArticleFile('${a.id}', this.dataset.src)" style="flex-shrink:0;color:#2563eb;text-decoration:none;cursor:pointer;font-size:11px">上传服务器</a>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <span style="flex-shrink:0;color:#94a3b8">服务器文件：</span>
+            ${a.online_url
+              ? `<a href="${esc(absUploadUrl(a.online_url))}" target="_blank" rel="noopener" title="打开/下载服务器上的文件" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2563eb;text-decoration:none">${esc(absUploadUrl(a.online_url))}</a>
+                 <a href="javascript:void(0)" title="复制服务器文件链接" data-u="${esc(absUploadUrl(a.online_url))}" onclick="event.stopPropagation();copyTraceUrl(this.dataset.u)" style="flex-shrink:0;color:#64748b;text-decoration:none;cursor:pointer;font-size:11px">复制</a>`
+              : `<span style="color:#cbd5e1">未上传</span>`}
+          </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:11px;color:#94a3b8;flex-wrap:wrap">
           <span title="归属管理员（MCP 生成 = 令牌所属管理员；超管点击可划归）">归属：${ownerTag("article", a)}</span>
@@ -4711,8 +4773,18 @@ async function showArticleDetail(id) {
             <input type="text" id="art_platform_other" placeholder="输入平台名称，如：雪球 / 36氪 / 虎嗅…" style="width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px;margin-top:6px;display:none"></div>
         </div>
         <div style="display:flex;flex-direction:column;gap:10px;margin:-4px 0 14px">
-          <div><div data-copy="art_url" data-label="发布链接" style="font-size:11px;color:#94a3b8">发布链接</div>
-            <input type="text" id="art_url" value="${esc(a.publish_url || "")}" placeholder="https://…" style="width:1150px;max-width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px"></div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+              <div data-copy="art_source_path" data-label="本地原始文件路径" style="font-size:11px;color:#94a3b8;flex:1">本地原始文件路径（本地目录/文件路径，供溯源）</div>
+              <button type="button" class="btn" id="artUploadBtn" style="padding:4px 10px;font-size:12px">上传服务器</button>
+              <input type="file" id="artUploadFile" accept=".txt,.md,.markdown,.csv,.pdf,.docx,.xlsx,.mp4" style="display:none">
+            </div>
+            <input type="text" id="art_source_path" value="${esc(a.source_path || "")}" placeholder="如 D:\\文档\\xxx.docx（本地路径，不上传也能保存）" style="width:1150px;max-width:100%;box-sizing:border-box;border:1px solid #e2e8f0;border-radius:8px;padding:7px 10px;font-size:13px">
+          </div>
+          <div>
+            <div style="font-size:11px;color:#94a3b8;margin-bottom:4px">服务器文件链接（点「上传服务器」后自动生成）</div>
+            <div id="art_online_url_box" style="font-size:13px;color:#475569;min-height:22px">${a.online_url ? `<a href="${esc(absUploadUrl(a.online_url))}" target="_blank" rel="noopener" style="color:#2563eb;text-decoration:none;word-break:break-all">${esc(absUploadUrl(a.online_url))}</a> <a href="javascript:void(0)" data-u="${esc(absUploadUrl(a.online_url))}" onclick="copyTraceUrl(this.dataset.u)" style="color:#64748b;text-decoration:none;font-size:11px;margin-left:8px">复制</a>` : '<span style="color:#94a3b8">未上传</span>'}</div>
+          </div>
           <div><div style="font-size:11px;color:#94a3b8">关联 Query</div>
             <input type="hidden" id="art_query" value="${esc(a.query_id || "")}">
             <div id="art_query_dd" style="width:600px;max-width:100%"></div></div>
@@ -5163,6 +5235,19 @@ async function showArticleDetail(id) {
     value: a.query_id || "",
     placeholder: "（不关联）",
   });
+  const artUploadInput = mask.querySelector("#artUploadFile");
+  mask.querySelector("#artUploadBtn").onclick = () => artUploadInput.click();
+  artUploadInput.onchange = () => {
+    const f = artUploadInput.files && artUploadInput.files[0];
+    if (!f) return;
+    uploadArticleFile(a.id, mask.querySelector("#art_source_path").value, f, (data) => {
+      a.online_url = data.url || a.online_url;
+      const box = mask.querySelector("#art_online_url_box");
+      const full = absUploadUrl(a.online_url);
+      if (box) box.innerHTML = `<a href="${esc(full)}" target="_blank" rel="noopener" style="color:#2563eb;text-decoration:none;word-break:break-all">${esc(full)}</a> <a href="javascript:void(0)" data-u="${esc(full)}" onclick="copyTraceUrl(this.dataset.u)" style="color:#64748b;text-decoration:none;font-size:11px;margin-left:8px">复制</a>`;
+    });
+    artUploadInput.value = "";
+  };
   mask.querySelector("#artDetailSave").onclick = async () => {
     if (vditor && vditor.isUploading()) { toast("图片还在上传中，请稍后再保存", false); return; }
     const msg = mask.querySelector("#artDetailMsg");
@@ -5172,7 +5257,7 @@ async function showArticleDetail(id) {
         title: mask.querySelector("#art_title").value,
         article_state: mask.querySelector("#art_state").value,
         origin: mask.querySelector("#art_origin").value,
-        publish_url: mask.querySelector("#art_url").value,
+        source_path: mask.querySelector("#art_source_path").value,
         summary: mask.querySelector("#art_summary").value,
         video_script: mask.querySelector("#art_video_script").value,
         image_urls: thumbs,
@@ -5321,7 +5406,7 @@ async function openArticleCreateModal() {
         <div id="ac_query_hint" style="font-size:11px;color:#b45309;margin:-4px 0 10px 0"></div>
         <div id="artCreateHome" style="display:flex;gap:14px;flex-wrap:wrap">
           ${card("ai", true, "✨", "AI 生成文章", "选择风格画像和素材，自动生成 GEO 优化初稿，生成后可全链路追踪效果", "生成 · 发布 · 追踪")}
-          ${card("local", false, "📄", "导入本地文章", "上传本地文章文件（txt/md/pdf/docx），文件名作标题，正文自动解析入库", "上传 · 追踪")}
+          ${card("local", false, "📄", "导入本地文章", "上传本地文章文件（txt/md/pdf/docx），文件名作标题，正文自动解析入库，原文件留存为「本地内容链接」", "上传 · 追踪")}
           ${card("published", false, "🔗", "导入已发布文章", "粘贴已发布链接，自动抓取标题正文入库，并开始追踪效果", "抓取 · 追踪")}
         </div>
         <div id="artCreateForm" style="display:none"></div>

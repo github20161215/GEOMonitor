@@ -464,7 +464,8 @@ class Article(Base):
     article_state = Column(String(32), default="draft")  # draft 草稿/pending_review 待审核/generating 生成中/publishing 发布中/reviewing 审核中/tracked 已追踪/published 已发布/deprecated 已弃用
     origin = Column(String(20), default="local")         # ai=AI生成 / local=本地导入 / published=已发布导入
     summary = Column(String(500), default="")            # 摘要
-    publish_url = Column(String(1000), default="")       # 发布链接（导入已发布/发布后登记）
+    source_path = Column(String(1000), default="")       # 本地原始文件路径（本地目录/文件路径，人工填写，仅供溯源）
+    online_url = Column(String(1000), default="")        # 本地文件上传到服务器后的链接（/api/uploads/article_sources/...）
     generate_error = Column(String(500), default="")     # 生成失败原因
     profile_id = Column(String(32), default="")          # 生成所用风格画像
     query_id = Column(String(32), default="")             # 关联的提问（prompts.id；空 = 不关联）

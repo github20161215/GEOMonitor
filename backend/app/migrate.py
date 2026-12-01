@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+import uuid
+from datetime import datetime
+from urllib.parse import urlparse
 
 from sqlalchemy import inspect, text
 
@@ -52,7 +56,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("articles", "origin", "VARCHAR(20) DEFAULT 'local'"),
     ("articles", "summary", "VARCHAR(500) DEFAULT ''"),
     ("articles", "video_script", "MEDIUMTEXT NULL"),
-    ("articles", "publish_url", "VARCHAR(1000) DEFAULT ''"),
+    ("articles", "source_path", "VARCHAR(1000) DEFAULT ''"),
+    ("articles", "online_url", "VARCHAR(1000) DEFAULT ''"),
     ("articles", "generate_error", "VARCHAR(500) DEFAULT ''"),
     ("articles", "profile_id", "VARCHAR(32) DEFAULT ''"),
     ("articles", "query_id", "VARCHAR(32) DEFAULT ''"),
@@ -399,6 +404,184 @@ def _ensure_baidu_ai_platform(conn) -> list[str]:
     return ["INSERT platforms baidu_ai"]
 
 
+def _rename_article_column(conn, old: str, new: str) -> str:
+    if engine.dialect.name == "mysql":
+        sql = (f"ALTER TABLE articles CHANGE COLUMN `{old}` `{new}` "
+               "VARCHAR(1000) DEFAULT ''")
+    else:
+        sql = f"ALTER TABLE articles RENAME COLUMN `{old}` TO `{new}`"
+    conn.execute(text(sql))
+    return sql
+
+
+def _rename_article_url_columns(conn) -> list[str]:
+    """文章 URL 字段最终命名（2026-11-30）：publish_url/upload_url → online_url
+    （服务器文件链接）；source_url → source_path（本地原始文件路径）。
+
+    兼容多种线上状态：老库（publish_url）、上午过渡库（upload_url/source_path）、
+    下午过渡库（online_url/source_url）、最终列（online_url/source_path）。幂等。
+    """
+    cols = _existing_columns(conn, "articles")
+    if not cols:
+        return []
+    done: list[str] = []
+    if "online_url" not in cols:
+        src = "publish_url" if "publish_url" in cols else (
+            "upload_url" if "upload_url" in cols else "")
+        if src:
+            done.append(_rename_article_column(conn, src, "online_url"))
+    if "source_path" not in cols and "source_url" in cols:
+        done.append(_rename_article_column(conn, "source_url", "source_path"))
+    cols = _existing_columns(conn, "articles")
+    # 极端情况：两套过渡列都有值（多次部分迁移并存）——并入最终列后清空过渡列
+    if "online_url" in cols:
+        for legacy in ("publish_url", "upload_url"):
+            if legacy not in cols:
+                continue
+            moved = conn.execute(text(
+                f"UPDATE articles SET online_url = `{legacy}` "
+                f"WHERE (online_url IS NULL OR online_url = '') "
+                f"AND `{legacy}` IS NOT NULL AND `{legacy}` <> ''"
+            )).rowcount
+            if moved:
+                done.append(f"merge articles.{legacy} → online_url # {moved} 行")
+            conn.execute(text(f"UPDATE articles SET `{legacy}` = ''"))
+    if "source_path" in cols and "source_url" in cols:
+        moved = conn.execute(text(
+            "UPDATE articles SET source_path = source_url "
+            "WHERE (source_path IS NULL OR source_path = '') "
+            "AND source_url IS NOT NULL AND source_url <> ''"
+        )).rowcount
+        if moved:
+            done.append(f"merge articles.source_url → source_path # {moved} 行")
+        conn.execute(text("UPDATE articles SET source_url = ''"))
+    return done
+
+
+def _migrate_article_publish_links(conn) -> list[str]:
+    """把文章级历史发布链接迁移到「关联链接」，本地路径转入 source_path。
+
+    - http(s) URL：为文章建一条 article_links（同 URL 去重），平台按品牌官网域名/
+      域名关键词识别，同步补进 published_platforms，然后清空 online_url；
+    - 非 http 的本地路径：转入 source_path（已有值则保留），清空 online_url。
+    幂等：迁移完成后 online_url 为空，重复启动不会再处理。
+    """
+    tables = set(inspect(conn).get_table_names())
+    if "articles" not in tables:
+        return []
+    cols = _existing_columns(conn, "articles")
+    need = {"id", "brand_id", "online_url", "source_path", "published_platforms"}
+    if not need.issubset(cols):
+        return []
+    # 极老库可能还没有 article_links：借 ORM 建表（不影响正常库）
+    from . import models as m
+
+    m.ArticleLink.__table__.create(bind=conn, checkfirst=True)
+    from .platforms import LINK_PLATFORMS
+
+    brand_hosts: dict[str, set[str]] = {}
+    if "brands" in tables:
+        for bid, website in conn.execute(text("SELECT id, website FROM brands")):
+            vals = website
+            if isinstance(vals, str):
+                try:
+                    vals = json.loads(vals)
+                except Exception:  # noqa: BLE001
+                    vals = [vals] if vals.strip() else []
+            if not isinstance(vals, list):
+                vals = [vals] if vals else []
+            hosts = set()
+            for w in vals:
+                h = (urlparse(str(w or "")).hostname or "").lower()
+                if h.startswith("www."):
+                    h = h[4:]
+                if h:
+                    hosts.add(h)
+            brand_hosts[str(bid)] = hosts
+
+    def detect(url: str, brand_id: str) -> tuple[str, str]:
+        low = (url or "").lower()
+        host = (urlparse(url).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host and host in brand_hosts.get(str(brand_id), set()):
+            return "guanwang", "官网"
+        for h, code, name in LINK_PLATFORMS:
+            if h in low:
+                return code, name
+        return "other", "其他平台"
+
+    rows = conn.execute(text(
+        "SELECT id, brand_id, online_url, source_path, published_platforms "
+        "FROM articles WHERE online_url IS NOT NULL AND online_url <> ''"
+    )).fetchall()
+    moved_links = moved_paths = 0
+    used_link_ids: set[str] = set()
+    for aid, bid, url_raw, source_path, plats_raw in rows:
+        url = str(url_raw or "").strip()
+        if not url:
+            continue
+        if url.lower().startswith(("http://", "https://")):
+            existing = {
+                str(r[0] or "").strip().rstrip("/")
+                for r in conn.execute(
+                    text("SELECT url FROM article_links WHERE article_id = :aid"),
+                    {"aid": aid})
+            }
+            if url.rstrip("/") not in existing:
+                plats = plats_raw
+                if isinstance(plats, str):
+                    try:
+                        plats = json.loads(plats)
+                    except Exception:  # noqa: BLE001
+                        plats = []
+                if not isinstance(plats, list):
+                    plats = []
+                labels = [str(x).strip() for x in plats
+                          if str(x).strip() and str(x).strip() not in ("其他平台", "其他")]
+                code, name = detect(url, bid)
+                if len(set(labels)) == 1:
+                    name = labels[0]
+                while True:
+                    lid = (str(int(time.time() * 1_000_000))
+                           + f"{uuid.uuid4().int % 10000:04d}")
+                    if lid not in used_link_ids:
+                        used_link_ids.add(lid)
+                        break
+                conn.execute(text(
+                    "INSERT INTO article_links "
+                    "(id, brand_id, article_id, platform, platform_name, url, "
+                    " status, brand_mention, check_count, created_at) "
+                    "VALUES (:id, :bid, :aid, :code, :name, :url, "
+                    "        'pending', 0, 0, :now)"
+                ), {"id": lid, "bid": bid, "aid": aid, "code": code,
+                    "name": name, "url": url, "now": datetime.now()})
+                moved_links += 1
+                if name not in plats:
+                    plats = [*plats, name]
+                    conn.execute(text(
+                        "UPDATE articles SET published_platforms = :p WHERE id = :aid"
+                    ), {"p": json.dumps(plats, ensure_ascii=False), "aid": aid})
+            conn.execute(text("UPDATE articles SET online_url = '' WHERE id = :aid"),
+                         {"aid": aid})
+        else:
+            if not str(source_path or "").strip():
+                conn.execute(text(
+                    "UPDATE articles SET source_path = :sp, online_url = '' "
+                    "WHERE id = :aid"
+                ), {"sp": url, "aid": aid})
+            else:
+                conn.execute(text("UPDATE articles SET online_url = '' WHERE id = :aid"),
+                             {"aid": aid})
+            moved_paths += 1
+    if moved_links or moved_paths:
+        return [
+            "migrate articles.publish_url → 关联链接 "
+            f"{moved_links} 条 / source_path {moved_paths} 条"
+        ]
+    return []
+
+
 def upgrade() -> list[str]:
     """执行迁移，返回实际执行的语句列表（用于日志/幂等验证）。"""
     done: list[str] = []
@@ -407,6 +590,7 @@ def upgrade() -> list[str]:
         done.extend(_migrate_farm_tables(conn))
         done.extend(_migrate_product_card_tables(conn))
         done.extend(_ensure_baidu_ai_platform(conn))
+        done.extend(_rename_article_url_columns(conn))
         for table, column, ddl in COLUMNS:
             cols = _existing_columns(conn, table)
             if not cols:  # 表不存在，交给 create_all
@@ -417,6 +601,9 @@ def upgrade() -> list[str]:
             conn.execute(text(sql))
             done.append(sql)
             added.add((table, column))
+
+        # 2026-11-30 文章级发布链接迁到「关联链接」；本地路径转入 source_path
+        done.extend(_migrate_article_publish_links(conn))
 
         # 2026-11-27 内容管理下线文章「类型」（常规/宣传文章）：删除历史列
         if "article_type" in _existing_columns(conn, "articles"):

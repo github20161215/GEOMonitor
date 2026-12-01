@@ -948,20 +948,14 @@ def article_link_add(article_id: str, payload: ArticleLinkCreate, db: Session = 
     if not manual_name and not manual_code and code == "other":
         labels = [str(x).strip() for x in (a.published_platforms or [])
                   if str(x).strip() and str(x).strip() not in generic_names]
-        pub_url = (a.publish_url or "").strip().rstrip("/")
-        link_url = url.rstrip("/")
-        if labels and (len(set(labels)) == 1 or (pub_url and link_url == pub_url)):
+        if len(set(labels)) == 1:
             name = labels[0]
     link = m.ArticleLink(
         id=_new_id(), brand_id=a.brand_id, article_id=a.id,
         platform=code, platform_name=name, url=url, status="pending",
     )
     db.add(link)
-    changed = {"platform": name}
-    # 登记链接不自动改文章状态（状态由用户手动设置）；主发布链接为空时同步回填
-    if not (a.publish_url or "").strip():
-        a.publish_url = url
-        changed["publish_url"] = url
+    # 登记链接不自动改文章状态（状态由用户手动设置）
     platforms = list(a.published_platforms or [])
     if name not in platforms:
         platforms.append(name)
@@ -1002,10 +996,6 @@ def article_link_update(link_id: str, payload: ArticleLinkUpdate,
             x.check_count = 0
             x.last_checked_at = None
             x.last_message = "链接已修改，待重新检测"
-            # 文章主发布链接如果就是这条旧链接，同步更新
-            if a and (a.publish_url or "").strip().rstrip("/") == old_url.rstrip("/"):
-                a.publish_url = new_url
-                a.updated_at = now_cn()
             _audit(db, "修改追踪链接 URL", "article", x.article_id,
                    {"link_id": x.id, "old": old_url, "new": new_url})
 
@@ -1061,12 +1051,14 @@ def article_link_delete(link_id: str, db: Session = Depends(get_db)):
         if not same_platform_left:
             platforms = [p for p in (a.published_platforms or []) if p != x.platform_name]
             a.published_platforms = platforms
-        # 删光后回滚：清空主发布链接、状态从「已追踪」退回「发布中」
-        rest = db.query(m.ArticleLink).filter(m.ArticleLink.article_id == a.id).count()
-        if rest == 0:
-            a.publish_url = ""
-            if a.article_state == "tracked":
-                a.article_state = "publishing"
+        # 删光后回滚：状态从「已追踪」退回「发布中」
+        # （排除当前这条，避免 count 未触发 flush 时把已删除的链接又算进去）
+        rest = db.query(m.ArticleLink).filter(
+            m.ArticleLink.article_id == a.id,
+            m.ArticleLink.id != x.id,
+        ).count()
+        if rest == 0 and a.article_state == "tracked":
+            a.article_state = "publishing"
     db.commit()
     return {"ok": True}
 
@@ -1262,7 +1254,7 @@ class ArticleStateUpdate(BaseModel):
     title: Optional[str] = None  # 文章标题（内容管理详情页可改；空串拒绝）
     article_state: Optional[str] = None
     origin: Optional[str] = None  # 来源：ai=AI 生成 / local=本地导入 / published=外部发布
-    publish_url: Optional[str] = None
+    source_path: Optional[str] = None  # 本地原始文件路径（本地目录/文件路径，人工填写）
     publish_platform: Optional[str] = None  # 发布平台：code（weixin/toutiao/...）或自定义平台名；"" = 清空
     summary: Optional[str] = None
     video_script: Optional[str] = None  # 视频脚本（长文本，MCP 也可读写）
@@ -1387,8 +1379,141 @@ def import_article_local(payload: ArticleImportLocal, db: Session = Depends(get_
     return row(a)
 
 
+_ARTICLE_SOURCE_EXTS = {".txt", ".md", ".markdown", ".csv", ".pdf", ".docx", ".xlsx", ".mp4"}
+_ARTICLE_VIDEO_EXTS = {".mp4"}
+# 文档类 20MB；视频类 50MB（低于两台 nginx 单请求上限 128m）
+_ARTICLE_SOURCE_MAX_BYTES = 20 * 1024 * 1024
+_ARTICLE_VIDEO_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _source_max_bytes(filename: str) -> int:
+    ext = os.path.splitext(filename or "")[1].lower()
+    return (_ARTICLE_VIDEO_MAX_BYTES if ext in _ARTICLE_VIDEO_EXTS
+            else _ARTICLE_SOURCE_MAX_BYTES)
+
+
+def _save_article_file(article: m.Article, filename: str, data: bytes) -> str:
+    """保存文章原始文件到服务器，返回公开读取地址；不支持或超限返回空串。
+
+    文件存到 data/uploads/article_sources/<品牌>/<YYYYMM>/<随机名><扩展名>，
+    由 main.py 的 /api/uploads/{path} 统一对外提供（写入 articles.online_url）。
+    """
+    if not data or len(data) > _source_max_bytes(filename):
+        return ""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in _ARTICLE_SOURCE_EXTS:
+        return ""
+    brand = re.sub(r"[^A-Za-z0-9_-]", "", article.brand_id or "")[:32] or "common"
+    sub = now_cn().strftime("%Y%m")
+    folder = os.path.join(ARTICLE_SOURCES_DIR, brand, sub)
+    # 与图片上传一致用随机文件名：/api/uploads 是公开读，避免按文章 ID 枚举原文
+    name = f"{uuid.uuid4().hex}{ext}"
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(data)
+    except OSError:
+        return ""
+    return f"/api/uploads/article_sources/{brand}/{sub}/{name}"
+
+
+def _unlink_quiet(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+async def _save_article_upload(article: m.Article, upload: UploadFile):
+    """分块把上传文件写到临时文件，返回 (相对 URL, 临时路径, 最终路径)。
+
+    只负责校验与落临时盘：格式/大小/空文件不通过时直接抛错，旧副本不受影响；
+    调用方校验通过后先删旧副本，再用 os.replace 启用新文件（大视频不占内存）。
+    """
+    filename = upload.filename or ""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in _ARTICLE_SOURCE_EXTS:
+        raise HTTPException(
+            400, "不支持的文件格式（支持 txt/md/markdown/csv/pdf/docx/xlsx/mp4）")
+    limit = _source_max_bytes(filename)
+    brand = re.sub(r"[^A-Za-z0-9_-]", "", article.brand_id or "")[:32] or "common"
+    sub = now_cn().strftime("%Y%m")
+    folder = os.path.join(ARTICLE_SOURCES_DIR, brand, sub)
+    name = f"{uuid.uuid4().hex}{ext}"
+    final_path = os.path.join(folder, name)
+    tmp_path = os.path.join(folder, f".part-{uuid.uuid4().hex}")
+    total = 0
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(tmp_path, "wb") as out:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(
+                        400, f"上传文件超过 {limit // (1024 * 1024)}MB 上限")
+                out.write(chunk)
+    except HTTPException:
+        _unlink_quiet(tmp_path)
+        raise
+    except OSError as exc:
+        _unlink_quiet(tmp_path)
+        raise HTTPException(
+            500, f"保存文件到服务器失败：{str(exc)[:200]}") from exc
+    if total == 0:
+        _unlink_quiet(tmp_path)
+        raise HTTPException(400, "上传文件为空，请重新选择文件")
+    return (f"/api/uploads/article_sources/{brand}/{sub}/{name}",
+            tmp_path, final_path)
+
+
+def _public_origin(request: Request) -> str:
+    """按 Host + scheme 拼公开地址（不带 root_path，避免 /geomonitor 前缀导致 404）。"""
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = proto or request.url.scheme
+    host = request.headers.get("host") or request.url.netloc
+    return f"{scheme}://{host}".rstrip("/")
+
+
+def _abs_upload_url(request: Request, rel: str) -> str:
+    """相对上传地址 → 完整 http(s) 链接（online_url 存完整地址，方便复制/对外用）。"""
+    if not rel:
+        return ""
+    if rel.startswith(("http://", "https://")):
+        return rel
+    return _public_origin(request) + (rel if rel.startswith("/") else "/" + rel)
+
+
+def _remove_article_file(url: str) -> tuple[bool, str]:
+    """删除文章旧的服务器副本，返回 (是否成功, 错误信息)。
+
+    仅处理 article_sources 目录内的路径；文件本来就不存在视为成功。
+    """
+    marker = "/api/uploads/article_sources/"
+    idx = (url or "").find(marker)
+    if idx < 0:
+        return True, ""
+    rel = url[idx + len(marker):].strip("/")
+    if not rel:
+        return True, ""
+    base = os.path.abspath(ARTICLE_SOURCES_DIR)
+    target = os.path.abspath(os.path.join(base, *rel.split("/")))
+    if not target.startswith(base + os.sep):
+        return True, ""
+    try:
+        os.remove(target)
+    except FileNotFoundError:
+        return True, ""
+    except OSError as exc:
+        return False, str(exc)[:200]
+    return True, ""
+
+
 @router.post("/articles/import-files")
 async def import_article_files(
+    request: Request,
     brand_id: str = Form(...),
     query_id: str = Form(""),
     files: list[UploadFile] = File(...),
@@ -1414,10 +1539,53 @@ async def import_article_files(
             content=content[:_MAX_CONTENT_CHARS], summary=content[:120],
             tags=[], article_state="draft", origin="local", query_id=qid,
         )
+        # 保存上传的原始文档，内容列表用它显示「服务器文件」（可查看/下载原文件）
+        rel = _save_article_file(a, name, data)
+        if rel:
+            a.online_url = _abs_upload_url(request, rel)
         _audit(db, "上传导入文章", "article", a.id, {"title": title, "chars": len(content), "file": name})
         created.append({"id": a.id, "title": title, "chars": len(content)})
     db.commit()
     return {"created": created, "failed": failed}
+
+
+@router.post("/articles/{article_id}/upload-file")
+async def upload_article_file(article_id: str, request: Request,
+                              file: UploadFile = File(...),
+                              db: Session = Depends(get_db)):
+    """「上传服务器」：把本地原始文件传到服务器，完整 http 地址写入 articles.online_url。
+
+    规则：必须先有本地原始文件路径；每次上传先删除旧服务器副本，再保存新文件。
+    """
+    a = db.get(m.Article, article_id)
+    if not a:
+        raise HTTPException(404, "article not found")
+    _assert_brand_access(a.brand_id or "")
+    _assert_owner_or_public(a)
+    if not (a.source_path or "").strip():
+        raise HTTPException(400, "本地原始文件为空，请先填写本地原始文件路径再上传")
+    # 先分块写到临时文件并校验（失败不动旧副本），再删旧、启用新文件
+    rel, tmp_path, final_path = await _save_article_upload(a, file)
+    ok, err = _remove_article_file((a.online_url or "").strip())
+    if not ok:
+        _unlink_quiet(tmp_path)
+        raise HTTPException(500, f"旧服务器文件删除失败：{err}")
+    try:
+        os.replace(tmp_path, final_path)
+    except OSError as exc:
+        _unlink_quiet(tmp_path)
+        # 旧文件已删除：清掉失效链接，避免指向不存在的文件
+        a.online_url = ""
+        a.updated_at = now_cn()
+        db.commit()
+        raise HTTPException(500, f"保存文件到服务器失败：{str(exc)[:200]}") from exc
+    url = _abs_upload_url(request, rel)
+    a.online_url = url
+    a.updated_at = now_cn()
+    _audit(db, "上传文章原始文件", "article", a.id,
+           {"title": a.title, "file": file.filename or "", "url": url})
+    db.commit()
+    return {"url": url, "article": row(a)}
 
 
 class ArticleFetchUrl(BaseModel):
@@ -1476,20 +1644,31 @@ def import_article_published(payload: ArticleImportPublished, db: Session = Depe
         except ValueError:
             pass
     _brand_or_404(db, payload.brand_id)
+    url = payload.publish_url.strip()
+    # 发布链接不再存在文章上：导入即登记为一条「关联文章链接」（发布平台追踪）
+    brand = db.get(m.Brand, payload.brand_id)
+    if (payload.publish_platform or "").strip():
+        code = payload.publish_platform.strip()
+        name = _platform_label(code)
+    else:
+        code, name = _detect_platform(url, brand)
     a = _new_article(
         db, payload.brand_id, payload.title,
         content=payload.content, summary=payload.summary[:500],
         tags=payload.tags or [], keywords=_normalize_article_text_list(payload.keywords),
         keyword_tags=_normalize_article_text_list(payload.keyword_tags),
         article_state="published", origin="published",
-        publish_url=payload.publish_url.strip(),
         # 存中文名（code 翻译 / 自定义平台名原样），卡片平台标签直接可用
-        published_platforms=[_platform_label(payload.publish_platform)] if payload.publish_platform else [],
+        published_platforms=[name] if name else [],
         query_id=_validate_query_id(db, payload.brand_id, payload.query_id, required=True),
     )
+    db.add(m.ArticleLink(
+        id=_new_id(), brand_id=payload.brand_id, article_id=a.id,
+        platform=code, platform_name=name, url=url, status="pending",
+    ))
     if published_at:
         a.created_at = published_at
-    _audit(db, "导入已发布文章", "article", a.id, {"title": a.title, "url": a.publish_url, "query_id": a.query_id})
+    _audit(db, "导入已发布文章", "article", a.id, {"title": a.title, "url": url, "query_id": a.query_id})
     db.commit()
     return row(a)
 
@@ -1520,9 +1699,10 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
             raise HTTPException(400, f"origin 取值不合法：{payload.origin}")
         a.origin = payload.origin
         changed["origin"] = payload.origin
-    if payload.publish_url is not None:
-        a.publish_url = payload.publish_url.strip()
-        changed["publish_url"] = a.publish_url
+    if payload.source_path is not None:
+        # 本地原始文件路径（本地目录/文件路径）：只做去空格和长度保护
+        a.source_path = payload.source_path.strip()[:1000]
+        changed["source_path"] = a.source_path
     if payload.publish_platform is not None:
         # 与导入已发布同口径：code 翻译成中文标签存 published_platforms；空串 = 清空
         label = _platform_label(payload.publish_platform.strip())
@@ -1534,22 +1714,13 @@ def update_article_meta(article_id: str, payload: ArticleStateUpdate, db: Sessio
         else:
             a.published_platforms = [label] if label else []
         changed["publish_platform"] = label or "（已清空）"
-        # 手动填写的平台名同步到同 URL 的「其他平台」追踪链接，避免列表里
-        # 同一发布链接被算成「凤凰科技网」+「其他平台」两个平台。
-        if label and label not in ("其他平台", "其他"):
-            target = (a.publish_url or "").strip().rstrip("/")
-            for lk in db.query(m.ArticleLink).filter(
-                    m.ArticleLink.article_id == a.id).all():
-                if (lk.platform_name or "").strip() in ("", "其他平台", "其他"):
-                    if target and (lk.url or "").strip().rstrip("/") == target:
-                        lk.platform_name = label
-    # 「已追踪」必须有追踪链接或发布链接；清空发布链接且没有关联链接时
-    # 自动退回「发布中」，避免文章停在空链接的已追踪状态。
+    # 「已追踪」必须有关联链接；没有链接时自动退回「发布中」，
+    # 避免文章停在空链接的已追踪状态。
     has_link = db.query(m.ArticleLink.id).filter(
         m.ArticleLink.article_id == a.id).first() is not None
-    if a.article_state == "tracked" and not has_link and not (a.publish_url or "").strip():
+    if a.article_state == "tracked" and not has_link:
         if payload.article_state == "tracked":
-            raise HTTPException(400, "请先添加关联链接或填写发布链接，再标记为已追踪")
+            raise HTTPException(400, "请先添加关联链接，再标记为已追踪")
         a.article_state = "publishing"
         changed["article_state"] = "publishing"
     if payload.summary is not None:
@@ -2944,11 +3115,12 @@ def _require_super_for_owner() -> None:
         raise HTTPException(403, "只有超级管理员可以划归内容归属")
 
 
-def _require_super_only(action: str) -> None:
+def _require_super_only(action: str, message: str = "") -> None:
     """删除类等不可逆动作只允许超管；普通管理员要清理请找超管。"""
     me = get_current_admin()
     if not me or not me.is_super:
-        raise HTTPException(403, f"只有超级管理员可以{action}，如需清理请联系超级管理员")
+        raise HTTPException(
+            403, message or f"只有超级管理员可以{action}，如需清理请联系超级管理员")
 
 
 @router.patch("/articles/{article_id}/owner")
@@ -4324,7 +4496,7 @@ class BrandCreate(BaseModel):
 
 @router.post("/brands")
 def create_brand(payload: BrandCreate, db: Session = Depends(get_db)):
-    _require_super_only("新增品牌")
+    _require_super_only("新增品牌", "只有超级管理员才能新增品牌，请联系超级管理员")
     name = payload.brand_name.strip()
     if not name:
         raise HTTPException(400, "品牌名称不能为空")
@@ -5403,6 +5575,8 @@ STATES_DIR = os.path.join(DATA_DIR, "states")
 PROFILES_DIR = os.path.join(DATA_DIR, "profiles")
 SHOTS_DIR = os.path.join(DATA_DIR, "shots")
 ARTICLE_UPLOADS_DIR = os.path.join(DATA_DIR, "uploads", "articles")
+# 本地导入文章的原始文档（与图片上传同走 /api/uploads 公开读取）
+ARTICLE_SOURCES_DIR = os.path.join(DATA_DIR, "uploads", "article_sources")
 
 
 @router.post("/uploads/image")
