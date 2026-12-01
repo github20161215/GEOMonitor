@@ -21,7 +21,6 @@ backend/*.log
 
 # Database dumps contain production data and credentials.
 *.sql
-!backend/sql/schema.sql
 
 # Build products
 desktop/build/

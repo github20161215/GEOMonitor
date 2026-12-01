@@ -33,7 +33,6 @@ AnswerBit GEO 监测平台：采集各 AI 大模型对品牌相关提问的回�
 ├── backend/
 │   ├── app/                  # FastAPI 应用（main.py 入口、models.py、routers/）
 │   ├── scripts/              # 回归测试与数据维护脚本
-│   ├── sql/schema.sql        # MySQL 建表 DDL
 │   ├── .env.example
 │   └── requirements.txt
 ├── frontend/                 # 运营前端（/app/）
@@ -136,7 +135,7 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 
 ## 数据模型
 
-MySQL，共 53 张表（定义见 `backend/app/models.py`，DDL 见 `backend/sql/schema.sql`）：
+MySQL，共 53 张表（定义见 `backend/app/models.py`，由启动迁移自动建表/升级）：
 
 - 组织与账号：`teams`（团队）、`users`（用户）、`team_members`（成员）、`admin_users`（管理员）、`portal_users`（门户用户）
 - 品牌：`brands`（品牌）、`brand_categories`（品牌分类）、`competitors`（竞品）
